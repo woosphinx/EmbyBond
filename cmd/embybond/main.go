@@ -29,7 +29,8 @@ func main() {
 		showVersion   = flag.Bool("version", false, "print version")
 		adminMode     = flag.Bool("admin", false, "run the local web management server")
 		adminListen   = flag.String("admin-listen", "", "admin listen address (default 127.0.0.1:8099)")
-		setAdminPW    = flag.Bool("set-admin-password", false, "read a new admin password from stdin and store only its salted hash")
+		setAdminPW    = flag.Bool("set-admin-password", false, "read a new admin password from stdin and store only its salted hash (keeps existing recovery question)")
+		resetAdminPW  = flag.Bool("reset-admin-password", false, "remove saved admin password and recovery question so the web panel returns to first-time setup")
 		adminAuthFile = flag.String("admin-auth-file", "", "path to admin auth file (default /etc/embybond/admin-auth.json)")
 	)
 	flag.Parse()
@@ -37,7 +38,10 @@ func main() {
 		fmt.Println("embybond", version.String())
 		return
 	}
-	if *setAdminPW {
+	if *setAdminPW && *resetAdminPW {
+		log.Fatalf("embybond: --set-admin-password and --reset-admin-password cannot be used together")
+	}
+	adminAuthPath := func() string {
 		path := *adminAuthFile
 		if path == "" {
 			path = os.Getenv("EMBYBOND_ADMIN_AUTH_FILE")
@@ -45,6 +49,17 @@ func main() {
 		if path == "" {
 			path = "/etc/embybond/admin-auth.json"
 		}
+		return path
+	}
+	if *resetAdminPW {
+		if err := admin.ResetAdminAuth(adminAuthPath()); err != nil {
+			log.Fatalf("embybond: reset admin password: %v", err)
+		}
+		fmt.Println("admin password and recovery question cleared; open the web panel to set a new password (or run --set-admin-password)")
+		return
+	}
+	if *setAdminPW {
+		path := adminAuthPath()
 		b, err := io.ReadAll(io.LimitReader(os.Stdin, 512))
 		if err != nil {
 			log.Fatalf("embybond: read password: %v", err)
@@ -53,7 +68,7 @@ func main() {
 		if err := admin.SetAdminPassword(path, pw); err != nil {
 			log.Fatalf("embybond: %v", err)
 		}
-		fmt.Println("admin password updated (only salted hash stored)")
+		fmt.Println("admin password updated (only salted hash stored; recovery question kept if present)")
 		return
 	}
 	if *adminMode {

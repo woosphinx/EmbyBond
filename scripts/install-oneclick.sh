@@ -317,20 +317,14 @@ fi
 LAN_IP="$(uci -q get network.lan.ipaddr 2>/dev/null | cut -d/ -f1)"
 [ -n "$LAN_IP" ] || LAN_IP='<router-LAN-IP>'
 if [ ! -f /etc/embybond/admin-auth.json ]; then
-	INITIAL_PW="$(dd if=/dev/urandom bs=48 count=1 2>/dev/null | base64 | tr -dc 'A-Za-z0-9' | cut -c1-16)"
-	[ "${#INITIAL_PW}" -ge 8 ] || INITIAL_PW="EmbyBond-$(date +%s)"
-	if printf '%s\n' "$INITIAL_PW" | /usr/bin/embybond --set-admin-password >/dev/null 2>&1; then
-		say ""
-		say "Initial web admin password: $INITIAL_PW"
-		say "Save this password now. It is stored only as a salted hash."
-		say "Change it later over SSH with: embybond --set-admin-password"
-	else
-		warn "Could not initialize admin password automatically. Run over SSH: embybond --set-admin-password"
-	fi
+	say ""
+	say "First-time setup: open the web panel and set the admin password and recovery question directly in the browser."
+	say "  http://$LAN_IP:8099/"
+	say "Forgot password later: use the recovery question in the panel, or over SSH run: embybond --reset-admin-password"
 fi
 say ""
 say "Done. Open the web panel (SSH and ttyd both work for this command):"
 say "  http://$LAN_IP:8099/  (or LuCI -> Services -> EmbyBond)"
-say "Log in with the admin password (independent from Emby accounts)."
+say "Set the admin password on first open or log in (independent from Emby accounts)."
 say "Choose two PassWall nodes, fill in the Emby server address, click Test, then Apply."
 say "Logs: logread -e embybond"

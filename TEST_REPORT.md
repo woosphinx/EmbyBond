@@ -27,7 +27,7 @@
 
 | 任务 | 测试覆盖 | 状态 |
 | --- | --- | --- |
-| P0-1 管理端安全 | `TestAdminAnonymousCannotReadOrMutate`（匿名 401/403、文件不被写入）；`TestAdminPasswordHashAndSetupOnlyLoopback`（首次设置仅回环、无明文密码）；`TestAdminLoginSessionCSRFAndGuards`（登录/锁定/过期/登出、CSRF、Host/Origin/Content-Type、64 KiB 上限、非法 JSON、409 忙碌）；`TestAdminLogSanitization`；`TestWebSocketUpgradeAndAdminCredentialIsolation`（管理 Cookie/CSRF 不转发上游）；真实 ARM64 路由器隔离实例验证：匿名 401、登录后 200、无 CSRF 写操作 403、登出后 401 | 已修改并通过本地自动化测试与真实路由器隔离实例验证 |
+| P0-1 管理端安全 | `TestAdminAnonymousCannotReadOrMutate`（匿名 401/403、文件不被写入）；`TestAdminSetupAndRecovery`（局域网直接首次设置密码+密保问题、密码/答案仅存哈希、重复 setup 409、密保问题读取不泄露答案、错误答案 401、大小写/空白归一化后正确重置并登录、旧密码失效、新密码可登录、CLI 更新密码保留密保、`ResetAdminAuth` 清除后旧会话失效并回到首次设置、重新 setup 后旧会话仍失效）；`TestAdminRecoveryLockoutAndNoRecoveryFallback`（未设置密保时提示 `--reset-admin-password`；密保错误答案复用 5 次/5 分钟 IP 锁定；过短新密码 400）；`TestAdminLoginSessionCSRFAndGuards`（登录/锁定/过期/登出、CSRF、Host/Origin/Content-Type、64 KiB 上限、非法 JSON、409 忙碌）；`TestAdminLogSanitization`；`TestWebSocketUpgradeAndAdminCredentialIsolation`（管理 Cookie/CSRF 不转发上游）；真实 ARM64 路由器隔离实例验证：匿名 401、登录后 200、无 CSRF 写操作 403、登出后 401 | 已修改并通过本地自动化测试与真实路由器隔离实例验证 |
 | P0-2 全局内存控制 | `TestSlidingWindowLargeFilesMemory`（10/50/100 GiB 模拟文件，读 8 MiB；预算峰值不超限、结束后归零）；`TestSmallGlobalBudgetNoDeadlockAndChunkLogRing`；新增 `TestBudgetSmallerThanWindowDoesNotDeadlock`；`TestLargeFileCancelSeekAndConcurrency`（读 8 MiB 后取消、双并发、连续 100 次 Seek/取消）；`TestBufferOwnershipDoubleRelease`；`TestConfigValidationRejectsUnsafeTuning` | 已修改并通过本地模拟测试；隔离实例 RSS 约 14.8 MB（含 2 MiB 聚合探针，非 30 分钟长测峰值） |
 | P0-3 并发安全 | `TestStatusConcurrentMappingChurn`（8 goroutine 创建/删除/过期映射、注册/结束会话、状态读取与 JSON 编码）；Race 结果以 CI 为准 | 已修改并通过普通测试；Race 由 CI 验证 |
 

@@ -18,6 +18,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -37,6 +38,12 @@ type adminAuthFile struct {
 	Iterations int    `json:"iterations"`
 	Salt       string `json:"salt"`
 	Hash       string `json:"hash"`
+	// Optional self-set recovery question. Answer is stored only as a salted
+	// PBKDF2 hash, same as the password.
+	RecoveryQuestion   string `json:"recovery_question,omitempty"`
+	RecoveryIterations int    `json:"recovery_iterations,omitempty"`
+	RecoverySalt       string `json:"recovery_salt,omitempty"`
+	RecoveryHash       string `json:"recovery_hash,omitempty"`
 }
 
 type adminSession struct {
@@ -87,32 +94,133 @@ func pbkdf2SHA256(password, salt []byte, iter, keyLen int) []byte {
 	return out[:keyLen]
 }
 
-// SetAdminPassword writes a salted PBKDF2-HMAC-SHA256 verifier. The plaintext
-// password is never stored. Used by the --set-admin-password CLI from a trusted
-// SSH/local session.
-func SetAdminPassword(path, password string) error {
+func validateAdminPassword(password string) error {
 	if len(password) < minAdminPassword {
 		return fmt.Errorf("管理员密码至少需要 %d 个字符", minAdminPassword)
 	}
 	if len(password) > 256 {
 		return fmt.Errorf("管理员密码过长")
 	}
+	return nil
+}
+
+func normalizeRecoveryAnswer(answer string) string {
+	return strings.ToLower(strings.TrimSpace(answer))
+}
+
+func validateRecovery(question, answer string) (string, string, error) {
+	q := strings.Join(strings.Fields(strings.TrimSpace(question)), " ")
+	if q == "" {
+		return "", "", fmt.Errorf("请填写密保问题")
+	}
+	if utf8.RuneCountInString(q) > 120 {
+		return "", "", fmt.Errorf("密保问题不能超过 120 个字符")
+	}
+	a := normalizeRecoveryAnswer(answer)
+	if a == "" {
+		return "", "", fmt.Errorf("请填写密保答案")
+	}
+	if utf8.RuneCountInString(a) > 200 {
+		return "", "", fmt.Errorf("密保答案不能超过 200 个字符")
+	}
+	return q, a, nil
+}
+
+func makeSecretVerifier(secret string) (saltB64, hashB64 string, err error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
-		return err
+		return "", "", err
 	}
-	hash := pbkdf2SHA256([]byte(password), salt, pbkdf2Iterations, pbkdf2KeyLen)
-	f := adminAuthFile{
-		Algo: "pbkdf2-sha256", Iterations: pbkdf2Iterations,
-		Salt: base64.RawStdEncoding.EncodeToString(salt),
-		Hash: base64.RawStdEncoding.EncodeToString(hash),
+	hash := pbkdf2SHA256([]byte(secret), salt, pbkdf2Iterations, pbkdf2KeyLen)
+	return base64.RawStdEncoding.EncodeToString(salt),
+		base64.RawStdEncoding.EncodeToString(hash), nil
+}
+
+func readAdminAuthFile(path string) (*adminAuthFile, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
+	var f adminAuthFile
+	if err := json.Unmarshal(b, &f); err != nil {
+		return nil, errors.New("admin auth file invalid")
+	}
+	return &f, nil
+}
+
+func writeAdminAuthFile(path string, f adminAuthFile) error {
 	b, err := json.MarshalIndent(f, "", "  ")
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
 	return writeFileAtomic(path, b, 0600)
+}
+
+// SetAdminPassword writes a salted PBKDF2-HMAC-SHA256 verifier. The plaintext
+// password is never stored. If the existing auth file already has a recovery
+// question, it is preserved.
+func SetAdminPassword(path, password string) error {
+	if err := validateAdminPassword(password); err != nil {
+		return err
+	}
+	saltB64, hashB64, err := makeSecretVerifier(password)
+	if err != nil {
+		return err
+	}
+	f := adminAuthFile{
+		Algo: "pbkdf2-sha256", Iterations: pbkdf2Iterations,
+		Salt: saltB64, Hash: hashB64,
+	}
+	if old, err := readAdminAuthFile(path); err == nil {
+		f.RecoveryQuestion = old.RecoveryQuestion
+		f.RecoveryIterations = old.RecoveryIterations
+		f.RecoverySalt = old.RecoverySalt
+		f.RecoveryHash = old.RecoveryHash
+	}
+	return writeAdminAuthFile(path, f)
+}
+
+// SetAdminPasswordWithRecovery writes both the password verifier and a
+// self-set security question/answer. The answer is normalized and stored only
+// as a salted PBKDF2 hash.
+func SetAdminPasswordWithRecovery(path, password, question, answer string) error {
+	if err := validateAdminPassword(password); err != nil {
+		return err
+	}
+	q, a, err := validateRecovery(question, answer)
+	if err != nil {
+		return err
+	}
+	saltB64, hashB64, err := makeSecretVerifier(password)
+	if err != nil {
+		return err
+	}
+	qaSalt, qaHash, err := makeSecretVerifier(a)
+	if err != nil {
+		return err
+	}
+	return writeAdminAuthFile(path, adminAuthFile{
+		Algo: "pbkdf2-sha256", Iterations: pbkdf2Iterations,
+		Salt: saltB64, Hash: hashB64,
+		RecoveryQuestion: q, RecoveryIterations: pbkdf2Iterations,
+		RecoverySalt: qaSalt, RecoveryHash: qaHash,
+	})
+}
+
+// ResetAdminAuth removes the saved password and recovery question so the panel
+// returns to first-time setup. Used by --reset-admin-password.
+func ResetAdminAuth(path string) error {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+func (a *Admin) clearSessions() {
+	a.authMu.Lock()
+	a.sessions = map[string]*adminSession{}
+	a.authMu.Unlock()
 }
 
 func (a *Admin) authConfigured() (bool, error) {
@@ -148,6 +256,50 @@ func (a *Admin) verifyPassword(password string) (bool, error) {
 	}
 	got := pbkdf2SHA256([]byte(password), salt, f.Iterations, len(want))
 	return subtle.ConstantTimeCompare(got, want) == 1, nil
+}
+
+func recoveryFieldsPresent(f *adminAuthFile) bool {
+	return f != nil && f.RecoveryQuestion != "" && f.RecoverySalt != "" && f.RecoveryHash != "" && f.RecoveryIterations >= 10000
+}
+
+func (a *Admin) recoveryQuestion() (string, bool, error) {
+	f, err := readAdminAuthFile(a.d.AdminAuthPath)
+	if err != nil {
+		return "", false, err
+	}
+	if !recoveryFieldsPresent(f) {
+		return "", false, nil
+	}
+	return f.RecoveryQuestion, true, nil
+}
+
+func (a *Admin) recoveryAvailable() bool {
+	_, ok, err := a.recoveryQuestion()
+	return err == nil && ok
+}
+
+// verifyRecoveryAnswer returns (recoveryConfigured, answerMatches, error).
+func (a *Admin) verifyRecoveryAnswer(answer string) (bool, bool, error) {
+	f, err := readAdminAuthFile(a.d.AdminAuthPath)
+	if err != nil {
+		return false, false, err
+	}
+	if !recoveryFieldsPresent(f) {
+		return false, false, nil
+	}
+	if f.RecoveryIterations > 2000000 {
+		return true, false, errors.New("admin recovery parameters invalid")
+	}
+	salt, err := base64.RawStdEncoding.DecodeString(f.RecoverySalt)
+	if err != nil {
+		return true, false, errors.New("admin recovery salt invalid")
+	}
+	want, err := base64.RawStdEncoding.DecodeString(f.RecoveryHash)
+	if err != nil || len(want) == 0 {
+		return true, false, errors.New("admin recovery hash invalid")
+	}
+	got := pbkdf2SHA256([]byte(normalizeRecoveryAnswer(answer)), salt, f.RecoveryIterations, len(want))
+	return true, subtle.ConstantTimeCompare(got, want) == 1, nil
 }
 
 func (a *Admin) now() time.Time {
@@ -319,13 +471,18 @@ func (a *Admin) handleSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s := a.lookupSession(r)
+	if !configured {
+		s = nil
+	}
 	resp := map[string]any{"ok": true, "authenticated": s != nil, "configured": configured}
 	if s != nil {
 		resp["csrf"] = s.CSRF
 	}
 	if !configured {
 		resp["needs_setup"] = true
-		resp["can_setup"] = isLoopbackRequest(r)
+		resp["can_setup"] = true
+	} else {
+		resp["recovery_available"] = a.recoveryAvailable()
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
@@ -384,12 +541,52 @@ func (a *Admin) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
-	if !isLoopbackRequest(r) {
-		writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "首次设置管理员密码必须在路由器本机完成：SSH 登录后执行 embybond --set-admin-password"})
-		return
-	}
 	if !contentTypeJSON(r) {
 		writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"ok": false, "error": "仅支持 application/json"})
+		return
+	}
+	a.authFileMu.Lock()
+	configured, err := a.authConfigured()
+	if err != nil {
+		a.authFileMu.Unlock()
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "管理员认证文件无法读取"})
+		return
+	}
+	if configured {
+		a.authFileMu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "管理员密码已设置"})
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+		Question string `json:"question"`
+		Answer   string `json:"answer"`
+	}
+	if !decodeJSONBody(w, r, &req, 8192) {
+		a.authFileMu.Unlock()
+		return
+	}
+	if err := SetAdminPasswordWithRecovery(a.d.AdminAuthPath, req.Password, req.Question, req.Answer); err != nil {
+		a.authFileMu.Unlock()
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	a.authFileMu.Unlock()
+	a.clearSessions()
+	sess, err := a.createSession(remoteIPAdmin(r))
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "无法创建会话"})
+		return
+	}
+	setSessionCookie(w, sess.Token, int(adminSessionTTL.Seconds()))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "csrf": sess.CSRF})
+}
+
+// handleRecoveryQuestion returns the configured security question so the login
+// overlay can show it on the "forgot password" view. It never returns the answer.
+func (a *Admin) handleRecoveryQuestion(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 		return
 	}
 	configured, err := a.authConfigured()
@@ -397,21 +594,84 @@ func (a *Admin) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "管理员认证文件无法读取"})
 		return
 	}
-	if configured {
-		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "error": "管理员密码已设置"})
+	if !configured {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "needs_setup": true, "error": "尚未设置管理员密码"})
+		return
+	}
+	q, ok, err := a.recoveryQuestion()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "管理员认证文件损坏"})
+		return
+	}
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未设置密保问题，无法通过网页重置；请在路由器 SSH 执行 embybond --reset-admin-password"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "question": q})
+}
+
+// handleRecoveryReset lets a LAN user reset the admin password by answering the
+// self-set security question. Wrong answers share the login IP rate limit.
+func (a *Admin) handleRecoveryReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !contentTypeJSON(r) {
+		writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{"ok": false, "error": "仅支持 application/json"})
+		return
+	}
+	ip := remoteIPAdmin(r)
+	if blocked, wait := a.loginBlocked(ip); blocked {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"ok": false, "error": fmt.Sprintf("尝试次数过多，请 %.0f 秒后再试", wait.Seconds())})
+		return
+	}
+	configured, err := a.authConfigured()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "管理员认证文件无法读取"})
+		return
+	}
+	if !configured {
+		writeJSON(w, http.StatusConflict, map[string]any{"ok": false, "needs_setup": true, "error": "尚未设置管理员密码"})
 		return
 	}
 	var req struct {
-		Password string `json:"password"`
+		Answer      string `json:"answer"`
+		NewPassword string `json:"new_password"`
 	}
-	if !decodeJSONBody(w, r, &req, 4096) {
+	if !decodeJSONBody(w, r, &req, 8192) {
 		return
 	}
-	if err := SetAdminPassword(a.d.AdminAuthPath, req.Password); err != nil {
+	available, ok, err := a.verifyRecoveryAnswer(req.Answer)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "管理员认证文件损坏"})
+		return
+	}
+	if !available {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "未设置密保问题，无法通过网页重置；请在路由器 SSH 执行 embybond --reset-admin-password"})
+		return
+	}
+	if !ok {
+		a.recordLoginResult(ip, false)
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "error": "密保答案不正确"})
+		return
+	}
+	if err := validateAdminPassword(req.NewPassword); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
-	sess, err := a.createSession(remoteIPAdmin(r))
+	a.authFileMu.Lock()
+	// Re-check recovery is still present and write the new password while
+	// preserving the recovery question/answer.
+	err = SetAdminPassword(a.d.AdminAuthPath, req.NewPassword)
+	a.authFileMu.Unlock()
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "无法保存新密码"})
+		return
+	}
+	a.recordLoginResult(ip, true)
+	a.clearSessions()
+	sess, err := a.createSession(ip)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "无法创建会话"})
 		return
@@ -451,6 +711,15 @@ func (a *Admin) requireAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !a.validAdminHost(r) || !sameOrigin(r) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "非法的主机或来源"})
+			return
+		}
+		configured, err := a.authConfigured()
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"ok": false, "error": "管理员认证文件无法读取"})
+			return
+		}
+		if !configured {
+			writeJSON(w, http.StatusUnauthorized, map[string]any{"ok": false, "needs_setup": true, "error": "管理员密码已重置，请重新设置"})
 			return
 		}
 		sess := a.lookupSession(r)

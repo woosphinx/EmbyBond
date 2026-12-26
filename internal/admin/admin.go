@@ -188,6 +188,7 @@ type Admin struct {
 	d  Deps
 	mu sync.Mutex
 
+	authFileMu sync.Mutex // serializes auth file setup/reset writes
 	authMu     sync.Mutex
 	sessions   map[string]*adminSession
 	loginFails map[string]*loginFailState

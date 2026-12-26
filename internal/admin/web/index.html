@@ -79,14 +79,58 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
   <div class="authCard">
     <h2 id="authTitle">管理员登录</h2>
     <div class="sub" id="authSub">请输入 EmbyBond 管理员密码（与 Emby 账号密码相互独立）。</div>
-    <div class="field">
-      <label for="adminPass">管理员密码</label>
-      <input id="adminPass" type="password" autocomplete="current-password" placeholder="至少 8 位">
+
+    <div id="setupFields" style="display:none">
+      <div class="field">
+        <label for="setupPass">管理员密码</label>
+        <input id="setupPass" type="password" autocomplete="new-password" placeholder="至少 8 位">
+      </div>
+      <div class="field">
+        <label for="setupPass2">确认密码</label>
+        <input id="setupPass2" type="password" autocomplete="new-password" placeholder="再次输入密码">
+      </div>
+      <div class="field">
+        <label for="setupQuestion">密保问题</label>
+        <input id="setupQuestion" type="text" maxlength="120" autocomplete="off" placeholder="例如：我的第一只宠物叫什么？">
+      </div>
+      <div class="field">
+        <label for="setupAnswer">密保答案</label>
+        <input id="setupAnswer" type="text" maxlength="200" autocomplete="off" placeholder="忘记密码时用这个答案重置">
+      </div>
     </div>
+
+    <div id="loginFields">
+      <div class="field">
+        <label for="adminPass">管理员密码</label>
+        <input id="adminPass" type="password" autocomplete="current-password" placeholder="至少 8 位">
+      </div>
+    </div>
+
+    <div id="forgotFields" style="display:none">
+      <div class="field">
+        <label>密保问题</label>
+        <div id="forgotQuestion" class="nodebox" style="min-height:0"></div>
+      </div>
+      <div class="field">
+        <label for="forgotAnswer">密保答案</label>
+        <input id="forgotAnswer" type="text" autocomplete="off" placeholder="输入首次设置的密保答案">
+      </div>
+      <div class="field">
+        <label for="forgotPass">新管理员密码</label>
+        <input id="forgotPass" type="password" autocomplete="new-password" placeholder="至少 8 位">
+      </div>
+      <div class="field">
+        <label for="forgotPass2">确认新密码</label>
+        <input id="forgotPass2" type="password" autocomplete="new-password" placeholder="再次输入新密码">
+      </div>
+    </div>
+
     <div class="btns">
       <button id="loginBtn">登录</button>
+      <button id="forgotLinkBtn" class="ghost small" style="display:none">忘记密码？</button>
+      <button id="backLoginBtn" class="ghost small" style="display:none">返回登录</button>
     </div>
-    <div id="authMsg" class="hint" style="margin-top:12px"></div>
+    <div id="authMsg" class="hint" style="margin-top:12px;line-height:1.65"></div>
   </div>
 </div>
 <div class="wrap">
@@ -253,6 +297,8 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
   let formInitialized = false;
   let csrfToken = '';
   let authConfigured = false;
+  let authView = 'login';
+  let recoveryAvailable = false;
   let statusTimer = null;
 
   function setText(el, v){ el.textContent = v == null || v === '' ? '—' : String(v); }
@@ -375,22 +421,29 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     const res = await fetch(path, Object.assign({}, opts, {headers, credentials:'same-origin'}));
     let data;
     try { data = await res.json(); } catch(e){ throw new Error('服务返回了无法解析的内容'); }
-    if(res.status === 401 && path !== '/api/login') { showAuth(false); }
+    if(data && data.needs_setup && path !== '/api/session' && path !== '/api/setup') { showAuth(false); }
+    else if(res.status === 401 && path !== '/api/login' && path !== '/api/forgot/reset') { showAuth(!(data && data.needs_setup)); }
     if(!res.ok && data && data.error === undefined) data.error = '请求失败（HTTP ' + res.status + '）';
     return data;
   }
 
-  function showAuth(configured){
-    $('authOverlay').classList.remove('hidden');
-    $('logoutBtn').style.display = 'none';
-    authConfigured = !!configured;
-    $('adminPass').value = '';
+  function setAuthView(view){
+    authView = view;
+    $('setupFields').style.display = view === 'setup' ? 'block' : 'none';
+    $('loginFields').style.display = view === 'login' ? 'block' : 'none';
+    $('forgotFields').style.display = view === 'forgot' ? 'block' : 'none';
+    $('forgotLinkBtn').style.display = view === 'login' ? 'inline-block' : 'none';
+    $('backLoginBtn').style.display = view === 'forgot' ? 'inline-block' : 'none';
     $('authMsg').textContent = '';
-    if(!configured){
+    if(view === 'setup'){
       $('authTitle').textContent = '首次设置管理员密码';
-      $('authSub').textContent = '为了安全，首次设置只能在路由器本机完成。请 SSH 登录路由器后执行：';
-      $('loginBtn').textContent = '已设置，返回登录';
-      $('authMsg').innerHTML = 'embybond --set-admin-password<br><br>也可以在一键安装结束时使用其打印的初始密码。设置完成后回到此页面登录。';
+      $('authSub').textContent = '直接在这里设置管理员密码和密保问题（与 Emby 账号密码相互独立）。忘记密码时可通过密保问题在网页重置。';
+      $('loginBtn').textContent = '保存并进入面板';
+    } else if(view === 'forgot'){
+      $('authTitle').textContent = '通过密保重置密码';
+      $('authSub').textContent = '回答首次设置时填写的密保答案，然后设置新的管理员密码。';
+      $('loginBtn').textContent = '重置密码并登录';
+      ['forgotAnswer','forgotPass','forgotPass2'].forEach(id => { $(id).value = ''; });
     } else {
       $('authTitle').textContent = '管理员登录';
       $('authSub').textContent = '请输入 EmbyBond 管理员密码（与 Emby 账号密码相互独立）。';
@@ -398,43 +451,138 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     }
   }
 
+  function showAuth(configured){
+    $('authOverlay').classList.remove('hidden');
+    $('logoutBtn').style.display = 'none';
+    authConfigured = !!configured;
+    ['adminPass','setupPass','setupPass2','setupQuestion','setupAnswer','forgotAnswer','forgotPass','forgotPass2'].forEach(id => { $(id).value = ''; });
+    setAuthView(configured ? 'login' : 'setup');
+  }
+
+  function setAuthBusy(busy){
+    $('loginBtn').disabled = !!busy;
+    $('forgotLinkBtn').disabled = !!busy;
+    $('backLoginBtn').disabled = !!busy;
+  }
+
+  function enterPanel(csrf){
+    csrfToken = csrf || '';
+    $('authOverlay').classList.add('hidden');
+    $('logoutBtn').style.display = 'inline-block';
+    return loadState(true);
+  }
+
   async function doLogin(){
     $('authMsg').textContent = '';
-    if(!authConfigured){ await checkSession(); return; }
     const password = $('adminPass').value;
     if(!password){ $('authMsg').textContent = '请输入管理员密码'; return; }
-    $('loginBtn').disabled = true;
+    setAuthBusy(true);
     try{
       const r = await api('/api/login', {method:'POST', body:JSON.stringify({password})});
-      if(r.ok){
-        csrfToken = r.csrf || '';
-        $('authOverlay').classList.add('hidden');
-        $('logoutBtn').style.display = 'inline-block';
-        await loadState(true);
-      } else {
+      if(r.ok){ await enterPanel(r.csrf); }
+      else {
         $('authMsg').textContent = r.error || '登录失败';
+        if(r.needs_setup) showAuth(false);
       }
     }catch(e){ $('authMsg').textContent = '登录请求失败：' + e.message; }
-    finally{ $('loginBtn').disabled = false; }
+    finally{ setAuthBusy(false); }
+  }
+
+  async function doSetup(){
+    $('authMsg').textContent = '';
+    const password = $('setupPass').value;
+    const password2 = $('setupPass2').value;
+    const question = $('setupQuestion').value.trim();
+    const answer = $('setupAnswer').value;
+    if(password.length < 8){ $('authMsg').textContent = '管理员密码至少需要 8 个字符'; return; }
+    if(password !== password2){ $('authMsg').textContent = '两次输入的密码不一致'; return; }
+    if(!question){ $('authMsg').textContent = '请填写密保问题'; return; }
+    if(!answer.trim()){ $('authMsg').textContent = '请填写密保答案'; return; }
+    setAuthBusy(true);
+    try{
+      const r = await api('/api/setup', {method:'POST', body:JSON.stringify({password, question, answer})});
+      if(r.ok){ await enterPanel(r.csrf); }
+      else if(r.error === '管理员密码已设置'){
+        showAuth(true);
+        $('authMsg').textContent = '管理员密码已设置，请直接登录';
+      } else {
+        $('authMsg').textContent = r.error || '设置失败';
+      }
+    }catch(e){ $('authMsg').textContent = '设置请求失败：' + e.message; }
+    finally{ setAuthBusy(false); }
+  }
+
+  async function openForgot(){
+    $('authMsg').textContent = '';
+    if(!recoveryAvailable){
+      $('authMsg').textContent = '未设置密保问题，无法通过网页重置。请在路由器 SSH 执行：embybond --reset-admin-password，然后回到面板重新设置。';
+      return;
+    }
+    setAuthBusy(true);
+    try{
+      const res = await fetch('/api/forgot/question', {credentials:'same-origin'});
+      const r = await res.json();
+      if(r.ok){
+        $('forgotQuestion').textContent = r.question || '';
+        setAuthView('forgot');
+      } else {
+        $('authMsg').textContent = r.error || '无法读取密保问题';
+        if(r.needs_setup) showAuth(false);
+      }
+    }catch(e){ $('authMsg').textContent = '读取密保问题失败：' + e.message; }
+    finally{ setAuthBusy(false); }
+  }
+
+  async function doForgot(){
+    $('authMsg').textContent = '';
+    const answer = $('forgotAnswer').value;
+    const password = $('forgotPass').value;
+    const password2 = $('forgotPass2').value;
+    if(!answer.trim()){ $('authMsg').textContent = '请输入密保答案'; return; }
+    if(password.length < 8){ $('authMsg').textContent = '新密码至少需要 8 个字符'; return; }
+    if(password !== password2){ $('authMsg').textContent = '两次输入的新密码不一致'; return; }
+    setAuthBusy(true);
+    try{
+      const r = await api('/api/forgot/reset', {method:'POST', body:JSON.stringify({answer, new_password:password})});
+      if(r.ok){ await enterPanel(r.csrf); }
+      else {
+        $('authMsg').textContent = r.error || '重置失败';
+        if(r.needs_setup) showAuth(false);
+      }
+    }catch(e){ $('authMsg').textContent = '重置请求失败：' + e.message; }
+    finally{ setAuthBusy(false); }
+  }
+
+  function doPrimary(){
+    if(authView === 'setup') return doSetup();
+    if(authView === 'forgot') return doForgot();
+    return doLogin();
   }
 
   async function checkSession(){
     try{
       const res = await fetch('/api/session', {credentials:'same-origin'});
       const s = await res.json();
+      authConfigured = !!s.configured;
+      recoveryAvailable = !!s.recovery_available;
       if(s.authenticated){
-        csrfToken = s.csrf || '';
-        $('authOverlay').classList.add('hidden');
-        $('logoutBtn').style.display = 'inline-block';
-        await loadState(true);
+        await enterPanel(s.csrf);
       } else {
-        showAuth(!!s.configured);
+        showAuth(authConfigured);
       }
     }catch(e){ showAuth(true); $('authMsg').textContent = '无法连接管理服务'; }
   }
 
-  $('loginBtn').addEventListener('click', doLogin);
-  $('adminPass').addEventListener('keydown', e => { if(e.key === 'Enter') doLogin(); });
+  $('loginBtn').addEventListener('click', doPrimary);
+  $('forgotLinkBtn').addEventListener('click', openForgot);
+  $('backLoginBtn').addEventListener('click', () => setAuthView('login'));
+  ['setupPass','setupPass2','setupQuestion','setupAnswer'].forEach(id => {
+    $(id).addEventListener('keydown', e => { if(e.key === 'Enter') doPrimary(); });
+  });
+  $('adminPass').addEventListener('keydown', e => { if(e.key === 'Enter') doPrimary(); });
+  ['forgotAnswer','forgotPass','forgotPass2'].forEach(id => {
+    $(id).addEventListener('keydown', e => { if(e.key === 'Enter') doPrimary(); });
+  });
   $('logoutBtn').addEventListener('click', async ()=>{
     try { await api('/api/logout', {method:'POST', body:'{}'}); } catch(e){}
     csrfToken = '';

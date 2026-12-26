@@ -223,27 +223,42 @@ func TestAdminAnonymousCannotReadOrMutate(t *testing.T) {
 	env.assertFilesUnchanged()
 }
 
-func TestAdminPasswordHashAndSetupOnlyLoopback(t *testing.T) {
+func parseSessionCookie(t *testing.T, rec *httptest.ResponseRecorder, wantName string) string {
+	t.Helper()
+	for _, sc := range rec.Header().Values("Set-Cookie") {
+		parts := strings.Split(sc, ";")
+		k, v, ok := strings.Cut(strings.TrimSpace(parts[0]), "=")
+		if ok && k == wantName && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func TestAdminSetupAndRecovery(t *testing.T) {
 	env := newAdminTestEnv(t, false)
-	// Non-loopback client may not claim first setup.
-	rec := env.do("POST", "/api/setup", `{"password":"Another#Password9"}`, map[string]string{"Content-Type": "application/json"}, "192.168.3.77:5555")
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("remote setup status = %d want 403", rec.Code)
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	// LAN client (non-loopback) can now perform first setup directly in the panel.
+	// Password AND recovery question/answer are required.
+	rec := env.do("POST", "/api/setup", `{"password":"Another#Password9"}`, jsonHdr, "192.168.3.77:5555")
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("setup without recovery status = %d want 400 body=%s", rec.Code, rec.Body.String())
 	}
 	if _, err := os.Stat(env.deps.AdminAuthPath); err == nil {
-		t.Fatalf("remote setup created auth file")
+		t.Fatalf("invalid setup created auth file")
 	}
-	// Loopback setup allowed.
-	rec = env.do("POST", "/api/setup", `{"password":"Another#Password9"}`, map[string]string{"Content-Type": "application/json"}, "127.0.0.1:5555")
-	if rec.Code != 200 {
-		t.Fatalf("loopback setup status=%d body=%s", rec.Code, rec.Body.String())
+	rec = env.do("POST", "/api/setup", `{"password":"Another#Password9","question":"第一只宠物叫什么？","answer":"Biscuit"}`, jsonHdr, "192.168.3.77:5555")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("LAN setup status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	raw, err := os.ReadFile(env.deps.AdminAuthPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bytes.Contains(raw, []byte("Another#Password9")) {
-		t.Fatalf("plaintext password stored in auth file")
+	for _, secret := range []string{"Another#Password9", "Biscuit", "biscuit"} {
+		if bytes.Contains(raw, []byte(secret)) {
+			t.Fatalf("plaintext secret %q stored in auth file", secret)
+		}
 	}
 	var f adminAuthFile
 	if err := json.Unmarshal(raw, &f); err != nil {
@@ -252,13 +267,124 @@ func TestAdminPasswordHashAndSetupOnlyLoopback(t *testing.T) {
 	if f.Algo != "pbkdf2-sha256" || f.Iterations != pbkdf2Iterations || f.Salt == "" || f.Hash == "" {
 		t.Fatalf("unexpected auth file structure: %+v", f)
 	}
-	// Second setup must be rejected even from loopback.
-	if rec := env.do("POST", "/api/setup", `{"password":"Third#Password9"}`, map[string]string{"Content-Type": "application/json"}, "127.0.0.1:5555"); rec.Code != http.StatusConflict {
+	if f.RecoveryQuestion != "第一只宠物叫什么？" || f.RecoverySalt == "" || f.RecoveryHash == "" || f.RecoveryIterations != pbkdf2Iterations {
+		t.Fatalf("recovery fields missing or malformed: %+v", f)
+	}
+	// Second setup must be rejected.
+	if rec := env.do("POST", "/api/setup", `{"password":"Third#Password9","question":"q?","answer":"a"}`, jsonHdr, "192.168.3.77:5555"); rec.Code != http.StatusConflict {
 		t.Fatalf("second setup status = %d want 409", rec.Code)
 	}
+
+	// Session advertises recovery availability to the login UI.
+	rec = env.do("GET", "/api/session", "", nil, "192.168.3.77:5555")
+	var sessOut struct {
+		Configured        bool `json:"configured"`
+		RecoveryAvailable bool `json:"recovery_available"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &sessOut)
+	if rec.Code != 200 || !sessOut.Configured || !sessOut.RecoveryAvailable {
+		t.Fatalf("session recovery flag wrong: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Forgot-password question endpoint returns only the question.
+	rec = env.do("GET", "/api/forgot/question", "", nil, "192.168.3.77:5555")
+	var qOut struct {
+		OK       bool   `json:"ok"`
+		Question string `json:"question"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &qOut)
+	if rec.Code != 200 || !qOut.OK || qOut.Question != "第一只宠物叫什么？" {
+		t.Fatalf("recovery question response wrong: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "Biscuit") {
+		t.Fatalf("recovery question leaked answer")
+	}
+
+	// Wrong answer is rate-limited and returns 401.
+	wrongHdr := map[string]string{"Content-Type": "application/json"}
+	rec = env.do("POST", "/api/forgot/reset", `{"answer":"wrong","new_password":"NewPassword#2026"}`, wrongHdr, "192.168.3.88:5555")
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong recovery answer status = %d want 401 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Correct answer (case-insensitive, trimmed) resets the password and logs in.
+	rec = env.do("POST", "/api/forgot/reset", `{"answer":"  biscuit ","new_password":"NewPassword#2026"}`, wrongHdr, "192.168.3.88:5555")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("recovery reset status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	resetCookie := parseSessionCookie(t, rec, adminCookieName)
+	if resetCookie == "" {
+		t.Fatalf("recovery reset did not set session cookie")
+	}
+
+	// Old password no longer works; new password does.
+	if rec := env.do("POST", "/api/login", `{"password":"Another#Password9"}`, jsonHdr, "192.168.3.99:5555"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old password still accepted: status=%d", rec.Code)
+	}
+	if rec := env.do("POST", "/api/login", `{"password":"NewPassword#2026"}`, jsonHdr, "192.168.3.100:5555"); rec.Code != http.StatusOK {
+		t.Fatalf("new password login failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// Recovery question is preserved after password reset and after CLI SetAdminPassword.
+	if err := SetAdminPassword(env.deps.AdminAuthPath, "CliPassword#2026"); err != nil {
+		t.Fatalf("SetAdminPassword preserving recovery: %v", err)
+	}
+	rec = env.do("GET", "/api/forgot/question", "", nil, "192.168.3.77:5555")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "第一只宠物叫什么？") {
+		t.Fatalf("recovery question lost after password update: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// CLI reset removes the auth file; existing sessions become unusable and the
+	// panel returns to first-time setup.
+	if err := ResetAdminAuth(env.deps.AdminAuthPath); err != nil {
+		t.Fatal(err)
+	}
+	if rec := env.do("GET", "/api/state", "", map[string]string{"Cookie": adminCookieName + "=" + resetCookie}, "192.168.3.88:5555"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("session still valid after CLI reset: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = env.do("GET", "/api/session", "", nil, "192.168.3.88:5555")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"needs_setup":true`) {
+		t.Fatalf("session after CLI reset should need setup: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := env.do("POST", "/api/setup", `{"password":"Fresh#Password9","question":"新问题？","answer":"新答案"}`, jsonHdr, "192.168.3.88:5555"); rec.Code != 200 {
+		t.Fatalf("setup after CLI reset failed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := env.do("GET", "/api/state", "", map[string]string{"Cookie": adminCookieName + "=" + resetCookie}, "192.168.3.88:5555"); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("old session survived re-setup: status=%d", rec.Code)
+	}
+
 	// SetAdminPassword rejects short password and empty path dir.
 	if err := SetAdminPassword(filepath.Join(env.dir, "x.json"), "short"); err == nil {
 		t.Fatalf("short password accepted")
+	}
+}
+
+func TestAdminRecoveryLockoutAndNoRecoveryFallback(t *testing.T) {
+	env := newAdminTestEnv(t, true) // password only, no recovery question
+	jsonHdr := map[string]string{"Content-Type": "application/json"}
+	if rec := env.do("GET", "/api/forgot/question", "", nil, ""); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "--reset-admin-password") {
+		t.Fatalf("no-recovery question status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := env.do("POST", "/api/forgot/reset", `{"answer":"x","new_password":"NewPassword#2026"}`, jsonHdr, ""); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "--reset-admin-password") {
+		t.Fatalf("no-recovery reset status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Setup a recovery question directly on the file, then verify answer guessing
+	// shares the login IP lockout.
+	if err := SetAdminPasswordWithRecovery(env.deps.AdminAuthPath, env.pw, "问题？", "answer"); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < loginMaxFails; i++ {
+		rec := env.do("POST", "/api/forgot/reset", `{"answer":"wrong","new_password":"NewPassword#2026"}`, jsonHdr, "10.9.9.50:1111")
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("wrong answer %d status=%d body=%s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := env.do("POST", "/api/forgot/reset", `{"answer":"answer","new_password":"NewPassword#2026"}`, jsonHdr, "10.9.9.50:1111"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("recovery lockout status=%d want 429 body=%s", rec.Code, rec.Body.String())
+	}
+	// Recovery with a short new password is rejected without consuming the answer.
+	if rec := env.do("POST", "/api/forgot/reset", `{"answer":"answer","new_password":"short"}`, jsonHdr, "10.9.9.51:1111"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("short new password status=%d want 400 body=%s", rec.Code, rec.Body.String())
 	}
 }
 

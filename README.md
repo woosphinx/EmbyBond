@@ -4,7 +4,7 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 
 你只需要在原来的 Emby 客户端里，把服务器地址改成一个局域网地址，然后继续使用原来的账号和密码即可。
 
-> 当前版本：v0.3.3，运行在 **OpenWrt 路由器**上。v0.2.0 已在 ARM64（aarch64，256 MB 内存 MT7622）设备上完成实机播放与双线路聚合验证；v0.3.0 完成安全、内存、并发与协议兼容整改，新增自动化测试与 CI；v0.3.1 修复“全局缓冲预算小于滑动窗口槽位数时可能死锁”的边界问题，并新增无强 ETag 媒体源的可选采样校验模式（`entity_validation=sampled`）；v0.3.2 在 LuCI 左侧“服务”菜单增加 **EmbyBond** 入口；v0.3.3 新增 **VMess** 节点支持（Xray / sing-box 双引擎，支持 TCP/RAW、WebSocket、gRPC、HTTPUpgrade 与可选 TLS）。另提供 x86_64、ARMv7、MIPSel 构建。
+> 当前版本：v0.3.4，运行在 **OpenWrt 路由器**上。v0.2.0 已在 ARM64（aarch64，256 MB 内存 MT7622）设备上完成实机播放与双线路聚合验证；v0.3.0 完成安全、内存、并发与协议兼容整改，新增自动化测试与 CI；v0.3.1 修复“全局缓冲预算小于滑动窗口槽位数时可能死锁”的边界问题，并新增无强 ETag 媒体源的可选采样校验模式（`entity_validation=sampled`）；v0.3.2 在 LuCI 左侧“服务”菜单增加 **EmbyBond** 入口；v0.3.3 新增 **VMess** 节点支持（Xray / sing-box 双引擎，支持 TCP/RAW、WebSocket、gRPC、HTTPUpgrade 与可选 TLS）；v0.3.4 简化管理面板首次设置：直接在局域网面板设置管理员密码与密保问题，支持密保找回密码和 `--reset-admin-password` 命令行重置。另提供 x86_64、ARMv7、MIPSel 构建。
 > 在 v0.2.0 家庭网络实测中，两条线路合并后的单视频流速度约为单条较快线路的 **1.7–2.2 倍**；实际效果取决于你的宽带、上游 Emby 服务器和线路质量，不承诺固定倍数。v0.3.x 不把“能正常播放”当作聚合成功，必须同时看到两条线路交付数据且存在并行重叠。
 
 ## 它能做什么
@@ -146,15 +146,15 @@ wget -qO- https://raw.githubusercontent.com/woosphinx/EmbyBond/main/scripts/inst
 3. 从 GitHub Release 下载 `embybond-openwrt-<arch>.tar.gz` 和 `.sha256`，校验 SHA-256；
 4. 调用安装脚本；升级时保留已有 `/etc/embybond` 配置，旧程序备份到 `/tmp/embybond.bin.bak`；
 5. 安装并启动 `embybond`、`embybond-exits`、`embybond-admin` 三个服务；
-6. 首次安装且 `/etc/embybond/admin-auth.json` 不存在时，生成随机 16 位初始管理密码，以 PBKDF2-SHA256 加盐哈希写入 `/etc/embybond/admin-auth.json`（仅 root 可读，不保存明文），并在终端打印一次。升级时不会重置已有管理密码。
+6. 首次打开管理面板时，直接在页面里设置管理员密码、密保问题和答案（密码和答案都只以加盐哈希保存）；升级时不会重置已有管理密码或密保问题。
 
-如果安装脚本提示无法自动初始化密码，或你是手动安装，SSH 登录路由器后执行以下命令设置管理密码（输入两次，不回显，不写入 shell 历史）：
+如果安装后暂时不想用网页设置，也可以 SSH 登录路由器执行命令设置管理密码（从标准输入读取，不回显，不写入 shell 历史）：
 
 ```sh
 embybond --set-admin-password
 ```
 
-> 管理密码独立于路由器 root 密码和 Emby 账号密码，至少 8 个字符。忘记密码时重新执行上面的命令覆盖即可。
+> 管理密码独立于路由器 root 密码和 Emby 账号密码，至少 8 个字符。通过面板首次设置时会同时设置密保问题，忘记密码可在登录页点击“忘记密码？”用密保答案重置；如果密保问题也没设置或答案也忘了，SSH 执行 `embybond --reset-admin-password` 清除认证文件，再回到面板重新设置。`--set-admin-password` 覆盖密码时会保留已有密保问题。
 
 只检查、不安装：
 
@@ -257,14 +257,14 @@ http://<你的路由器局域网IP>:8099/
 
 或者登录 OpenWrt LuCI 后点击左侧 **服务 → EmbyBond**，会自动跳转到同一个管理面板。
 
-面板首次使用需要管理员密码（见安装章节）；密码只以加盐哈希保存，登录后获得随机会话 Cookie 与 CSRF 令牌，12 小时过期，退出立即失效。面板会读取 PassWall 中已配置的节点（自动隐藏不支持的节点类型），你可以：
+面板首次使用直接在页面设置管理员密码和密保问题（见安装章节）；密码和密保答案只以加盐哈希保存，登录后获得随机会话 Cookie 与 CSRF 令牌，12 小时过期，退出立即失效。忘记密码时可在登录页点击“忘记密码？”回答密保问题重置；未设置密保或答案也忘记时，SSH 执行 `embybond --reset-admin-password` 后回到面板重新设置。面板会读取 PassWall 中已配置的节点（自动隐藏不支持的节点类型），你可以：
 
 1. 选择 Emby 服务器协议与地址，填写服务器端口和路径；
 2. 从 PassWall 中选择线路 A 和线路 B（支持 VLESS Reality、VMess、Hysteria2、TUIC 以及任意混合组合）；
 3. 填写 Emby 账号密码并点击“测试”，面板会临时启动两条独立线路，验证登录、媒体地址发现、两条线路的 206 Range 支持、内容一致性以及并行拉取；
 4. 选择或使用系统推荐的未占用本地端口，点击“应用”即可写入配置并自动重启相关服务，失败会自动回滚。
 
-测试过程不影响当前播放；测试时的账号密码只用于本次检测，不会保存。面板也支持查看端口占用、推荐空闲端口、当前线路和最近播放会话。为避免局域网内任意设备修改配置，`/api/state`、`/api/check-port`、`/api/apply`、`/api/test` 均要求登录会话，写操作还要求同源、JSON Content-Type、Host/Origin 校验与 CSRF 令牌；同一时间只允许一个应用或测试任务，重复请求返回 409 忙碌。首次设置管理密码只允许从路由器本机回环地址完成（或使用 SSH 命令）。管理 Cookie 与 CSRF 头在转发到上游 Emby 前会被剥离，不会泄露给 Emby 服务器。
+测试过程不影响当前播放；测试时的账号密码只用于本次检测，不会保存。面板也支持查看端口占用、推荐空闲端口、当前线路和最近播放会话。`/api/state`、`/api/check-port`、`/api/apply`、`/api/test` 均要求登录会话，写操作还要求同源、JSON Content-Type、Host/Origin 校验与 CSRF 令牌；同一时间只允许一个应用或测试任务，重复请求返回 409 忙碌。局域网内首次打开面板可直接设置管理员密码与密保问题（尚未配置密码时允许一次）；密保找回接口为 `/api/forgot/question` 与 `/api/forgot/reset`，错误答案复用每 IP 登录失败限流（5 次/5 分钟锁定 5 分钟）。管理 Cookie 与 CSRF 头在转发到上游 Emby 前会被剥离，不会泄露给 Emby 服务器。
 
 也可以直接编辑 `/etc/embybond/config.json`，至少把下面几项换成你自己的信息：
 
@@ -336,11 +336,13 @@ embybond --config <配置文件路径> [--listen 地址] [--exits A,B|A|B] [--ag
          [--check] [--version]
 embybond --admin --config <配置文件路径> [--admin-listen 地址:端口] [--admin-auth-file 路径]
 embybond --set-admin-password [--admin-auth-file 路径]
+embybond --reset-admin-password [--admin-auth-file 路径]
 ```
 
 - `--check`：只检查配置并打印摘要。
 - `--version`：显示统一版本号与构建注入的 Git Commit（发行包由 CI 注入）。
-- `--set-admin-password`：从标准输入读取新密码并写入加盐哈希文件，默认 `/etc/embybond/admin-auth.json`。
+- `--set-admin-password`：从标准输入读取新密码并写入加盐哈希文件，默认 `/etc/embybond/admin-auth.json`；已有密保问题会保留。
+- `--reset-admin-password`：删除 `/etc/embybond/admin-auth.json`（密码与密保问题一起清除），面板立即回到首次设置；已登录的旧会话同时失效。
 - `--admin`：运行网页管理面板，默认监听 `127.0.0.1:8099`；OpenWrt 服务脚本会自动绑定路由器局域网 IP。
 - `--exits A` / `--exits B`：只用指定线路，方便对比测速。
 - `--aggregate=false`：关闭聚合，排查基础播放问题。
@@ -352,7 +354,7 @@ embybond --set-admin-password [--admin-auth-file 路径]
 | --- | --- |
 | 程序文件 | `/usr/bin/embybond` |
 | 配置文件 | `/etc/embybond/config.json`、`/etc/embybond/xray-split.json` 或 `singbox-split.json` |
-| 管理认证 | `/etc/embybond/admin-auth.json`（仅保存加盐哈希，权限 0600；首次安装由脚本生成或 `embybond --set-admin-password` 设置） |
+| 管理认证 | `/etc/embybond/admin-auth.json`（密码与密保答案仅保存加盐哈希，权限 0600；首次在面板直接设置，或 `embybond --set-admin-password`；重置用 `embybond --reset-admin-password`） |
 | 服务管理 | `/etc/init.d/embybond start|stop|restart|status` |
 | 线路服务 | `/etc/init.d/embybond-exits start|stop|restart|status` |
 | 管理面板服务 | `/etc/init.d/embybond-admin start|stop|restart|status` |
@@ -410,7 +412,7 @@ sh /tmp/embybond/embybond-openwrt-arm64/uninstall.sh
 ## 隐私与安全
 
 - EmbyBond **不保存**你的 Emby 账号、密码或播放 token；这些信息仍由客户端与 Emby 服务器按原有流程处理。管理面板登录测试使用的 Emby 账号密码只用于当次检测，不写配置、不写日志。
-- 管理面板使用独立管理员密码（PBKDF2-HMAC-SHA256，10 万次迭代，随机盐，仅存哈希，文件权限 0600）、随机会话令牌（12 小时过期、退出立即失效）、CSRF 令牌、Host/Origin/Content-Type 校验、每 IP 登录失败限流（5 次/5 分钟锁定 5 分钟）、64 KiB 请求体上限与请求超时，并对应用/测试操作做互斥（409 忙碌）。管理凭据不会转发给上游 Emby。
+- 管理面板使用独立管理员密码（PBKDF2-HMAC-SHA256，10 万次迭代，随机盐，仅存哈希，文件权限 0600）、自设密保问题（答案同样只存加盐哈希，不存明文）、随机会话令牌（12 小时过期、退出立即失效）、CSRF 令牌、Host/Origin/Content-Type 校验、每 IP 登录/密保失败限流（5 次/5 分钟锁定 5 分钟）、64 KiB 请求体上限与请求超时，并对应用/测试操作做互斥（409 忙碌）。管理凭据不会转发给上游 Emby。
 - 日志、错误信息与管理面板输出会进行结构化脱敏：移除控制字符，URL 仅保留 `scheme://host/[redacted]`，对密码、Token、Cookie、UUID、长随机串、节点私钥/密码等做模式与已知值双重替换，不再仅靠截断。
 - 媒体映射只保存在内存中，有有效期和数量上限；未知映射、非法域名、非 HTTPS、含 userinfo、非法端口及重定向每一跳的越权域名都会被拒绝，不会成为开放代理。外部媒体请求只带必要请求头（Range/If-Range/User-Agent/Accept-Encoding），不转发 Emby 凭据。
 - 媒体域名白名单是精确匹配，不会自动信任任意域名；管理面板“测试”发现的媒体域名需要你在应用时确认后才会写入 `media_hosts`，不会静默永久信任。
@@ -431,7 +433,7 @@ sh /tmp/embybond/embybond-openwrt-arm64/uninstall.sh
 查看管理面板的内存预算使用量与峰值，确认未超过 `global_buffer_mb`；把 `max_active_sessions` 降到 1 或 2、`global_buffer_mb` 保持在 12 MiB 左右，必要时再把 `exit_concurrency` 降到 2、`window_mb` 保持 8 MiB（需满足校验约束）；然后重启服务并观察 `logread -e embybond` 与系统剩余内存。若出现 409 忙碌提示，说明已有测试或应用任务在运行，稍后重试即可。
 
 **4. 管理面板登录或升级后打不开？**  
-- 首次安装：查看一键安装结束时的初始管理员密码；升级不会重置密码。忘记密码时 SSH 执行 `embybond --set-admin-password`。
+- 首次安装：直接打开管理面板设置管理员密码和密保问题；升级不会重置密码或密保。忘记密码时在登录页点击“忘记密码？”用密保答案重置；密保问题也未设置或答案忘记时，SSH 执行 `embybond --reset-admin-password` 清除认证文件，再回到面板重新设置。
 - 登录失败过多被锁定：等待 5 分钟，或从路由器本机用 SSH 操作。
 - 升级后原来的状态页链接打不开：`/__embybond/status` 现在只允许路由器本机访问，请使用管理面板查看会话摘要，或 SSH 到路由器后访问 `127.0.0.1:8098`。
 

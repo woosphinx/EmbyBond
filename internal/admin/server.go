@@ -58,6 +58,20 @@ func (a *Admin) Handler() http.Handler {
 		}
 		a.handleSetup(w, r)
 	})
+	mux.HandleFunc("/api/forgot/question", func(w http.ResponseWriter, r *http.Request) {
+		if !a.validAdminHost(r) || !sameOrigin(r) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "非法的主机或来源"})
+			return
+		}
+		a.handleRecoveryQuestion(w, r)
+	})
+	mux.HandleFunc("/api/forgot/reset", func(w http.ResponseWriter, r *http.Request) {
+		if !a.validAdminHost(r) || !sameOrigin(r) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "非法的主机或来源"})
+			return
+		}
+		a.handleRecoveryReset(w, r)
+	})
 	mux.HandleFunc("/api/logout", func(w http.ResponseWriter, r *http.Request) {
 		if !a.validAdminHost(r) || !sameOrigin(r) {
 			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "非法的主机或来源"})
