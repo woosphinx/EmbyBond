@@ -117,8 +117,14 @@ jobs:
         run: |
           set -euo pipefail
           echo "Publishing $TAG (version $VERSION)"
+          NOTES="RELEASE_NOTES_v${VERSION}.md"
+          if [ -f "$NOTES" ]; then
+            echo "Using release notes from $NOTES"
+            NOTES_ARGS=(--notes-file "$NOTES")
+          else
+            NOTES_ARGS=(--notes "OpenWrt builds for aarch64 (arm64), x86_64 (amd64), armv7 and mipsel_24kc (mipsle). See README and TEST_REPORT.")
+          fi
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "EmbyBond $TAG" \
-              --notes "OpenWrt builds for aarch64 (arm64), x86_64 (amd64), armv7 and mipsel_24kc (mipsle). Security, memory, concurrency and HTTP/WebSocket hardening release; see README and TEST_REPORT. Install from SSH or ttyd with scripts/install-oneclick.sh."
+            gh release create "$TAG" --title "EmbyBond $TAG" "${NOTES_ARGS[@]}"
           fi
           gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber
