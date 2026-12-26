@@ -1,5 +1,5 @@
 name: Build OpenWrt release
-# Release pipeline for EmbyBond v0.3.3+ (includes VMess protocol support).
+# Release pipeline for EmbyBond v0.3.4+ (browser admin setup with recovery question and CLI reset).
 
 on:
   push:
