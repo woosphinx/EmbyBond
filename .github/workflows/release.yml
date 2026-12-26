@@ -16,20 +16,44 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+          cache: false
 
-      - name: Test
-        run: go test ./... -count=1
+      - name: Vet and test
+        run: |
+          go vet ./...
+          go test ./... -count=1 -timeout 10m
 
-      - name: Build multi-architecture OpenWrt bundles
+      - name: Resolve version
+        id: ver
         shell: bash
         run: |
           set -euo pipefail
+          VERSION="$(sed -n 's/^[[:space:]]*Version = "\(.*\)"/\1/p' internal/version/version.go | head -n1)"
+          [ -n "$VERSION" ] || { echo "could not read version from internal/version/version.go"; exit 1; }
+          case "$VERSION" in
+            *-dev*) echo "refusing to release a dev version: $VERSION"; exit 1;;
+          esac
+          COMMIT="$(git rev-parse --short=12 HEAD)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Build multi-architecture OpenWrt bundles
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          COMMIT: ${{ steps.ver.outputs.commit }}
+        run: |
+          set -euo pipefail
           mkdir -p dist
+          LDFLAGS="-s -w -X embybond/internal/version.Version=${VERSION} -X embybond/internal/version.Commit=${COMMIT}"
           build_arch() {
             name="$1"; goarch="$2"; goarm="${3:-}"; gomips="${4:-}"
             echo "=== building $name (GOARCH=$goarch GOARM=$goarm GOMIPS=$gomips) ==="
@@ -38,7 +62,7 @@ jobs:
             if [ -n "$gomips" ]; then export GOMIPS="$gomips"; else unset GOMIPS || true; fi
 
             bin="embybond-linux-$name"
-            go build -trimpath -ldflags="-s -w" -o "$bin" ./cmd/embybond
+            go build -trimpath -ldflags="$LDFLAGS" -o "$bin" ./cmd/embybond
 
             stage="dist/embybond-openwrt-$name"
             rm -rf "$stage"
@@ -64,19 +88,37 @@ jobs:
           build_arch mipsle mipsle "" softfloat
           ls -lh dist
 
+      - name: Verify built versions
+        shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          COMMIT: ${{ steps.ver.outputs.commit }}
+        run: |
+          set -euo pipefail
+          for a in arm64 amd64 armv7 mipsle; do
+            [ -x "embybond-linux-$a" ] || { [ -f "embybond-linux-$a" ] && chmod +x "embybond-linux-$a"; }
+            echo "--- $a ---"
+            # Cross-built binaries for non-host arches cannot run here except amd64.
+            if [ "$a" = "amd64" ]; then
+              out="$(./embybond-linux-amd64 --version)"
+              echo "$out"
+              echo "$out" | grep -q "embybond ${VERSION}"
+              echo "$out" | grep -q "${COMMIT}"
+            fi
+          done
+
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ steps.ver.outputs.version }}
+          TAG: ${{ steps.ver.outputs.tag }}
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="$(sed -n 's/^const Version = "\(.*\)"/\1/p' internal/admin/admin.go | head -n1)"
-          [ -n "$VERSION" ] || { echo "could not read version"; exit 1; }
-          TAG="v$VERSION"
-          echo "Publishing $TAG"
+          echo "Publishing $TAG (version $VERSION)"
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "EmbyBond $TAG" \
-              --notes "OpenWrt builds for aarch64 (arm64, tested), x86_64 (amd64), armv7 and mipsel_24kc (mipsle). Install from SSH or ttyd with scripts/install-oneclick.sh."
+              --notes "OpenWrt builds for aarch64 (arm64), x86_64 (amd64), armv7 and mipsel_24kc (mipsle). Security, memory, concurrency and HTTP/WebSocket hardening release; see README and TEST_REPORT. Install from SSH or ttyd with scripts/install-oneclick.sh."
           fi
           gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber

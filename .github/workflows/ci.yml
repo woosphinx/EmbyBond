@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l cmd internal)"
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+      - name: Go vet
+        run: go vet ./...
+      - name: Unit and integration tests
+        run: go test ./... -count=1 -timeout 10m
+      - name: Race detector
+        run: go test -race ./... -count=1 -timeout 15m
+      - name: Race detector concurrency stress (20 runs)
+        run: go test -race ./internal/proxy -run 'TestStatusConcurrentMappingChurn|TestBufferOwnershipDoubleRelease' -count=20 -timeout 10m
+      - name: Cross-compile all OpenWrt targets
+        run: |
+          set -euo pipefail
+          export CGO_ENABLED=0 GOOS=linux
+          GOARCH=arm64 go build -trimpath -o /tmp/eb-arm64 ./cmd/embybond
+          GOARCH=amd64 go build -trimpath -o /tmp/eb-amd64 ./cmd/embybond
+          GOARCH=arm GOARM=7 go build -trimpath -o /tmp/eb-armv7 ./cmd/embybond
+          GOARCH=mipsle GOMIPS=softfloat go build -trimpath -o /tmp/eb-mipsle ./cmd/embybond
