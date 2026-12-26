@@ -223,6 +223,72 @@ func TestSameLengthDifferentContentFallsBackSafely(t *testing.T) {
 	}
 }
 
+func TestETaglessOriginStrictAndSampledModes(t *testing.T) {
+	setNoETag := func(env *testEnv, mutateB bool) {
+		env.stateA.mu.Lock()
+		env.stateA.etag = ""
+		env.stateA.mu.Unlock()
+		env.stateB.mu.Lock()
+		env.stateB.etag = ""
+		env.stateB.mu.Unlock()
+		if mutateB {
+			env.stateB.mu.Lock()
+			env.stateB.data = append([]byte(nil), env.data...)
+			env.stateB.data[len(env.stateB.data)/2] ^= 0xFF
+			env.stateB.mu.Unlock()
+		}
+	}
+	const n = 1024 * 1024
+	t.Run("strict_falls_back_without_etag", func(t *testing.T) {
+		env := newTestEnv(t, nil) // default entity_validation=strict
+		setNoETag(env, false)
+		c := httpClient(20 * time.Second)
+		_, mediaPath := env.loginAndGetMapping(t, c)
+		resp, body, err := doRequest(t, c, "GET", env.httpSrv.URL+mediaPath, map[string]string{"Range": fmt.Sprintf("bytes=0-%d", n-1)})
+		if err != nil || resp.StatusCode != 206 || !equalBytes(body, env.data[:n]) {
+			t.Fatalf("strict fallback failed: err=%v status=%d len=%d", err, resp.StatusCode, len(body))
+		}
+		last := env.server.Status().RecentSessions
+		ss := last[len(last)-1]
+		if ss.Mode != "passthrough" || ss.ActualAggregate || ss.DualExitDelivered {
+			t.Fatalf("strict mode without ETag must not claim aggregation: %+v", ss)
+		}
+	})
+	t.Run("sampled_aggregates_without_etag", func(t *testing.T) {
+		env := newTestEnv(t, func(c *config.Config) { c.EntityValidation = "sampled" })
+		setNoETag(env, false)
+		c := httpClient(20 * time.Second)
+		_, mediaPath := env.loginAndGetMapping(t, c)
+		resp, body, err := doRequest(t, c, "GET", env.httpSrv.URL+mediaPath, map[string]string{"Range": fmt.Sprintf("bytes=0-%d", n-1)})
+		if err != nil || resp.StatusCode != 206 || !equalBytes(body, env.data[:n]) {
+			t.Fatalf("sampled aggregation failed: err=%v status=%d len=%d", err, resp.StatusCode, len(body))
+		}
+		last := env.server.Status().RecentSessions
+		ss := last[len(last)-1]
+		if ss.Mode != "aggregate" || ss.Status != "ok" || !ss.ActualAggregate || !ss.DualExitDelivered {
+			t.Fatalf("sampled mode did not aggregate: %+v", ss)
+		}
+	})
+	t.Run("sampled_rejects_same_length_different_content", func(t *testing.T) {
+		env := newTestEnv(t, func(c *config.Config) { c.EntityValidation = "sampled" })
+		setNoETag(env, true)
+		c := httpClient(20 * time.Second)
+		_, mediaPath := env.loginAndGetMapping(t, c)
+		resp, body, err := doRequest(t, c, "GET", env.httpSrv.URL+mediaPath, map[string]string{"Range": fmt.Sprintf("bytes=0-%d", n-1)})
+		if err != nil || resp.StatusCode != 206 || !equalBytes(body, env.data[:n]) {
+			t.Fatalf("sampled mismatch fallback failed: err=%v status=%d len=%d", err, resp.StatusCode, len(body))
+		}
+		last := env.server.Status().RecentSessions
+		ss := last[len(last)-1]
+		if ss.Mode != "passthrough" || ss.ActualAggregate {
+			t.Fatalf("mismatching exit was not excluded: %+v", ss)
+		}
+		if e := ss.Exits["B"]; e != nil && e.DeliveredBytes > 0 {
+			t.Fatalf("mismatching exit B delivered bytes: %+v", e)
+		}
+	})
+}
+
 func TestWebSocketUpgradeAndAdminCredentialIsolation(t *testing.T) {
 	env := newTestEnv(t, nil)
 	// 1) raw WebSocket handshake and bidirectional echo through the API proxy
@@ -677,6 +743,34 @@ func TestSmallGlobalBudgetNoDeadlockAndChunkLogRing(t *testing.T) {
 		t.Fatalf("chunks_total = %d want 160", last.ChunksTotal)
 	}
 }
+func TestBudgetSmallerThanWindowDoesNotDeadlock(t *testing.T) {
+	// Window allows 8 slots and ExitConcurrency*2 asks for 8 workers, but the
+	// global budget only holds two 1 MiB chunks. Slots/workers must be capped to
+	// the budget so the head-of-line chunk can always get a buffer.
+	env := newBigMediaEnv(t, 10<<30, func(c *config.Config) {
+		c.ChunkSizeKB = 1024
+		c.WindowMB = 8
+		c.GlobalBufferMB = 2
+		c.ExitConcurrency = 4
+		c.MaxActiveSessions = 1
+		c.HedgeDelayMS = 0
+	})
+	c := httpClient(12 * time.Second)
+	_, mediaPath := env.loginAndGetMapping(t, c)
+	const n = 6 << 20
+	for i := 0; i < 3; i++ {
+		resp, body, err := doRequest(t, c, "GET", env.httpSrv.URL+mediaPath, map[string]string{"Range": fmt.Sprintf("bytes=0-%d", n-1)})
+		if err != nil || resp.StatusCode != http.StatusPartialContent || len(body) != n {
+			t.Fatalf("iteration %d: err=%v resp=%v len=%d", i, err, resp, len(body))
+		}
+		verifyBigRange(t, body, 0)
+	}
+	bs := waitBudgetZero(t, env.server, 8*time.Second)
+	if bs.UsedBytes != 0 || bs.PeakBytes > bs.LimitBytes {
+		t.Fatalf("budget leak or overrun: %+v", bs)
+	}
+}
+
 func TestHTTPRangeEdgeCasesAndPassthroughSafety(t *testing.T) {
 	env := newTestEnv(t, nil)
 	c := httpClient(20 * time.Second)

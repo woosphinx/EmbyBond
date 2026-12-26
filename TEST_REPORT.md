@@ -1,11 +1,17 @@
 # EmbyBond 实测与兼容性说明
 
-适用版本：EmbyBond v0.3.0（自动化测试）与 v0.2.0（历史实机实测，仅作历史基线）  
+适用版本：EmbyBond v0.3.1（自动化测试 + 路由器隔离实例验证）与 v0.2.0（历史实机实测，仅作历史基线）  
 说明范围：家庭网络环境下的速度、数据完整性、客户端使用与资源占用。本文不包含设备型号、地理位置、线路服务商、服务器域名、账号信息、媒体名称或个人配置。
 
-## v0.3.0 整改验证（本地模拟环境，2026-12-26）
+## v0.3.1 整改验证（本地模拟 + 路由器隔离实例，2026-12-26）
 
-本节是 v0.3.0 代码的**新**测试结果，不沿用 v0.2.0 的实机结果。测试在开发电脑上使用本地 HTTPS 模拟 Emby 源、可控 Range 媒体源与模拟 SOCKS 出口完成；未使用真实 Emby 账号、节点密钥或媒体签名地址。
+本节是 v0.3.1 代码的**新**测试结果，不沿用 v0.2.0 的实机结果。本地测试在开发电脑上使用本地 HTTPS 模拟 Emby 源、可控 Range 媒体源与模拟 SOCKS 出口完成；路由器验证使用独立端口（不替换 8098 生产服务、不改动 PassWall）。均未在公开材料中使用真实 Emby 账号、节点密钥或媒体签名地址。
+
+### v0.3.1 相对 v0.3.0 的修复
+
+- **滑动窗口/全局预算死锁修复**：`aggregate()` 的槽位数与 Worker 数现在同时受 `global_buffer_mb / chunk_size_kb` 上限约束；新增 `TestBudgetSmallerThanWindowDoesNotDeadlock`（窗口 8 槽、并发配置 4×2=8 Worker、全局预算仅 2 个 1 MiB 块，连续 3 次 6 MiB Range 全部 206 且字节校验通过）。
+- **无强 ETag 媒体源的可选采样校验**：新增配置 `entity_validation`（默认 `strict`；可选 `sampled`）及管理面板高级选项。`sampled` 仍要求两条线路分别读取首/中/尾各 64 KiB 且 SHA-256 一致；新增 `TestETaglessOriginStrictAndSampledModes`（`strict` 无 ETag 回退单线路；`sampled` 无 ETag 聚合成功；`sampled` 同长度但中段内容不同的出口被排除）和 `TestEntityValidationMode`。
+- **管理面板测试与生产行为一致**：`/api/test` 依据所选 `entity_validation` 判断；`strict` 下无强 ETag 会提示改用 `sampled`，避免“测试说支持、生产却单线路”。
 
 ### 测试命令与结果
 
@@ -13,41 +19,48 @@
 | --- | --- | --- |
 | 格式化检查 | `gofmt -l cmd internal` | 通过（无输出） |
 | 静态检查 | `go vet ./...` | 通过 |
-| 全部自动化测试 | `go test ./... -count=1 -timeout 240s` | 通过：`internal/admin`、`internal/config`、`internal/passwall`、`internal/proxy` 全部 ok（proxy 约 37–38 秒） |
-| Race Detector | `go test -race ./... -count=1` | 本地 Windows 环境无 C 编译器（`gcc` 不可用，CGO 关闭），未在本机执行；已配置 `.github/workflows/ci.yml` 在 Linux amd64 上执行 `go test -race ./...` 与 20 次并发重复，需以该 CI 结果为准 |
-| 多架构交叉编译 | CI 中执行 arm64 / amd64 / armv7(7) / mipsle(softfloat) | 在 GitHub Actions 中验证；本地 Windows 可构建 arm64/amd64/armv7/mipsle |
+| 全部自动化测试 | `go test ./... -count=1 -timeout 240s` | 通过：`internal/admin`、`internal/config`、`internal/passwall`、`internal/proxy` 全部 ok（proxy 约 36 秒） |
+| Race Detector | `go test -race ./... -count=1` | 本地 Windows 无 C 编译器；由 GitHub Actions Linux amd64 CI 执行（含 20 次并发压力重复），结果见仓库 Actions |
+| 多架构交叉编译 | CI 执行 arm64 / amd64 / armv7(7) / mipsle(softfloat) | 由 GitHub Actions 验证；本地 Windows 可构建 arm64/amd64/armv7/mipsle |
 
 ### P0 验收证据（自动化测试名）
 
 | 任务 | 测试覆盖 | 状态 |
 | --- | --- | --- |
-| P0-1 管理端安全 | `TestAdminAnonymousCannotReadOrMutate`（匿名 401/403、文件不被写入）；`TestAdminPasswordHashAndSetupOnlyLoopback`（首次设置仅回环、无明文密码）；`TestAdminLoginSessionCSRFAndGuards`（登录/锁定/过期/登出、CSRF、Host/Origin/Content-Type、64 KiB 上限、非法 JSON、409 忙碌）；`TestAdminLogSanitization`（密码/Token/Cookie/UUID/签名 URL 脱敏）；`TestWebSocketUpgradeAndAdminCredentialIsolation`（管理 Cookie/CSRF 不转发上游、无关 Cookie 保留）；管理端与 Emby 认证分离 | 已修改并通过本地测试；真实路由器未重测 |
-| P0-2 全局内存控制 | `TestSlidingWindowLargeFilesMemory`（10/50/100 GiB 模拟文件，读 8 MiB；全局预算 4 MiB，实测峰值 2–2.5 MiB，结束后归零）；`TestSmallGlobalBudgetNoDeadlockAndChunkLogRing`（64 KiB 块、2 MiB 全局预算、10 MiB 请求 160 块无死锁，分块日志环形上限 128）；`TestLargeFileCancelSeekAndConcurrency`（读 8 MiB 后取消、双并发聚合会话、连续 100 次 Seek/取消，预算归零）；`TestBufferOwnershipDoubleRelease`（重复释放幂等）；`TestConfigValidationRejectsUnsafeTuning` 等 | 已修改并通过本地模拟测试；256 MB 实机 RSS 未重测 |
-| P0-3 并发安全 | `TestStatusConcurrentMappingChurn`（8 goroutine 创建/删除/过期映射、注册/结束会话、状态读取与 JSON 编码同时执行）；本地普通测试通过；Race 结果以 CI 为准 | 已修改并通过普通测试；Race 待 CI |
+| P0-1 管理端安全 | `TestAdminAnonymousCannotReadOrMutate`（匿名 401/403、文件不被写入）；`TestAdminPasswordHashAndSetupOnlyLoopback`（首次设置仅回环、无明文密码）；`TestAdminLoginSessionCSRFAndGuards`（登录/锁定/过期/登出、CSRF、Host/Origin/Content-Type、64 KiB 上限、非法 JSON、409 忙碌）；`TestAdminLogSanitization`；`TestWebSocketUpgradeAndAdminCredentialIsolation`（管理 Cookie/CSRF 不转发上游）；真实 ARM64 路由器隔离实例验证：匿名 401、登录后 200、无 CSRF 写操作 403、登出后 401 | 已修改并通过本地自动化测试与真实路由器隔离实例验证 |
+| P0-2 全局内存控制 | `TestSlidingWindowLargeFilesMemory`（10/50/100 GiB 模拟文件，读 8 MiB；预算峰值不超限、结束后归零）；`TestSmallGlobalBudgetNoDeadlockAndChunkLogRing`；新增 `TestBudgetSmallerThanWindowDoesNotDeadlock`；`TestLargeFileCancelSeekAndConcurrency`（读 8 MiB 后取消、双并发、连续 100 次 Seek/取消）；`TestBufferOwnershipDoubleRelease`；`TestConfigValidationRejectsUnsafeTuning` | 已修改并通过本地模拟测试；隔离实例 RSS 约 14.8 MB（含 2 MiB 聚合探针，非 30 分钟长测峰值） |
+| P0-3 并发安全 | `TestStatusConcurrentMappingChurn`（8 goroutine 创建/删除/过期映射、注册/结束会话、状态读取与 JSON 编码）；Race 结果以 CI 为准 | 已修改并通过普通测试；Race 由 CI 验证 |
 
-> 10/50/100 GiB 大文件测试只声明长度并按区间生成确定性字节，不生成真实 100 GiB 文件，因此耗时仅代表模拟环境，不代表真实网络吞吐。全局预算仅统计应用层媒体缓冲（下载中、待写出、预取、对冲/重试、等待写出），不等于整个进程 RSS 上限。
+> 10/50/100 GiB 大文件测试只声明长度并按区间生成确定性字节，不生成真实文件；耗时代表模拟环境，不代表真实网络吞吐。全局预算仅统计应用层媒体缓冲，不等于整个进程 RSS 上限。
 
 ### P1 验收证据
 
 | 任务 | 测试覆盖 | 状态 |
 | --- | --- | --- |
-| P1-4 HTTP 与故障回退 | `TestIfRangeAndHeadFallback`（If-Range/Range 透传、HEAD 无正文）；`TestHTTPErrorStatusesAndStats`（403 506 字节正文、429 带 Retry-After、500 均返回原状态、`upstream_error`、不计交付、错误正文计入 error_bytes、无出口重试放大）；`TestHTTPRangeEdgeCasesAndPassthroughSafety`（404、416+Content-Range、多 Range 透传、源站忽略 Range 返回 200 完整对象不拼接）；`TestSameLengthDifferentContentFallsBackSafely`（同长度同 ETag 类型但中段字节不同，抽样 SHA-256 发现并回退单线路）；`TestExternalHeadersIfRange`（不转发 Cookie/X-Emby-Token） | 已修改并通过本地测试；ETag 在分块中途变化由 `tryChunk` 校验失败中止（代码路径已覆盖到 ETag/Last-Modified/Content-Range/长度不一致即失败；未单列独立测试） |
-| P1-5 统计准确性 | `TestOverlapMSRequirements`（测试 A：仅 A 两个嵌套区间重叠=0；测试 B：A 活跃 100 ms、B 活跃 100 ms、双线路重叠 50 ms、比例 0.5；零分母=0）；`TestHTTPErrorStatusesAndStats`（错误正文不计交付）；对冲输掉计入 discarded/HedgeBytes 不算失败；面板展示字段与后端对齐 | 已修改并通过本地测试；尚未在真实双线路下重新测速 |
-| P1-6 WebSocket 与控制面故障恢复 | `TestWebSocketUpgradeAndAdminCredentialIsolation`（原生 TCP 握手 101 + 双向原始字节回显 + 关闭）；`TestAPIFailoverTransportSafety`（GET 传输失败切备用；POST 与 Upgrade 请求绝不重试） | 已修改并通过本地测试；真实客户端 WebSocket 长连未重测 |
-| P1-7 工程与配置回滚 | `TestAdminRollbackFailureIsReportedAndRestoresConfig`（无 init 服务时应用失败：旧配置恢复、明确报告“回滚失败”与旧线路/旧代理失败）；`TestAdminBackupAndRestoreFileErrors`（目录备份失败、恢复失败、缺失文件容忍）；`TestAdminVersionMatchesUnifiedVersion`；CI 配置 gofmt/vet/test/race/交叉编译；Release 从 `internal/version/version.go` 读取版本并注入 ldflags | 已修改并通过本地测试；回滚健康检查使用真实本地 HTTP 与 TCP 端口，未在路由器上制造破坏性故障 |
-| P2-8 播放性能与公平带宽实验 | 未执行 | 本轮按用户要求优先 P0/P1，尚未开始 P2；不引用旧数据作为 v0.3.0 结论 |
+| P1-4 HTTP 与故障回退 | `TestIfRangeAndHeadFallback`；`TestHTTPErrorStatusesAndStats`（403/429/500、`Retry-After`、`upstream_error`、错误正文计入 error_bytes、不重试放大）；`TestHTTPRangeEdgeCasesAndPassthroughSafety`（404、416、多 Range、忽略 Range 返回 200）；`TestSameLengthDifferentContentFallsBackSafely`；`TestETaglessOriginStrictAndSampledModes`（无 ETag 严格回退、采样聚合、同长度异内容拒绝）；`TestExternalHeadersIfRange`；集成测试 `B_etag_mismatch_retried_on_A` 及下载中 ETag 变化中止测试 | 已修改并通过本地测试 |
+| P1-5 统计准确性 | `TestOverlapMSRequirements`（同出口嵌套区间不重复计并行；双出口重叠 50/100 ms、比例 0.5；零分母=0）；`TestHTTPErrorStatusesAndStats`；对冲输掉计入 discarded/HedgeBytes 不算失败；真实路由器隔离实例 2 MiB 聚合：delivered=2,097,152、A/B 各交付 1,048,576、`dual_exit_delivered=true`、`parallel_delivered=true`、overlap_ms=5446、A/B 上游读取 1,460,032/1,492,361、冗余 855,241 | 已修改并通过本地测试与真实双线路隔离实例验证；公平带宽对照未做 |
+| P1-6 WebSocket 与控制面故障恢复 | `TestWebSocketUpgradeAndAdminCredentialIsolation`（原生 TCP 握手 101 + 双向原始字节回显 + 关闭）；`TestAPIFailoverTransportSafety`（GET 传输失败切备用；POST 与 Upgrade 不重试） | 已修改并通过本地测试；真实客户端 WS 长连未重测 |
+| P1-7 工程与配置回滚 | `TestAdminRollbackFailureIsReportedAndRestoresConfig`；`TestAdminBackupAndRestoreFileErrors`；`TestAdminVersionMatchesUnifiedVersion`；CI 配置 gofmt/vet/test/race/交叉编译；Release 从 `internal/version/version.go` 读取版本并注入 ldflags | 已修改并通过本地测试；未在路由器制造破坏性故障 |
+| P2-8 播放性能与公平带宽实验 | 未执行 | 本轮按用户要求优先 P0/P1，尚未开始 P2；不引用旧数据 |
 
-### v0.3.0 已知限制与未完成项
+### 路由器隔离实例验证详情（非破坏性）
 
-- 路由器实机切换、真实 PassWall 节点下 30 分钟播放、温度/内存/CPU 复测尚未执行；需要用户授权维护时段，未改动路由器现有 PassWall、默认路由或防火墙。
-- 生产构建的 `go test -race` 以 GitHub Actions 结果为准，本机环境不支持 CGO。
-- 媒体域名白名单目前通过管理面板测试发现后需管理员点击应用确认写入，未实现单独的“待确认域名队列”。
+- 在真实 ARM64 OpenWrt 路由器上临时运行含 v0.3.1 修复的程序，监听独立端口 `18098`，复用现有两条真实线路（10901/10902），临时配置仅增加 `"entity_validation": "sampled"`；验证结束后已停止并清理 `/tmp` 临时文件，未改动生产 8098 服务、PassWall 节点、默认路由或防火墙。
+- 管理端隔离实例（`127.0.0.1:18099`，临时认证文件）：匿名 `/api/state` 401、匿名 `/api/apply` 401、错误密码登录 401、正确登录返回 CSRF、登录后 `/api/state` 200 且 version=0.3.0（该构建早于版本号提升）、无 CSRF `/api/apply` 403、登出 200、登出后 `/api/state` 401、重新登录后错误 CSRF 的 `/api/apply` 403。
+- 真实 Emby 媒体源响应：HTTP 206、`Accept-Ranges: bytes`、无 ETag、无 Last-Modified；因此 v0.3.0 的默认 `strict` 会判定无法确认实体而回退单线路——这是本次新增 `sampled` 模式的直接原因。
+- 隔离代理 `18098`：真实 Emby 登录 200、获取 302 媒体映射、2×128 KiB Range 206；2 MiB Range 返回 206、`Content-Range: bytes 0-2097151/4812197272`、长度 2,097,152 字节；会话 `mode=aggregate`、`status=ok`、`actual_aggregate=true`、`dual_exit_delivered=true`、`parallel_delivered=true`，A/B 各 2 块 1,048,576 字节、0 失败 0 重试，`overlap_ms=5446`，上游读取合计 2,952,393、冗余 855,241（对冲产生）；隔离进程 VmRSS 约 14.8 MB。
+
+### v0.3.1 已知限制与未完成项
+
+- 生产 8098 正式切换、真实 PassWall 节点下 30 分钟原生客户端播放、温度/内存/CPU 长测、同总并发数公平带宽对照实验尚未完成，不引用旧 v0.2.0 数据替代。
+- `entity_validation=sampled` 的局限：源站没有 ETag/Last-Modified 时无法识别播放途中源文件被原位替换；仅建议在自己可控的媒体源上使用。
+- 生产构建的 `go test -race` 以 GitHub Actions 结果为准；本机环境不支持 CGO。
+- 媒体域名白名单通过管理面板测试发现后需管理员确认并应用，未实现单独的待确认域名队列。
 - 管理面板为局域网 HTTP；远程访问需 SSH 隧道、VPN 或 HTTPS 反向代理。
-- 控制面自动故障切换仅覆盖可安全重放的 GET/HEAD 且主线路存在另一 SOCKS 出口；登录等 POST 失败时不会自动重发，需要客户端重试。
+- 控制面自动故障切换仅覆盖可安全重放的 GET/HEAD 且主线路存在另一 SOCKS 出口；POST 失败不会自动重发，需要客户端重试。
 
 ---
-
-## v0.2.0 历史实机实测（保留作基线，不代表 v0.3.0 已实机验证）
+## v0.2.0 历史实机实测（保留作基线，不代表 v0.3.1 已实机验证）
 
 适用版本：EmbyBond v0.2.0
 

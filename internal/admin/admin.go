@@ -243,7 +243,9 @@ type ProxyState struct {
 	Path       string   `json:"path"`
 	MediaHosts []string `json:"media_hosts"`
 	Aggregate  bool     `json:"aggregate"`
-	EmbyURL    string   `json:"emby_url"`
+	// EntityValidation is "strict" (default; needs strong ETag) or "sampled".
+	EntityValidation string `json:"entity_validation"`
+	EmbyURL          string `json:"emby_url"`
 }
 
 type ExitsState struct {
@@ -332,8 +334,9 @@ func (a *Admin) State() State {
 		st.Proxy = ProxyState{
 			Listen: cfg.Listen, Host: host, Port: port,
 			Origin: cfg.Origin, Path: originPath, MediaHosts: append([]string{}, cfg.MediaHosts...),
-			Aggregate: cfg.Aggregate,
-			EmbyURL:   fmt.Sprintf("http://%s:%d", a.d.LANIP, port),
+			Aggregate:        cfg.Aggregate,
+			EntityValidation: cfg.EntityValidation,
+			EmbyURL:          fmt.Sprintf("http://%s:%d", a.d.LANIP, port),
 		}
 		if len(cfg.Exits) >= 2 {
 			st.Exits.Socks = []string{cfg.Exits[0].Socks, cfg.Exits[1].Socks}

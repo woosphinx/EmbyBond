@@ -46,6 +46,15 @@ type Config struct {
 	GlobalBufferMB int `json:"global_buffer_mb"`
 	// MaxActiveSessions limits concurrent aggregation requests.
 	MaxActiveSessions int `json:"max_active_sessions"`
+	// EntityValidation controls how media entity identity across exits is
+	// confirmed before aggregation:
+	//   "strict"  (default) requires a matching strong ETag, otherwise a safe
+	//             single-exit pass-through is used;
+	//   "sampled" additionally allows origins without ETag/Last-Modified after
+	//             comparing prefix/middle/suffix SHA-256 samples on every exit.
+	// Sampled mode cannot detect an entity change mid-stream if the origin
+	// provides no ETag/Last-Modified; its limitation is documented in README.
+	EntityValidation string `json:"entity_validation,omitempty"`
 
 	// TLSInsecureSkipVerify is for local automated tests only. Never enable in production.
 	TLSInsecureSkipVerify bool `json:"tls_insecure_skip_verify,omitempty"`
@@ -68,6 +77,7 @@ func Default() *Config {
 		LogLevel:          "info",
 		GlobalBufferMB:    12,
 		MaxActiveSessions: 2,
+		EntityValidation:  "strict",
 	}
 }
 
@@ -147,6 +157,13 @@ func (c *Config) Finalize() error {
 	}
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
+	}
+	c.EntityValidation = strings.ToLower(strings.TrimSpace(c.EntityValidation))
+	if c.EntityValidation == "" {
+		c.EntityValidation = "strict"
+	}
+	if c.EntityValidation != "strict" && c.EntityValidation != "sampled" {
+		return fmt.Errorf("entity_validation must be \"strict\" or \"sampled\"")
 	}
 	// Validate explicit tuning limits instead of silently creating a configuration
 	// the router cannot afford. Zero values (old configs without the field) fall

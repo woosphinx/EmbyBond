@@ -43,6 +43,9 @@ type mediaMeta struct {
 	lastModified string
 	encoding     string
 	probedAt     time.Time
+	// sampled is true when the origin has no strong ETag and aggregation was
+	// enabled via entity_validation=sampled after multi-window hash checks.
+	sampled bool
 }
 
 type mapping struct {

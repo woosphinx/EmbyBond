@@ -173,6 +173,14 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
         <label class="hint" style="display:flex;align-items:center;gap:8px;cursor:pointer">
           <input type="checkbox" id="aggregate" checked style="width:auto"> 启用双线路聚合（取消后仅单线路普通转发）
         </label>
+        <div class="field" style="margin-top:14px">
+          <label for="entityValidation">无 ETag 媒体源的实体校验（高级）</label>
+          <select id="entityValidation">
+            <option value="strict">严格（默认）：必须有强 ETag，否则只走单线路</option>
+            <option value="sampled">采样校验：比对首/中/尾各 64 KiB 后允许双线路聚合</option>
+          </select>
+          <span class="hint">部分自建 Emby 或对象存储不返回 ETag / 修改时间。严格模式在这些源站只会单线路转发；采样校验可以启用双线路聚合，但无法识别播放途中源文件被替换的情况。不确定时先用严格模式测试。</span>
+        </div>
       </div>
 
       <div class="card">
@@ -313,6 +321,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     $('serverPath').value = origin.path;
     $('mediaHosts').value = (p.media_hosts || []).join('\n');
     $('aggregate').checked = p.aggregate !== false;
+    $('entityValidation').value = p.entity_validation === 'sampled' ? 'sampled' : 'strict';
     if(!$('listenPort').value){
       $('listenPort').value = p.port || state.suggested_port || 8098;
     }
@@ -501,7 +510,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     const a = $('nodeA').value, b = $('nodeB').value;
     if(!a || !b){ out.innerHTML = '<div class="alert bad">请先选择两条线路。</div>'; return; }
     if(a === b){ out.innerHTML = '<div class="alert bad">线路 A 和线路 B 不能选择同一个节点。</div>'; return; }
-    const payload = Object.assign({node_a:a, node_b:b, username:$('testUser').value.trim(), password:$('testPass').value}, originPayload());
+    const payload = Object.assign({node_a:a, node_b:b, username:$('testUser').value.trim(), password:$('testPass').value, entity_validation:$('entityValidation').value}, originPayload());
     btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>正在测试…';
     out.innerHTML = '<div class="alert">正在临时启动两条线路并测试，通常需要 5–20 秒，请不要关闭页面…</div>';
     try{
@@ -543,7 +552,8 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     if(!hosts.length){ out.innerHTML = '<div class="alert bad">请先点击“测试”自动检测媒体域名，或手动填写媒体域名白名单。</div>'; return; }
     const payload = Object.assign({
       listen_port: port, node_a:a, node_b:b,
-      media_hosts: hosts, aggregate: $('aggregate').checked
+      media_hosts: hosts, aggregate: $('aggregate').checked,
+      entity_validation: $('entityValidation').value
     }, originPayload());
     btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>正在保存并重启服务…';
     out.innerHTML = '<div class="alert">正在写入配置并重启 EmbyBond 与专用线路服务，请稍候…</div>';

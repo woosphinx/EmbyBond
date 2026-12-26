@@ -304,9 +304,11 @@ func (s *Server) probeOne(ctx context.Context, e *Exit, m *mapping, hdr http.Hea
 }
 
 // sampleWindows returns deterministic verification ranges (prefix, middle,
-// suffix) used to compare actual bytes across exits when a strong ETag is
-// present. This catches origins that reuse an ETag/length across different
-// content without ever doubling the whole video transfer.
+// suffix) used to compare actual bytes across exits. In strict mode a strong
+// ETag is also required; in sampled mode these byte comparisons are the only
+// cross-exit content evidence (so all windows must match). This catches most
+// origins that reuse a length across different content without doubling the
+// whole video transfer.
 func sampleWindows(total int64) [][2]int64 {
 	const sampleSize = 64 * 1024
 	if total <= 0 {
@@ -379,19 +381,31 @@ func isStrongETag(etag string) bool {
 	return etag != "" && !strings.HasPrefix(etag, "W/") && strings.HasPrefix(etag, "\"")
 }
 
-func metaConsistent(base, other *mediaMeta) bool {
+func metaConsistent(base, other *mediaMeta, sampled bool) bool {
 	if base.total != other.total || base.encoding != other.encoding {
 		return false
 	}
-	// Without a reliable strong validator two responses with the same length
-	// may still be different entities. Default to the safe single-exit path.
-	if !isStrongETag(base.etag) || base.etag != other.etag {
+	// Strict mode requires a matching strong ETag. Sampled mode accepts an
+	// exact match (including both empty) but still rejects conflicting ETags.
+	if base.etag != other.etag {
+		return false
+	}
+	if !isStrongETag(base.etag) && !sampled {
 		return false
 	}
 	if base.lastModified != "" && other.lastModified != "" && base.lastModified != other.lastModified {
 		return false
 	}
 	return true
+}
+
+// etagAcceptable validates a per-chunk response ETag against the mapping's
+// probed entity. Empty+empty is only accepted in sampled mode.
+func etagAcceptable(meta *mediaMeta, got string) bool {
+	if got != meta.etag {
+		return false
+	}
+	return isStrongETag(meta.etag) || meta.sampled
 }
 
 // probeMetadata probes every configured exit concurrently with a 1-byte range
@@ -447,31 +461,38 @@ func (s *Server) probeMetadata(ctx context.Context, m *mapping, clientHdr http.H
 		return nil, nil, errProbeUnavailable
 	}
 	base := &outs[baseIdx]
-	// If no strong ETag is available, deliberately keep only the base exit so
-	// callers fall back to a single safe pass-through instead of risking a
-	// corrupt splice of two same-length but different entities.
-	meta := base.meta
+	meta := *base.meta
 	active := []*Exit{base.exit}
-	if !isStrongETag(meta.etag) {
-		s.events.add(Event{Kind: "probe", Exit: base.exit.Name, Status: base.status, Error: "no strong ETag; aggregation disabled for this mapping"})
-	} else {
-		baseSamples, sampleErr := s.sampleHashes(pctx, base.exit, m, meta, clientHdr)
+	// Validate actual bytes across exits in both modes. In strict mode this is
+	// additionally gated by a strong ETag. In sampled mode it is the only
+	// content check and the limitation (no mid-stream version detection when
+	// the origin has neither ETag nor Last-Modified) is reported in the event.
+	sampleVerify := isStrongETag(meta.etag) || s.cfg.EntityValidation == "sampled"
+	if sampleVerify && !isStrongETag(meta.etag) {
+		meta.sampled = true
+	}
+	var baseSamples [][32]byte
+	var sampleErr error
+	if sampleVerify {
+		baseSamples, sampleErr = s.sampleHashes(pctx, base.exit, m, &meta, clientHdr)
+	}
+	if isStrongETag(meta.etag) || meta.sampled {
 		for i := range outs {
 			if i == baseIdx {
 				continue
 			}
 			o := &outs[i]
 			switch {
-			case o.err == nil && o.meta != nil && metaConsistent(meta, o.meta):
+			case o.err == nil && o.meta != nil && metaConsistent(&meta, o.meta, meta.sampled):
 				if sampleErr != nil {
 					s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: "base content sample failed; exit excluded"})
 					continue
 				}
-				candSamples, err := s.sampleHashes(pctx, o.exit, m, meta, clientHdr)
+				candSamples, err := s.sampleHashes(pctx, o.exit, m, &meta, clientHdr)
 				if err == nil && hashesEqual(baseSamples, candSamples) {
 					active = append(active, o.exit)
 				} else {
-					s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: "same length/etag but sample bytes differ; exit excluded"})
+					s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: "same length/validator but sample bytes differ; exit excluded"})
 				}
 			case o.err == nil && o.meta != nil:
 				s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: "entity mismatch; exit excluded"})
@@ -481,15 +502,27 @@ func (s *Server) probeMetadata(ctx context.Context, m *mapping, clientHdr http.H
 				s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: "non-206 probe; exit excluded"})
 			}
 		}
+	} else {
+		s.events.add(Event{Kind: "probe", Exit: base.exit.Name, Status: base.status, Error: "no strong ETag; set entity_validation=sampled to allow sampled aggregation"})
 	}
-	m.meta = meta
+	// If sampling failed on the base exit, never aggregate: fall back to the
+	// single base exit even if another exit looked compatible.
+	if sampleErr != nil {
+		active = []*Exit{base.exit}
+		s.events.add(Event{Kind: "probe", Exit: base.exit.Name, Status: base.status, Error: "base content sample failed; aggregation disabled"})
+	}
+	m.meta = &meta
 	m.active = active
+	verifyMsg := "entity verified"
+	if meta.sampled {
+		verifyMsg = "entity verified (sampled; no strong ETag)"
+	}
 	s.events.add(Event{
 		Kind: "probe", Status: http.StatusPartialContent,
 		Exit: strings.Join(exitNames(active), "+"), ContentRange: FormatContentRange(0, 0, meta.total),
-		Msg: "entity verified", Bytes: int64(len(active)),
+		Msg: verifyMsg, Bytes: int64(len(active)),
 	})
-	return meta, active, nil
+	return &meta, active, nil
 }
 
 func (s *Server) serveMappedMedia(w http.ResponseWriter, r *http.Request, m *mapping) {
@@ -637,7 +670,7 @@ func (s *Server) tryChunk(ctx context.Context, m *mapping, meta *mediaMeta, e *E
 			failErr = errors.New("content-range mismatch")
 		case ce != "" && ce != "identity":
 			failErr = fmt.Errorf("content-encoding %s", ce)
-		case !isStrongETag(meta.etag) || resp.Header.Get("ETag") != meta.etag:
+		case !etagAcceptable(meta, resp.Header.Get("ETag")):
 			failErr = errors.New("etag mismatch")
 		case meta.lastModified != "" && resp.Header.Get("Last-Modified") != meta.lastModified:
 			failErr = errors.New("last-modified mismatch")
@@ -982,9 +1015,15 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 		return false, errors.New("empty range")
 	}
 	maxSlots := int(s.cfg.WindowBytes() / chunkSize)
-	needWorkers := len(active) * s.cfg.ExitConcurrency
-	if maxSlots < needWorkers {
-		maxSlots = needWorkers
+	// Never allow more in-flight chunk slots than the global buffer budget can
+	// hold. Otherwise a slow head-of-line chunk can find every buffer pinned by
+	// later chunks waiting behind it in their result slots, which is a deadlock.
+	budgetSlots := int(s.cfg.GlobalBufferBytes() / chunkSize)
+	if budgetSlots < 1 {
+		budgetSlots = 1
+	}
+	if maxSlots > budgetSlots {
+		maxSlots = budgetSlots
 	}
 	if maxSlots > 32 {
 		maxSlots = 32
@@ -994,6 +1033,21 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	}
 	if int64(maxSlots) > totalChunks {
 		maxSlots = int(totalChunks)
+	}
+	// Match worker count to the fixed slot count (and never exceed the
+	// configured per-exit concurrency). Each worker can always obtain one
+	// buffer because slots <= budget chunks.
+	needWorkers := len(active) * s.cfg.ExitConcurrency
+	workerCount := needWorkers
+	if workerCount > maxSlots {
+		workerCount = maxSlots
+	}
+	if workerCount < 1 {
+		workerCount = 1
+	}
+	workerOwners := make([]*Exit, 0, workerCount)
+	for i := 0; i < workerCount; i++ {
+		workerOwners = append(workerOwners, active[i%len(active)])
 	}
 	// Fixed-size ring: only maxSlots result slots exist regardless of whether
 	// the file is 10 MiB or 100 GiB.
@@ -1020,33 +1074,31 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	var nextIdx atomic.Int64
 	nextIdx.Store(-1)
 	var wg sync.WaitGroup
-	for _, e := range active {
-		for c := 0; c < s.cfg.ExitConcurrency; c++ {
-			wg.Add(1)
-			go func(owner *Exit) {
-				defer wg.Done()
-				for {
-					select {
-					case slots <- struct{}{}:
-					case <-ctx.Done():
-						return
-					}
-					idx := nextIdx.Add(1)
-					if idx >= totalChunks {
-						<-slots
-						return
-					}
-					cStart := rangeStart + idx*chunkSize
-					cEnd := cStart + chunkSize - 1
-					if cEnd > rangeEnd {
-						cEnd = rangeEnd
-					}
-					expected := int(cEnd - cStart + 1)
-					res := s.fetchChunk(ctx, m, meta, active, owner, idx, cStart, cEnd, expected, sess, clientHdr, sid)
-					slotChs[idx%int64(maxSlots)] <- res
+	for _, owner := range workerOwners {
+		wg.Add(1)
+		go func(owner *Exit) {
+			defer wg.Done()
+			for {
+				select {
+				case slots <- struct{}{}:
+				case <-ctx.Done():
+					return
 				}
-			}(e)
-		}
+				idx := nextIdx.Add(1)
+				if idx >= totalChunks {
+					<-slots
+					return
+				}
+				cStart := rangeStart + idx*chunkSize
+				cEnd := cStart + chunkSize - 1
+				if cEnd > rangeEnd {
+					cEnd = rangeEnd
+				}
+				expected := int(cEnd - cStart + 1)
+				res := s.fetchChunk(ctx, m, meta, active, owner, idx, cStart, cEnd, expected, sess, clientHdr, sid)
+				slotChs[idx%int64(maxSlots)] <- res
+			}
+		}(owner)
 	}
 
 	drainSlots := func() {

@@ -117,3 +117,23 @@ func TestLowMemoryRouterSuggestedProfileValid(t *testing.T) {
 		t.Fatalf("low-memory profile rejected: %v", err)
 	}
 }
+
+func TestEntityValidationMode(t *testing.T) {
+	c := validCfg()
+	if err := c.Finalize(); err != nil {
+		t.Fatalf("default finalize: %v", err)
+	}
+	if c.EntityValidation != "strict" {
+		t.Fatalf("default entity_validation = %q want strict", c.EntityValidation)
+	}
+	c = validCfg()
+	c.EntityValidation = "SAMPLED"
+	if err := c.Finalize(); err != nil || c.EntityValidation != "sampled" {
+		t.Fatalf("sampled mode rejected/normalized wrong: err=%v mode=%q", err, c.EntityValidation)
+	}
+	c = validCfg()
+	c.EntityValidation = "loose"
+	if err := c.Finalize(); err == nil {
+		t.Fatalf("invalid entity_validation accepted")
+	}
+}

@@ -24,14 +24,15 @@ import (
 )
 
 type TestRequest struct {
-	NodeA      string `json:"node_a"`
-	NodeB      string `json:"node_b"`
-	ServerHost string `json:"server_host"`
-	ServerPort int    `json:"server_port"`
-	ServerPath string `json:"server_path"`
-	Origin     string `json:"origin"`
-	Username   string `json:"username"`
-	Password   string `json:"password"`
+	NodeA            string `json:"node_a"`
+	NodeB            string `json:"node_b"`
+	ServerHost       string `json:"server_host"`
+	ServerPort       int    `json:"server_port"`
+	ServerPath       string `json:"server_path"`
+	Origin           string `json:"origin"`
+	EntityValidation string `json:"entity_validation,omitempty"`
+	Username         string `json:"username"`
+	Password         string `json:"password"`
 }
 
 type TestStep struct {
@@ -333,6 +334,10 @@ func (a *Admin) Test(req TestRequest) TestResult {
 
 func (a *Admin) testLocked(req TestRequest) TestResult {
 	res := TestResult{Steps: []TestStep{}}
+	entityValidation := strings.ToLower(strings.TrimSpace(req.EntityValidation))
+	if entityValidation == "" {
+		entityValidation = "strict"
+	}
 	addStep := func(key, title string, ok bool, detail string) {
 		res.Steps = append(res.Steps, TestStep{Key: key, Title: title, OK: ok, Detail: detail})
 	}
@@ -341,6 +346,11 @@ func (a *Admin) testLocked(req TestRequest) TestResult {
 		res.Error = err.Error()
 		res.Supported = boolPtr(false)
 		return res
+	}
+	if entityValidation != "strict" && entityValidation != "sampled" {
+		err := fmt.Errorf("实体校验模式无效，只能是 strict 或 sampled")
+		addStep("config", "参数检查", false, err.Error())
+		return fail(err)
 	}
 	origin, err := normalizeOrigin(req.ServerHost, req.ServerPort, req.ServerPath)
 	if req.Origin != "" && req.ServerHost == "" {
@@ -524,8 +534,19 @@ func (a *Admin) testLocked(req TestRequest) TestResult {
 		res.Error = "两条线路获取到的媒体版本不一致，不能安全合并"
 		return res
 	}
-	addStep("probe", "双线路媒体 Range 支持", true,
-		fmt.Sprintf("两路均返回 HTTP 206，文件长度 %d 字节，版本信息一致", totalA))
+	sampledMode := !strongETag(probeA.etag)
+	if sampledMode && entityValidation == "strict" {
+		addStep("probe", "媒体文件版本标识", false, "媒体源未提供强 ETag；严格模式下只走单线路，不会启用双线路聚合")
+		res.OK = false
+		res.Supported = boolPtr(false)
+		res.Error = "媒体源没有强 ETag；请把高级设置中的“无 ETag 校验方式”改为采样校验后再测试和应用"
+		return res
+	}
+	supportDetail := fmt.Sprintf("两路均返回 HTTP 206，文件长度 %d 字节，版本信息一致", totalA)
+	if sampledMode {
+		supportDetail = fmt.Sprintf("两路均返回 HTTP 206，文件长度 %d 字节；源站无强 ETag，将使用采样校验", totalA)
+	}
+	addStep("probe", "双线路媒体 Range 支持", true, supportDetail)
 
 	// --- Same range through both exits must have identical bytes ---
 	overlap := int64(64 * 1024)
@@ -562,6 +583,47 @@ func (a *Admin) testLocked(req TestRequest) TestResult {
 		return fail(fmt.Errorf("两条线路返回的媒体内容不一致，不能合并"))
 	}
 	addStep("consistency", "双线路内容一致性", true, fmt.Sprintf("两路各读取 %d KiB，SHA-256 完全一致", overlap/1024))
+
+	// Without a strong ETag, compare additional prefix/middle/suffix windows
+	// (same sampling model the proxy uses) before claiming aggregation support.
+	if sampledMode {
+		sampleSize := int64(64 * 1024)
+		if sampleSize > totalA {
+			sampleSize = totalA
+		}
+		var wins []string
+		addWin := func(start int64) {
+			if start < 0 {
+				start = 0
+			}
+			if start+sampleSize > totalA {
+				start = totalA - sampleSize
+			}
+			r := fmt.Sprintf("bytes=%d-%d", start, start+sampleSize-1)
+			for _, x := range wins {
+				if x == r {
+					return
+				}
+			}
+			wins = append(wins, r)
+		}
+		addWin(totalA/2 - sampleSize/2)
+		addWin(totalA - sampleSize)
+		for _, rng := range wins {
+			var xa, xb []byte
+			var ea, eb error
+			ch := make(chan struct{}, 2)
+			go func() { xa, ea = fetchExact(clients[0], mediaURL, rng, int(sampleSize)); ch <- struct{}{} }()
+			go func() { xb, eb = fetchExact(clients[1], mediaURL, rng, int(sampleSize)); ch <- struct{}{} }()
+			<-ch
+			<-ch
+			if ea != nil || eb != nil || len(xa) != int(sampleSize) || len(xb) != int(sampleSize) || sha256.Sum256(xa) != sha256.Sum256(xb) {
+				addStep("sampled", "双线路采样校验", false, "中段/尾段采样读取失败或哈希不一致")
+				return fail(fmt.Errorf("两条线路采样区间内容不一致，不能合并"))
+			}
+		}
+		addStep("sampled", "双线路采样校验", true, fmt.Sprintf("首/中/尾各 %d KiB 采样 SHA-256 一致（无强 ETag）", sampleSize/1024))
+	}
 
 	// --- Parallel non-overlapping chunks, one per exit ---
 	chunk := int64(256 * 1024)
@@ -803,6 +865,11 @@ func followMediaRedirects(c *http.Client, origin, first string) (string, []strin
 		return cur.String(), hosts, nil
 	}
 	return "", nil, fmt.Errorf("媒体跳转次数过多")
+}
+
+func strongETag(etag string) bool {
+	etag = strings.TrimSpace(etag)
+	return etag != "" && !strings.HasPrefix(etag, "W/") && strings.HasPrefix(etag, "\"")
 }
 
 type rangeProbe struct {

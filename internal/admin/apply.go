@@ -28,6 +28,7 @@ type ApplyRequest struct {
 	NodeB             string   `json:"node_b"`
 	MediaHosts        []string `json:"media_hosts"`
 	Aggregate         *bool    `json:"aggregate"`
+	EntityValidation  string   `json:"entity_validation,omitempty"`
 	GlobalBufferMB    int      `json:"global_buffer_mb,omitempty"`
 	MaxActiveSessions int      `json:"max_active_sessions,omitempty"`
 	HedgeDelayMS      *int     `json:"hedge_delay_ms,omitempty"`
@@ -250,6 +251,12 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 	newCfg.MediaHosts = mediaHosts
 	if req.Aggregate != nil {
 		newCfg.Aggregate = *req.Aggregate
+	}
+	if ev := strings.ToLower(strings.TrimSpace(req.EntityValidation)); ev != "" {
+		if ev != "strict" && ev != "sampled" {
+			return fail(fmt.Errorf("实体校验模式无效，只能是 strict 或 sampled"))
+		}
+		newCfg.EntityValidation = ev
 	}
 	if req.GlobalBufferMB > 0 {
 		newCfg.GlobalBufferMB = req.GlobalBufferMB

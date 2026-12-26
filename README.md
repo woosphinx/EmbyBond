@@ -4,8 +4,8 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 
 你只需要在原来的 Emby 客户端里，把服务器地址改成一个局域网地址，然后继续使用原来的账号和密码即可。
 
-> 当前版本：v0.3.0，运行在 **OpenWrt 路由器**上。v0.2.0 已在 ARM64（aarch64，256 MB 内存 MT7622）设备上完成实机播放与双线路聚合验证；v0.3.0 完成安全、内存、并发与协议兼容整改，新增自动化测试与 CI，尚未重新进行实机切换测试（见 [TEST_REPORT.md](TEST_REPORT.md)）。另提供 x86_64、ARMv7、MIPSel 构建。
-> 在 v0.2.0 家庭网络实测中，两条线路合并后的单视频流速度约为单条较快线路的 **1.7–2.2 倍**；实际效果取决于你的宽带、上游 Emby 服务器和线路质量，不承诺固定倍数。v0.3.0 不把“能正常播放”当作聚合成功，必须同时看到两条线路交付数据且存在并行重叠。
+> 当前版本：v0.3.1，运行在 **OpenWrt 路由器**上。v0.2.0 已在 ARM64（aarch64，256 MB 内存 MT7622）设备上完成实机播放与双线路聚合验证；v0.3.0 完成安全、内存、并发与协议兼容整改，新增自动化测试与 CI；v0.3.1 修复“全局缓冲预算小于滑动窗口槽位数时可能死锁”的边界问题，并新增无强 ETag 媒体源的可选采样校验模式（`entity_validation=sampled`），已在真实 ARM64 路由器上以独立端口、真实双线路完成非破坏性聚合验证（见 [TEST_REPORT.md](TEST_REPORT.md)）。另提供 x86_64、ARMv7、MIPSel 构建。
+> 在 v0.2.0 家庭网络实测中，两条线路合并后的单视频流速度约为单条较快线路的 **1.7–2.2 倍**；实际效果取决于你的宽带、上游 Emby 服务器和线路质量，不承诺固定倍数。v0.3.x 不把“能正常播放”当作聚合成功，必须同时看到两条线路交付数据且存在并行重叠。
 
 ## 它能做什么
 
@@ -62,7 +62,7 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 | 单个 HTTP Range（如 `bytes=0-1048575`、`bytes=1048576-`、`bytes=-65536`）或 HEAD | 按标准 206/200/416 语义返回；HEAD 不返回正文；`If-Range` 与 Range 一并透传并遵守源站条件语义；符合条件的请求走双线路分块 |
 | 多个 Range、HLS 切片、实时转码或无法确认文件版本一致 | 自动退回单线路普通转发，不影响基本播放；源站忽略 Range 返回 200 时原样透传完整对象，绝不当作单个分块拼接 |
 | 403 / 404 / 416 / 429 / 5xx | 正确返回对应状态码（429 尊重并透传 `Retry-After`），会话标记为 `upstream_error` 且不计入有效交付；401/403/404/416/429 等永久拒绝不会更换出口反复绕过授权或限流 |
-| 实体一致性 | 必须存在一致的强 ETag（且不弱校验），并抽样比对 prefix/mid/tail 各 64 KiB 的 SHA-256；仅文件长度相同但内容不同时，排除该出口并回退单线路；分块下载中 ETag/Last-Modified/范围变化会失败而不错误拼接 |
+| 实体一致性 | 默认 `entity_validation=strict`：必须存在一致的强 ETag（且不弱校验），并抽样比对 prefix/mid/tail 各 64 KiB 的 SHA-256；仅文件长度相同但内容不同时，排除该出口并回退单线路；分块下载中 ETag/Last-Modified/范围变化会失败而不错误拼接。可选 `entity_validation=sampled`：源站没有 ETag/Last-Modified 时，也必须由两条线路分别读取首/中/尾各 64 KiB 且 SHA-256 完全一致后才允许聚合；该模式无法识别播放途中源文件被替换，适合自建/对象存储等自身可控的媒体源 |
 | 控制面故障 | 主线路传输失败时，仅对可安全重放的 GET/HEAD 且响应未提交的请求切换备用出口；登录等 POST 与 WebSocket 升级不自动重发，管理面板明确提示错误 |
 | 一条线路变慢、失败、返回异常数据 | 自动重试或切换到已探测健康的线路；窄预算时对冲请求不抢占必选块资源；如果已经开始输出且无法保证数据正确，会中断本次响应让客户端重试 |
 | 暂停、拖动进度、关闭播放 | 自动取消对应的后台下载任务，幂等释放缓冲区并归还全局预算 |
@@ -202,7 +202,7 @@ pwsh -File scripts/build-openwrt.ps1
 ```sh
 git clone https://github.com/woosphinx/EmbyBond.git EmbyBond
 cd EmbyBond
-VER=0.3.0
+VER=0.3.1
 SHA=$(git rev-parse --short=12 HEAD)
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
   go build -trimpath -ldflags="-s -w -X embybond/internal/version.Version=$VER -X embybond/internal/version.Commit=$SHA" \
@@ -319,10 +319,11 @@ http://<你的路由器局域网IP>:8098
 | `max_mappings` | 媒体映射数量上限，范围 16–8192，默认 512 |
 | `global_buffer_mb` | 全局媒体缓冲预算（MiB），范围 2–128，默认 12；限制所有聚合会话/对冲/重试/待写出块的合计缓冲区，不是进程 RSS 硬上限 |
 | `max_active_sessions` | 最大并发聚合请求数，范围 1–16，默认 2；超出时后续请求自动回退单线路透传 |
+| `entity_validation` | `strict`（默认）或 `sampled`；无强 ETag/Last-Modified 的媒体源只有设为 `sampled` 且首/中/尾采样哈希一致才聚合，详见“支持范围” |
 | `log_level` | `info` 或 `warn`；日常使用推荐 `warn` |
 | `tls_insecure_skip_verify` | 仅用于本地自动化测试，日常使用不要开启 |
 
-旧版配置（没有 `global_buffer_mb` / `max_active_sessions` 字段）会自动按默认 `12` / `2` 读取，保持向后兼容。超出资源承受能力的组合会在启动或应用配置时被拒绝并说明原因，不会静默放大窗口。
+旧版配置（没有 `global_buffer_mb` / `max_active_sessions` / `entity_validation` 字段）会自动按默认 `12` / `2` / `strict` 读取，保持向后兼容。超出资源承受能力的组合会在启动或应用配置时被拒绝并说明原因，不会静默放大窗口。
 
 启动参数：
 
@@ -394,13 +395,13 @@ sh /tmp/embybond/embybond-openwrt-arm64/uninstall.sh
 ## 性能与资源建议
 
 - **内存要求**：建议整机内存 256 MB 及以上。在 244 MB 实机上，单路聚合播放时 EmbyBond 常驻内存约 23–33 MB（v0.2.0 观测），加上专用线路进程合计约 45–56 MB，系统仍有约 38 MB 可用内存；64–128 MB 的路由器不建议运行。
-- **低内存路由器（256 MB）建议参数**：`chunk_size_kb=512`、`window_mb=8`、`exit_concurrency=4`（或 2）、`global_buffer_mb=12`、`max_active_sessions=2`、`hedge_delay_ms=2000`。以上为首轮验证建议值，不是最终最优参数；`global_buffer_mb` 只是媒体缓冲区预算，不包含 Go 运行时、线路进程与连接开销，不能当作整个进程 RSS 上限。
-- **全局内存控制**：v0.3.0 不再按整部视频总块数预建 Channel；聚合只使用固定大小的滑动窗口与有界全局缓冲池，播放器断开、拖动、错误、对冲取消都会归还预算。缓冲区峰值、上限与当前使用量可在管理面板或状态中查看（`buffer.limit_bytes/used_bytes/peak_bytes`）。
+- **低内存路由器（256 MB）建议参数**：`chunk_size_kb=512`、`window_mb=8`、`exit_concurrency=4`（或 2）、`global_buffer_mb=12`、`max_active_sessions=2`、`hedge_delay_ms=2000`。以上为首轮验证建议值，不是最终最优参数；`global_buffer_mb` 只是媒体缓冲区预算，不包含 Go 运行时、线路进程与连接开销，不能当作整个进程 RSS 上限。`entity_validation` 建议：媒体源提供强 ETag 时用默认 `strict`；自建 Emby/对象存储确认不返回 ETag 时，在管理面板“无 ETag 媒体源的实体校验（高级）”选择 `sampled`（或配置 `"entity_validation": "sampled"`），否则会按安全策略只走单线路。
+- **全局内存控制**：v0.3.x 不再按整部视频总块数预建 Channel；聚合只使用固定大小的滑动窗口与有界全局缓冲池，播放器断开、拖动、错误、对冲取消都会归还预算。实际并发槽位数和 Worker 数还会被 `global_buffer_mb / chunk_size_kb` 进一步封顶，避免“预算只能放 2 块但窗口有 8 个槽”时慢首块与后续块互相等待造成死锁。缓冲区峰值、上限与当前使用量可在管理面板或状态中查看（`buffer.limit_bytes/used_bytes/peak_bytes`）。
 - **并发限制**：超过 `max_active_sessions` 的聚合请求会自动回退为单线路透传，避免路由器内存被多个 4K 原盘会话同时耗尽。
-- **CPU 占用较轻**：v0.2.0 测速时两个相关进程合计平均约占整机 CPU 的 11%，峰值约 17.7%，温度仅小幅上升；v0.3.0 尚未在路由器上重新测 CPU。
+- **CPU 占用较轻**：v0.2.0 测速时两个相关进程合计平均约占整机 CPU 的 11%，峰值约 17.7%，温度仅小幅上升；v0.3.1 尚未重新做 30 分钟 CPU/温度长测。
 - **多个视频同时播放**：内存是主要限制。256 MB 路由器建议保持 `max_active_sessions` 为 1–2；如果经常有多人同时播放，建议使用 512 MB 或以上内存的路由器。
 - **播放器会预读**：部分客户端会提前缓存后续内容，实际消耗流量可能高于视频本身大小；如果使用有流量限制的网络，请留意客户端预读设置。
-- **速度上限取决于源站**：如果播放源本身的并行下载能力有限，增加线路也不一定继续提速；v0.3.0 的公平对照实验（同总并发数下单/双线路）尚未在路由器上执行，旧 v0.2.0 数据不能替代公平对照结论。
+- **速度上限取决于源站**：如果播放源本身的并行下载能力有限，增加线路也不一定继续提速；v0.3.x 的公平对照实验（同总并发数下单/双线路）尚未在路由器上执行，旧 v0.2.0 数据不能替代公平对照结论。
 
 ## 隐私与安全
 
@@ -417,7 +418,7 @@ sh /tmp/embybond/embybond-openwrt-arm64/uninstall.sh
 ## 常见问题
 
 **1. 能登录、能看媒体库，但一点播放就失败或没有走加速？**  
-在管理面板查看最近会话，或 SSH 到路由器本机查看 `http://127.0.0.1:8098/__embybond/status` 的 `recent_events`。如果媒体跳转的模式是 `passthrough`，通常说明播放地址不在 `media_hosts` 里、跳转地址不是 HTTPS、实体版本不一致，或者当前请求超出了 `max_active_sessions`。请只添加实际使用的媒体域名，不要填写不必要的通配范围。
+在管理面板查看最近会话，或 SSH 到路由器本机查看 `http://127.0.0.1:8098/__embybond/status` 的 `recent_events`。如果媒体跳转的模式是 `passthrough`，通常说明播放地址不在 `media_hosts` 里、跳转地址不是 HTTPS、实体版本不一致（检查是否是无 ETag 源站且仍为 `entity_validation=strict`），或者当前请求超出了 `max_active_sessions`。请只添加实际使用的媒体域名，不要填写不必要的通配范围。
 
 **2. 能播放，但速度没有明显提升？**  
 先在管理面板确认 `dual_exit_delivered`、`parallel_delivered` 与 `overlap_ms`（见“如何确认真的在加速”）。如果显示只有一条线路工作，检查 `xray-split.json` 或 `singbox-split.json` 对应线路服务是否正常；如果两条线路都在工作但速度仍上不去，瓶颈通常在上游媒体服务器的并行能力或宽带本身。可以尝试调整 `exit_concurrency`，但不要盲目调高。
@@ -447,9 +448,9 @@ logread -e embybond
 
 **7. 当前不支持或尚未验证的场景**
 - HLS / DASH 切片、实时转码、DRM 加密内容、未发生外部 302 跳转的直出媒体：不会启用双线路聚合，只做单线路透传。
-- 源站没有可靠强 ETag 时默认走安全的单线路回退，不尝试凭文件长度猜测内容一致。
+- 源站没有可靠强 ETag 时默认走安全的单线路回退，不尝试凭文件长度猜测内容一致；仅当管理员明确选择 `entity_validation=sampled` 时，才允许在首/中/尾采样哈希一致的前提下启用双线路，且播放中无法发现源文件被原位替换。
 - 公网暴露、HTTPS 管理面板、多实例集群、PassWall2 节点读取不支持。
-- v0.3.0 已通过本地模拟源自动化测试与多架构交叉编译；**尚未在 OpenWrt 路由器实机重新验证**、未执行同总并发数的公平带宽对照实验，也未重新进行 30 分钟原生客户端长测。这些项目需要用户授权维护时段后再做，不能引用旧 v0.2.0 数据替代。
+- v0.3.1 已通过本地模拟源自动化测试、GitHub Actions Race Detector 与多架构交叉编译，并在真实 ARM64 OpenWrt 路由器上用独立端口完成管理端认证、真实双线路 2 MiB 聚合拉取（隔离实例 RSS 约 14.8 MB）验证；**生产 8098 正式切换、30 分钟原生客户端长测与同总并发数公平带宽对照实验**尚未完成，不能引用旧 v0.2.0 数据替代。
 - 不同服务器、不同媒体资源的提速不同；项目不承诺固定 Mbps 或固定加速倍数。
 
 更多测试数据和限制说明见 [TEST_REPORT.md](TEST_REPORT.md)。
