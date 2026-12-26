@@ -4,7 +4,7 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 
 你只需要在原来的 Emby 客户端里，把服务器地址改成一个局域网地址，然后继续使用原来的账号和密码即可。
 
-> 当前版本：v0.1.0，适用于 ARM64（aarch64）OpenWrt 路由器。  
+> 当前版本：v0.2.0，适用于 ARM64（aarch64）OpenWrt 路由器。  
 > 在家庭网络实测中，两条线路合并后的单视频流速度约为单条较快线路的 **1.7–2.2 倍**；实际效果取决于你的宽带、上游 Emby 服务器和线路质量，不承诺固定倍数。
 
 ## 它能做什么
@@ -70,8 +70,8 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 ## 安装前准备
 
 1. 一台 ARM64（aarch64）架构、运行 OpenWrt 23.05 或更高版本的路由器，建议至少 256 MB 内存，并预留约 20 MB 可用存储空间。
-2. 路由器上已有可用的 Xray，以及两条可以正常访问同一个 Emby 服务器的 VLESS Reality 线路。
-3. 当前安装脚本会从 PassWall 已配置的节点自动生成 EmbyBond 专用线路配置，不会修改现有 PassWall 规则；如果你的节点不是由 PassWall 管理，需要自行准备 `/etc/embybond/xray-split.json`。
+2. 路由器上已有可用的 Xray 和 sing-box，以及两条可以正常访问同一个 Emby 服务器的 PassWall 线路（支持 VLESS Reality、Hysteria2、TUIC 及混合组合）。
+3. 当前安装脚本会从 PassWall 已配置的节点生成 EmbyBond 专用线路配置，不会修改现有 PassWall 规则；也可以在网页管理面板中直接选择节点，不需要手工编辑配置。
 4. 你的 Emby 服务器 HTTPS 地址，以及播放时实际重定向到的媒体域名。
 
 ## 快速开始
@@ -125,12 +125,27 @@ sh install.sh <节点A的section名> <节点B的section名>
 安装脚本会：
 
 - 安装 `/usr/bin/embybond`；
-- 生成 `/etc/embybond/config.json` 和 `/etc/embybond/xray-split.json`（仅 root 可读）；
-- 安装并启用 `embybond` 与 `embybond-xray` 两个 OpenWrt 服务。
+- 生成 `/etc/embybond/config.json` 与线路配置（仅 root 可读）；
+- 安装并启用 `embybond`、`embybond-exits`、`embybond-admin` 三个 OpenWrt 服务。
 
-### 3. 填写自己的配置
+### 3. 网页管理面板（推荐）
 
-首次安装后，编辑 `/etc/embybond/config.json`，至少把下面几项换成你自己的信息：
+安装完成后，在浏览器打开：
+
+```text
+http://<你的路由器局域网IP>:8099/
+```
+
+面板会读取 PassWall 中已配置的节点（自动隐藏不支持的节点类型），你可以：
+
+1. 选择 Emby 服务器协议与地址，填写服务器端口和路径；
+2. 从 PassWall 中选择线路 A 和线路 B（支持 VLESS Reality、Hysteria2、TUIC 以及任意混合组合）；
+3. 填写 Emby 账号密码并点击“测试”，面板会临时启动两条独立线路，验证登录、媒体地址发现、两条线路的 206 Range 支持、内容一致性以及并行拉取；
+4. 选择或使用系统推荐的未占用本地端口，点击“应用”即可写入配置并自动重启相关服务，失败会自动回滚。
+
+测速日志与已有播放不受影响；测试时的账号密码只用于本次检测，不会保存。面板也支持查看端口占用、推荐空闲端口、当前线路和最近播放会话。
+
+也可以直接编辑 `/etc/embybond/config.json`，至少把下面几项换成你自己的信息：
 
 ```json
 {
@@ -193,9 +208,11 @@ http://<你的路由器局域网IP>:8098
 ```text
 embybond --config <配置文件路径> [--listen 地址] [--exits A,B|A|B] [--aggregate=false]
          [--check] [--version]
+embybond --admin --config <配置文件路径> [--admin-listen 地址:端口]
 ```
 
 - `--check`：只检查配置并打印摘要。
+- `--admin`：运行网页管理面板，默认监听 `127.0.0.1:8099`；OpenWrt 服务脚本会自动绑定路由器局域网 IP。
 - `--exits A` / `--exits B`：只用指定线路，方便对比测速。
 - `--aggregate=false`：关闭聚合，排查基础播放问题。
 - 也可以用环境变量 `EMBYBOND_CONFIG` 指定配置文件路径。
@@ -205,9 +222,10 @@ embybond --config <配置文件路径> [--listen 地址] [--exits A,B|A|B] [--ag
 | 项目 | 路径或命令 |
 | --- | --- |
 | 程序文件 | `/usr/bin/embybond` |
-| 配置文件 | `/etc/embybond/config.json`、`/etc/embybond/xray-split.json` |
+| 配置文件 | `/etc/embybond/config.json`、`/etc/embybond/xray-split.json` 或 `singbox-split.json` |
 | 服务管理 | `/etc/init.d/embybond start|stop|restart|status` |
-| 线路服务 | `/etc/init.d/embybond-xray start|stop|restart|status` |
+| 线路服务 | `/etc/init.d/embybond-exits start|stop|restart|status` |
+| 管理面板服务 | `/etc/init.d/embybond-admin start|stop|restart|status` |
 | 查看日志 | `logread -e embybond` |
 | 状态页 | `http://<你的路由器局域网IP>:8098/__embybond/status` |
 
@@ -238,7 +256,8 @@ sh /tmp/embybond/embybond-openwrt-arm64/uninstall.sh
 
 ```sh
 /etc/init.d/embybond stop
-/etc/init.d/embybond-xray stop
+/etc/init.d/embybond-exits stop
+/etc/init.d/embybond-admin stop
 ```
 
 停止后把客户端里的服务器地址改回原来的 Emby 地址即可恢复。卸载脚本不会修改 PassWall 的节点配置和原有网络设置。升级时如果保留 `/etc/embybond/config.json`，原有配置会继续使用；旧版本程序会备份为 `/usr/bin/embybond.bak`。
@@ -276,12 +295,12 @@ sh /tmp/embybond/embybond-openwrt-arm64/uninstall.sh
 
 ```sh
 /etc/init.d/embybond status
-/etc/init.d/embybond-xray status
+/etc/init.d/embybond-exits status
+/etc/init.d/embybond-admin status
 logread -e embybond
-logread -e embybond-xray
 ```
 
-确认 `/usr/bin/embybond`、`/usr/bin/xray`、`/etc/embybond/config.json`、`/etc/embybond/xray-split.json` 都存在，并且配置文件里的 `origin`、`media_hosts` 已替换成真实值。
+确认 `/usr/bin/embybond`、`/usr/bin/xray` 或 `/usr/bin/sing-box`、`/etc/embybond/config.json`、`/etc/embybond/xray-split.json` 或 `singbox-split.json` 都存在，并且配置文件里的 `origin`、`media_hosts` 已替换成真实值。
 
 **5. 重启路由器后会自动运行吗？**  
 安装脚本会启用开机自启。首次部署后建议重启一次路由器，再访问状态页确认服务正常。
