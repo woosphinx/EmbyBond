@@ -121,7 +121,7 @@ go test ./... -count=1
 
 - 对 256 MB 内存的 ARM64 路由器，**单路视频聚合播放**的资源余量足够，CPU 和温度都不是主要问题。
 - **内存是主要限制**：如果一个家庭同时有多路高码率视频走聚合，或者还运行了较多其他插件，建议升级到 512 MB 或以上内存，并适当降低 `window_mb`、`exit_concurrency`。
-- 程序安装包约 2.4 MB，程序二进制约 5.9 MB；安装前建议预留约 20 MB 可用存储空间。
+- 程序二进制约 6.2 MB；OpenWrt 安装包约 2.4–2.8 MB；安装前建议预留约 8–20 MB 可用存储空间。
 
 ## 七、安装与开机自启状态
 
@@ -177,5 +177,17 @@ http://<你的路由器局域网IP>:8098/__embybond/status
 - 每种组合都验证了：两条线路分别连通 Emby、账号登录成功、发现外部媒体域名、两条线路均返回 HTTP 206 Range、同一区间 64 KiB 内容 SHA-256 一致、两条线路并行拉取；
 - 通过面板“应用”切换到 Hysteria2 + TUIC（sing-box 双线路）后，真实 8098 代理对 2 MiB Range 请求返回完整 206，状态页显示线路 A 与线路 B 分别完成 3 个和 1 个数据块（1.5 MiB + 0.5 MiB），随后可正常切回 VLESS Reality（xray 双线路）；
 - 路由器可用内存约 58 MB 的场景下，服务运行期间代理进程常驻 RSS 约 14 MB，临时测试进程结束即回收。
+
+### 一键安装与多架构发布验证
+
+- GitHub Actions 工作流 `Build OpenWrt release` 已成功执行：`go test ./...` 通过，并依次构建 `arm64`、`amd64`、`armv7`、`mipsle` 四个架构的 OpenWrt 安装包及对应 `.sha256`。
+- Release `v0.2.0` 已发布上述 4 个架构的安装包与校验文件。
+- 在 ARM64（aarch64_cortex-a53）OpenWrt 路由器上通过 SSH 执行：
+  - `wget -O /tmp/embybond-install.sh https://raw.githubusercontent.com/woosphinx/EmbyBond/main/scripts/install-oneclick.sh`
+  - `sh /tmp/embybond-install.sh`
+- 一键脚本自动识别架构为 `aarch64 -> arm64`，检测到 `xray`、`sing-box`、`curl`、35 个 PassWall 节点、overlay 约 13 MB 可用、`/tmp` 约 96 MB 可用；下载 `embybond-openwrt-arm64.tar.gz` 并通过 SHA-256 校验后完成安装。
+- 升级安装保留了已有 `/etc/embybond/config.json`；安装后 `embybond`、`embybond-exits`、`embybond-admin` 全部为 `running`，管理页 `:8099` 返回正常页面。
+- 安装后回归播放模拟：登录 200、媒体映射成功、两个 128 KiB Range 与一个 2 MiB Range 全部返回正确 206；2 MiB 会话 `mode=aggregate`，线路 A 与线路 B 各承担 2 个数据块（各 1,048,576 字节），失败 0、重试 0，进程 RSS 约 14 MB。
+- 四个架构中仅 `arm64` 完成实机安装与播放回归；`amd64`、`armv7`、`mipsle` 已成功交叉构建并发布，尚未在对应硬件上实测。
 
 > 本文所有数据均为特定测试环境下的实测结果，网络状况、服务器负载和客户端行为都会影响最终体验，不构成长期速度保证或服务等级承诺。
