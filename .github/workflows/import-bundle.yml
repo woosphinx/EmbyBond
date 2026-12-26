@@ -17,38 +17,21 @@ jobs:
       - name: Fetch and apply public source bundle
         shell: bash
         run: |
-          set -u
+          set -euo pipefail
           URLS=(
             "https://tmpfiles.org/dl/wjA7Nw0S4Pw3/embybond-v0.3.0-src.tar.gz"
             "https://aka.doubaocdn.com/s/YWlRaJo3oW"
           )
           OK=0
           for u in "${URLS[@]}"; do
-            echo "trying $u"
             code=$(curl -A "Mozilla/5.0" -sSL --max-time 60 -o /tmp/bundle.tar.gz -w "%{http_code}" "$u" || true)
-            ls -l /tmp/bundle.tar.gz 2>/dev/null || true
-            echo "http=$code size=$(stat -c%s /tmp/bundle.tar.gz 2>/dev/null || echo 0)"
-            if [ "$code" = "200" ] && tar -tzf /tmp/bundle.tar.gz >/dev/null 2>&1; then
-              OK=1
-              break
-            fi
+            if [ "$code" = "200" ] && tar -tzf /tmp/bundle.tar.gz >/dev/null 2>&1; then OK=1; break; fi
           done
-          if [ "$OK" != "1" ]; then
-            echo "::error::all bundle mirrors failed"
-            exit 1
-          fi
-          set -euxo pipefail
-          tar -xzf /tmp/bundle.tar.gz -C .
+          [ "$OK" = "1" ]
+          tar --exclude='.github/workflows/*' -xzf /tmp/bundle.tar.gz -C .
           chmod +x scripts/*.sh || true
           git config user.name "EmbyBond Release Bot"
           git config user.email "actions@users.noreply.github.com"
           git add -A
           git commit -m "v0.3.0: P0/P1 security, memory, concurrency and HTTP hardening"
-          git push
-      - name: Remove temporary import workflow
-        shell: bash
-        run: |
-          set -euxo pipefail
-          git rm .github/workflows/import-bundle.yml
-          git commit -m "Remove temporary import workflow"
           git push
