@@ -330,7 +330,7 @@ if [ ! -f /etc/embybond/admin-auth.json ]; then
 fi
 say ""
 say "Done. Open the web panel (SSH and ttyd both work for this command):"
-say "  http://$LAN_IP:8099/"
+say "  http://$LAN_IP:8099/  (or LuCI -> Services -> EmbyBond)"
 say "Log in with the admin password (independent from Emby accounts)."
 say "Choose two PassWall nodes, fill in the Emby server address, click Test, then Apply."
 say "Logs: logread -e embybond"

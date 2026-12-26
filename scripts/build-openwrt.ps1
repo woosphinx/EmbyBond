@@ -70,6 +70,8 @@ foreach ($t in $Targets) {
     Copy-Item (Join-Path $Root "openwrt\embybond-xray.init") (Join-Path $Stage "embybond-xray.init") -Force
     Copy-Item (Join-Path $Root "openwrt\embybond-exits.init") (Join-Path $Stage "embybond-exits.init") -Force
     Copy-Item (Join-Path $Root "openwrt\embybond-admin.init") (Join-Path $Stage "embybond-admin.init") -Force
+    Copy-Item (Join-Path $Root "openwrt\luci-app-embybond.json") (Join-Path $Stage "luci-app-embybond.json") -Force
+    Copy-Item (Join-Path $Root "openwrt\embybond-admin.js") (Join-Path $Stage "embybond-admin.js") -Force
     Copy-Item (Join-Path $Root "scripts\gen-xray-split.sh") (Join-Path $Stage "gen-xray-split.sh") -Force
     Copy-Item (Join-Path $Root "scripts\install-openwrt.sh") (Join-Path $Stage "install.sh") -Force
     Copy-Item (Join-Path $Root "scripts\uninstall-openwrt.sh") (Join-Path $Stage "uninstall.sh") -Force

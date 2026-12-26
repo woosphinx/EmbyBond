@@ -79,6 +79,18 @@ cp "$DIR/embybond-exits.init" /etc/init.d/embybond-exits
 cp "$DIR/embybond-admin.init" /etc/init.d/embybond-admin
 cp "$DIR/embybond.init" /etc/init.d/embybond
 chmod 755 /etc/init.d/embybond-exits /etc/init.d/embybond-admin /etc/init.d/embybond
+
+# 5b. Optional LuCI sidebar entry (Services -> EmbyBond) that opens the
+#     standalone admin panel, so users do not need to remember port 8099.
+if [ -f "$DIR/luci-app-embybond.json" ] && [ -f "$DIR/embybond-admin.js" ] && [ -d /usr/share/luci/menu.d ]; then
+	mkdir -p /usr/share/luci/menu.d /www/luci-static/resources/view/embybond
+	cp "$DIR/luci-app-embybond.json" /usr/share/luci/menu.d/luci-app-embybond.json
+	cp "$DIR/embybond-admin.js" /www/luci-static/resources/view/embybond/admin.js
+	chmod 644 /usr/share/luci/menu.d/luci-app-embybond.json /www/luci-static/resources/view/embybond/admin.js
+	rm -f /tmp/luci-indexcache* 2>/dev/null || true
+	rm -rf /tmp/luci-modulecache 2>/dev/null || true
+	echo "installed LuCI menu entry: Services -> EmbyBond"
+fi
 if [ -x /etc/init.d/embybond-xray ]; then
 	/etc/init.d/embybond-xray disable 2>/dev/null || true
 fi
@@ -105,7 +117,7 @@ else
 fi
 ps w | grep -q '[e]mbybond --admin' && echo "embybond-admin: running" || echo "embybond-admin: NOT running (check logread -e embybond-admin)"
 echo "LAN Emby URL: http://$LAN_IP:<listen-port> (check $CONF)"
-echo "Admin panel:  http://$LAN_IP:8099/"
+echo "Admin panel:  http://$LAN_IP:8099/ (or open LuCI -> Services -> EmbyBond)"
 if [ ! -f /etc/embybond/admin-auth.json ]; then
 	echo "Admin password not set yet. Run over SSH (input is hidden): embybond --set-admin-password"
 fi

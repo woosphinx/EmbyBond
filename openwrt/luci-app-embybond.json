@@ -1,0 +1,13 @@
+{
+	"admin/services/embybond": {
+		"title": "EmbyBond",
+		"order": 65,
+		"action": {
+			"type": "view",
+			"path": "embybond/admin"
+		},
+		"depends": {
+			"fs": { "/usr/bin/embybond": "executable" }
+		}
+	}
+}

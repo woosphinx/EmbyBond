@@ -12,6 +12,13 @@ for svc in embybond embybond-admin embybond-exits embybond-xray embybond-singbox
 	rm -f "/etc/init.d/$svc"
 done
 rm -f /usr/bin/embybond /usr/bin/embybond.bak /usr/bin/embybond.new
+
+# Remove optional LuCI sidebar entry and view (do not touch other LuCI files).
+rm -f /usr/share/luci/menu.d/luci-app-embybond.json
+rm -f /www/luci-static/resources/view/embybond/admin.js
+rmdir /www/luci-static/resources/view/embybond 2>/dev/null || true
+rm -f /tmp/luci-indexcache* 2>/dev/null || true
+rm -rf /tmp/luci-modulecache 2>/dev/null || true
 if [ "${KEEP_CONFIG:-0}" != "1" ]; then
 	rm -rf /etc/embybond
 	echo "removed EmbyBond and /etc/embybond"
