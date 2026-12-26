@@ -73,6 +73,8 @@ jobs:
             cp openwrt/embybond-xray.init "$stage/embybond-xray.init"
             cp openwrt/embybond-exits.init "$stage/embybond-exits.init"
             cp openwrt/embybond-admin.init "$stage/embybond-admin.init"
+            cp openwrt/luci-app-embybond.json "$stage/luci-app-embybond.json"
+            cp openwrt/embybond-admin.js "$stage/embybond-admin.js"
             cp scripts/gen-xray-split.sh "$stage/gen-xray-split.sh"
             cp scripts/install-openwrt.sh "$stage/install.sh"
             cp scripts/uninstall-openwrt.sh "$stage/uninstall.sh"
@@ -128,4 +130,3 @@ jobs:
             gh release create "$TAG" --title "EmbyBond $TAG" "${NOTES_ARGS[@]}"
           fi
           gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber
-# retry marker
