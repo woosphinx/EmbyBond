@@ -17,9 +17,10 @@ import (
 	"time"
 
 	"embybond/internal/config"
+	"embybond/internal/version"
 )
 
-const Version = "0.1.0"
+var Version = version.Version
 
 type ctxKey int
 
@@ -50,7 +51,7 @@ type mapping struct {
 	expiresAt time.Time
 	clientIP  string
 
-	urlMu  sync.Mutex
+	urlMu   sync.Mutex
 	baseURL *url.URL
 	curURL  *url.URL
 
@@ -91,9 +92,10 @@ type Server struct {
 	started time.Time
 	exits   []*Exit
 
-	apiTransport *http.Transport
-	apiClient    *http.Client
-	rp           *httputil.ReverseProxy
+	apiTransport  *http.Transport
+	apiTransportB *http.Transport
+	apiClient     *http.Client
+	rp            *httputil.ReverseProxy
 
 	events *eventRing
 
@@ -106,16 +108,39 @@ type Server struct {
 	recent []SessionSummary
 
 	bufPool sync.Pool
+
+	// Global in-flight media buffer budget shared by all sessions.
+	bufMu    sync.Mutex
+	bufLimit int64
+	bufUsed  int64
+	bufPeak  int64
+	bufWake  chan struct{}
+	sessSem  chan struct{}
+}
+
+// BufferStats is exposed in the status response so operators can see how much
+// of the configured application-level buffer budget is in use. It is not an RSS
+// guarantee: Go runtime, TLS and proxy processes have their own overhead.
+type BufferStats struct {
+	LimitBytes int64 `json:"limit_bytes"`
+	UsedBytes  int64 `json:"used_bytes"`
+	PeakBytes  int64 `json:"peak_bytes"`
 }
 
 func NewServer(cfg *config.Config) (*Server, error) {
 	cfg.Finalize()
+	if err := cfg.Finalize(); err != nil {
+		return nil, err
+	}
 	s := &Server{
 		cfg:      cfg,
 		started:  time.Now(),
 		mappings: map[string]*mapping{},
 		active:   map[string]*sessionRun{},
 		events:   newEventRing(200, true),
+		bufLimit: cfg.GlobalBufferBytes(),
+		bufWake:  make(chan struct{}),
+		sessSem:  make(chan struct{}, cfg.MaxActiveSessions),
 	}
 	chunkSize := cfg.ChunkSize()
 	s.bufPool.New = func() any {
@@ -145,6 +170,13 @@ func NewServer(cfg *config.Config) (*Server, error) {
 	}
 	apiDial := socks5DialContext(cfg.APIExit, 8*time.Second)
 	s.apiTransport = newHTTPTransport(apiDial, cfg.TLSInsecureSkipVerify)
+	for _, ec := range cfg.Exits {
+		if ec.Socks != cfg.APIExit {
+			dialB := socks5DialContext(ec.Socks, 8*time.Second)
+			s.apiTransportB = newHTTPTransport(dialB, cfg.TLSInsecureSkipVerify)
+			break
+		}
+	}
 	s.apiClient = &http.Client{
 		Transport: s.apiTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -160,6 +192,9 @@ func (s *Server) Close() {
 		e.CloseIdle()
 	}
 	s.apiTransport.CloseIdleConnections()
+	if s.apiTransportB != nil {
+		s.apiTransportB.CloseIdleConnections()
+	}
 }
 
 func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
@@ -177,6 +212,10 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 		}
 		origDirector(out)
 		out.Host = target.Host
+		// Management credentials share the LAN IP with the Emby proxy port;
+		// cookies are not port-scoped, so they must never reach upstream Emby.
+		stripAdminCredentials(out.Header)
+		wsUpgrade := isWebSocketUpgrade(out.Header)
 		base := "http://" + info.localAuth
 		originBase := target.Scheme + "://" + target.Host
 		for _, k := range []string{"Origin", "Referer"} {
@@ -187,12 +226,27 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 			}
 		}
 		stripHopByHop(out.Header)
+		if wsUpgrade {
+			// Preserve only the legitimate WebSocket upgrade semantics; all
+			// other hop-by-hop headers remain stripped.
+			out.Header.Set("Connection", "Upgrade")
+			out.Header.Set("Upgrade", "websocket")
+		}
 		out.Header.Del("X-Forwarded-Host")
 		out.Header.Del("X-Forwarded-For")
 		out.Header.Del("X-Real-IP")
+		out.Header.Del("X-CSRF-Token")
 		*out = *out.WithContext(context.WithValue(out.Context(), ctxReqInfo, info))
 	}
-	rp.Transport = s.apiTransport
+	if s.apiTransportB != nil {
+		rp.Transport = &apiFailoverTransport{
+			primary:   s.apiTransport,
+			secondary: s.apiTransportB,
+			events:    s.events,
+		}
+	} else {
+		rp.Transport = s.apiTransport
+	}
 	rp.FlushInterval = 100 * time.Millisecond
 	rp.ModifyResponse = func(resp *http.Response) error {
 		info, _ := resp.Request.Context().Value(ctxReqInfo).(reqInfo)
@@ -243,6 +297,87 @@ var hopByHop = map[string]bool{
 	"connection": true, "keep-alive": true, "proxy-authenticate": true,
 	"proxy-authorization": true, "te": true, "trailer": true,
 	"transfer-encoding": true, "upgrade": true, "proxy-connection": true,
+}
+
+func isWebSocketUpgrade(h http.Header) bool {
+	if !strings.EqualFold(strings.TrimSpace(h.Get("Upgrade")), "websocket") {
+		return false
+	}
+	for _, v := range h.Values("Connection") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "upgrade") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stripAdminCredentials removes management-panel cookies and CSRF headers
+// before an API request leaves EmbyBond. Emby's own headers are preserved.
+func stripAdminCredentials(h http.Header) {
+	h.Del("X-CSRF-Token")
+	h.Del("X-EmbyBond-CSRF")
+	raw := h.Values("Cookie")
+	if len(raw) == 0 {
+		return
+	}
+	kept := make([]string, 0, len(raw))
+	for _, line := range raw {
+		for _, part := range strings.Split(line, ";") {
+			p := strings.TrimSpace(part)
+			if p == "" {
+				continue
+			}
+			name := p
+			if i := strings.IndexByte(p, '='); i >= 0 {
+				name = p[:i]
+			}
+			name = strings.ToLower(strings.TrimSpace(name))
+			if strings.HasPrefix(name, "embybond_admin") || strings.HasPrefix(name, "embybond_csrf") {
+				continue
+			}
+			kept = append(kept, p)
+		}
+	}
+	h.Del("Cookie")
+	if len(kept) > 0 {
+		h.Set("Cookie", strings.Join(kept, "; "))
+	}
+}
+
+// apiFailoverTransport retries only idempotent, replay-safe requests (GET/HEAD
+// without a body and without protocol upgrade) on the secondary exit when the
+// primary control-plane dial/request fails before any response is committed.
+type apiFailoverTransport struct {
+	primary   http.RoundTripper
+	secondary http.RoundTripper
+	events    *eventRing
+}
+
+func (t *apiFailoverTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.primary.RoundTrip(req)
+	if err == nil {
+		return resp, nil
+	}
+	if req.Context().Err() != nil {
+		return nil, err
+	}
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		return nil, err
+	}
+	if req.Body != nil && req.Body != http.NoBody && req.ContentLength != 0 {
+		return nil, err
+	}
+	if req.Header.Get("Upgrade") != "" {
+		return nil, err
+	}
+	resp2, err2 := t.secondary.RoundTrip(req)
+	if err2 == nil {
+		t.events.add(Event{Kind: "api-failover", Status: resp2.StatusCode, Msg: "control plane failed over to secondary exit"})
+		return resp2, nil
+	}
+	return nil, err
 }
 
 func stripHopByHop(h http.Header) {
@@ -429,25 +564,38 @@ func (s *Server) finishSession(sess *sessionRun) {
 }
 
 type StatusResponse struct {
-	Service        string           `json:"service"`
-	Version        string           `json:"version"`
-	Time           string           `json:"time"`
-	Mode           string           `json:"mode"`
-	Aggregate      bool             `json:"aggregate"`
-	Listen         string           `json:"listen"`
-	OriginHost     string           `json:"origin_host"`
-	ChunkSizeKB    int              `json:"chunk_size_kb"`
-	WindowMB       int              `json:"window_mb"`
-	ExitConcurrency int             `json:"exit_concurrency"`
-	Mappings       int              `json:"mappings"`
-	Exits          []ExitSnapshot   `json:"exits"`
-	ActiveSessions []SessionSummary `json:"active_sessions"`
-	RecentSessions []SessionSummary `json:"recent_sessions"`
-	RecentEvents   []Event          `json:"recent_events"`
-	Runtime        RuntimeStats     `json:"runtime"`
-	Errors         []string         `json:"errors,omitempty"`
+	Service           string           `json:"service"`
+	Version           string           `json:"version"`
+	Time              string           `json:"time"`
+	Mode              string           `json:"mode"`
+	Aggregate         bool             `json:"aggregate"`
+	Listen            string           `json:"listen"`
+	OriginHost        string           `json:"origin_host"`
+	ChunkSizeKB       int              `json:"chunk_size_kb"`
+	WindowMB          int              `json:"window_mb"`
+	GlobalBufferMB    int              `json:"global_buffer_mb"`
+	MaxActiveSessions int              `json:"max_active_sessions"`
+	ExitConcurrency   int              `json:"exit_concurrency"`
+	Buffer            BufferStats      `json:"buffer"`
+	Mappings          int              `json:"mappings"`
+	Exits             []ExitSnapshot   `json:"exits"`
+	ActiveSessions    []SessionSummary `json:"active_sessions"`
+	RecentSessions    []SessionSummary `json:"recent_sessions"`
+	RecentEvents      []Event          `json:"recent_events"`
+	Runtime           RuntimeStats     `json:"runtime"`
+	Errors            []string         `json:"errors,omitempty"`
 }
 
+func (s *Server) mappingCount() int {
+	s.mapMu.Lock()
+	defer s.mapMu.Unlock()
+	return len(s.mappings)
+}
+
+// Status builds a point-in-time snapshot without holding global locks while
+// doing per-session snapshots, sorting or JSON encoding. Lock order is always
+// mapMu/sessMu independently; per-session locks are only taken after global
+// locks have been released.
 func (s *Server) Status() StatusResponse {
 	mode := "passthrough"
 	if s.cfg.Aggregate && len(s.exits) >= 2 {
@@ -457,26 +605,76 @@ func (s *Server) Status() StatusResponse {
 		Service: "embybond", Version: Version, Time: time.Now().UTC().Format(time.RFC3339Nano),
 		Mode: mode, Aggregate: s.cfg.Aggregate, Listen: s.cfg.Listen,
 		OriginHost: s.cfg.OriginURL.Hostname(), ChunkSizeKB: s.cfg.ChunkSizeKB,
-		WindowMB: s.cfg.WindowMB, ExitConcurrency: s.cfg.ExitConcurrency,
-		Mappings: len(s.mappings), ActiveSessions: []SessionSummary{},
-		RecentSessions: []SessionSummary{}, RecentEvents: s.events.recent(),
+		WindowMB: s.cfg.WindowMB, GlobalBufferMB: s.cfg.GlobalBufferMB,
+		MaxActiveSessions: s.cfg.MaxActiveSessions,
+		ExitConcurrency:   s.cfg.ExitConcurrency,
+		Buffer:            s.bufferStats(),
+		Mappings:          s.mappingCount(),
+		ActiveSessions:    []SessionSummary{},
+		RecentSessions:    []SessionSummary{}, RecentEvents: s.events.recent(),
 		Runtime: readRuntimeStats(s.started),
 	}
 	for _, e := range s.exits {
 		st.Exits = append(st.Exits, e.Snapshot())
 	}
+	// Copy references under the lock, then snapshot each session unlocked.
 	s.sessMu.Lock()
+	activeRefs := make([]*sessionRun, 0, len(s.active))
 	for _, a := range s.active {
+		activeRefs = append(activeRefs, a)
+	}
+	recentCopy := append([]SessionSummary(nil), s.recent...)
+	s.sessMu.Unlock()
+	for _, a := range activeRefs {
 		st.ActiveSessions = append(st.ActiveSessions, a.snapshot())
 	}
-	st.RecentSessions = append(st.RecentSessions, s.recent...)
-	s.sessMu.Unlock()
+	st.RecentSessions = append(st.RecentSessions, recentCopy...)
 	return st
+}
+
+// isLocalRemote reports whether the request originated on this router/host
+// (loopback or one of the local interface addresses). The detailed status
+// endpoint is restricted to local callers such as the local admin process;
+// LAN clients only get the minimal health endpoint.
+func isLocalRemote(addr string) bool {
+	ip := net.ParseIP(remoteIP(addr))
+	if ip == nil {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	for _, a := range addrs {
+		var local net.IP
+		switch v := a.(type) {
+		case *net.IPNet:
+			local = v.IP
+		case *net.IPAddr:
+			local = v.IP
+		}
+		if local != nil && local.Equal(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isLocalRemote(r.RemoteAddr) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusForbidden)
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(`{"error":"detailed status is restricted to local management access"}`))
+		}
 		return
 	}
 	st := s.Status()

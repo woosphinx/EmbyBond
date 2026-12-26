@@ -12,32 +12,32 @@ import (
 )
 
 type Node struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Type     string `json:"type"`
-	Protocol string `json:"protocol"`
-	Reality  bool   `json:"reality"`
-	Family   string `json:"family"`
-	Engine   string `json:"engine"`
-	Supported bool  `json:"supported"`
-	Reason   string `json:"reason,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Type      string `json:"type"`
+	Protocol  string `json:"protocol"`
+	Reality   bool   `json:"reality"`
+	Family    string `json:"family"`
+	Engine    string `json:"engine"`
+	Supported bool   `json:"supported"`
+	Reason    string `json:"reason,omitempty"`
 
-	Address    string
-	Port       int
-	UUID       string
-	Flow       string
-	ServerName string
-	PublicKey  string
-	ShortID    string
-	Fingerprint string
-	Password   string
-	UpMbps     int
-	DownMbps   int
-	TLSInsecure bool
-	TUICALPN   string
-	TUICCongestion string
-	TUICUDPRelay string
-	Hy2ObfsType string
+	Address         string
+	Port            int
+	UUID            string
+	Flow            string
+	ServerName      string
+	PublicKey       string
+	ShortID         string
+	Fingerprint     string
+	Password        string
+	UpMbps          int
+	DownMbps        int
+	TLSInsecure     bool
+	TUICALPN        string
+	TUICCongestion  string
+	TUICUDPRelay    string
+	Hy2ObfsType     string
 	Hy2ObfsPassword string
 }
 
@@ -89,17 +89,17 @@ func ParseShow(out string) []Node {
 			continue
 		}
 		n := Node{
-			ID:       id,
-			Name:     strings.TrimSpace(m["remarks"]),
-			Type:     m["type"],
-			Protocol: m["protocol"],
-			Reality:  m["reality"] == "1",
-			Address:  m["address"],
-			UUID:     m["uuid"],
-			Flow:     m["flow"],
-			ServerName: m["tls_serverName"],
-			PublicKey:  m["reality_publicKey"],
-			ShortID:    m["reality_shortId"],
+			ID:          id,
+			Name:        strings.TrimSpace(m["remarks"]),
+			Type:        m["type"],
+			Protocol:    m["protocol"],
+			Reality:     m["reality"] == "1",
+			Address:     m["address"],
+			UUID:        m["uuid"],
+			Flow:        m["flow"],
+			ServerName:  m["tls_serverName"],
+			PublicKey:   m["reality_publicKey"],
+			ShortID:     m["reality_shortId"],
 			Fingerprint: m["fingerprint"],
 			TLSInsecure: m["tls_allowInsecure"] == "1",
 		}
@@ -300,7 +300,7 @@ func buildXray(plan *PairPlan) (any, error) {
 
 func singboxOutbound(n Node, tag string) (map[string]any, error) {
 	tls := map[string]any{
-		"enabled": true,
+		"enabled":     true,
 		"server_name": n.ServerName,
 	}
 	if n.TLSInsecure {

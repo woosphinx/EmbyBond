@@ -4,8 +4,8 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 
 你只需要在原来的 Emby 客户端里，把服务器地址改成一个局域网地址，然后继续使用原来的账号和密码即可。
 
-> 当前版本：v0.2.0，运行在 **OpenWrt 路由器**上。已实机验证 ARM64（aarch64）设备；另提供 x86_64、ARMv7、MIPSel 构建。  
-> 在家庭网络实测中，两条线路合并后的单视频流速度约为单条较快线路的 **1.7–2.2 倍**；实际效果取决于你的宽带、上游 Emby 服务器和线路质量，不承诺固定倍数。
+> 当前版本：v0.3.0，运行在 **OpenWrt 路由器**上。v0.2.0 已在 ARM64（aarch64，256 MB 内存 MT7622）设备上完成实机播放与双线路聚合验证；v0.3.0 完成安全、内存、并发与协议兼容整改，新增自动化测试与 CI，尚未重新进行实机切换测试（见 [TEST_REPORT.md](TEST_REPORT.md)）。另提供 x86_64、ARMv7、MIPSel 构建。
+> 在 v0.2.0 家庭网络实测中，两条线路合并后的单视频流速度约为单条较快线路的 **1.7–2.2 倍**；实际效果取决于你的宽带、上游 Emby 服务器和线路质量，不承诺固定倍数。v0.3.0 不把“能正常播放”当作聚合成功，必须同时看到两条线路交付数据且存在并行重叠。
 
 ## 它能做什么
 
@@ -13,7 +13,8 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 - **单视频流多线路加速**：播放器只看到一个视频流，EmbyBond 在后台把同一段视频拆成小块，同时通过两条线路拉取，再按正确顺序交给播放器。
 - **一条线路不好时自动兜底**：某条线路变慢或失败时，会自动重试或改走另一条线路，尽量不打断播放。
 - **不保存你的账号密码**：登录和播放授权仍然由你的 Emby 服务器完成，EmbyBond 只负责转发请求与媒体数据。
-- **状态页看得见**：可以查看当前是否有播放、两条线路分别承担了多少数据，用来确认“真的在加速”，而不是只看到“能播放”。
+- **管理面板独立认证**：敏感操作需要单独的管理员密码与会话 Cookie；与 Emby 账号完全分离，客户端仍然只需原 Emby 账号密码。
+- **状态看得见**：管理面板区分“配置了聚合”“本会话两条线路都交付了数据”“两条线路确实并行”，并显示每条线路有效贡献、上游读取流量、冗余流量、重试/回退与内存预算使用量。
 
 ## 工作原理
 
@@ -33,9 +34,9 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
              你的 Emby 服务器 / 媒体源
 ```
 
-- 登录、媒体库、封面、会话、播放进度等控制类请求，固定走一条稳定线路。
-- 视频播放请求会被拆成连续的数据块，由两条线路同时下载，再按顺序合并为播放器能识别的普通视频响应。
-- 只有配置在白名单内的媒体域名会被代理；未知地址不会被当作通用代理使用。
+- 登录、媒体库、封面、会话、播放进度等控制类请求默认走主线路；主线路传输失败且另一条线路可用时，仅对可安全重放的 GET/HEAD 请求自动切换（不会自动重发登录等 POST）；WebSocket 升级请求保持 Upgrade 语义，不重试。
+- 视频播放请求会被拆成连续的数据块，在固定大小的滑动窗口内由两条线路并行下载，再按顺序合并为播放器能识别的普通视频响应；全局媒体缓冲预算有上限，避免大文件导致内存线性增长。
+- 只有配置在白名单内的媒体域名会被代理，且只允许 HTTPS、无 userinfo、端口合法；重定向的每一跳都会重新校验，未知地址不会被当作通用代理使用。
 
 ## 实测效果
 
@@ -58,10 +59,13 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 | --- | --- |
 | 登录、媒体库、封面图片、会话、播放进度、WebSocket | 透明转发，保持原 Emby 客户端流程 |
 | 媒体请求返回 302 到白名单媒体域名 | 改写为本机媒体地址，进入双线路聚合流程 |
-| 单个 HTTP Range（如 `bytes=0-1048575`、`bytes=1048576-`、`bytes=-65536`）或 HEAD | 按标准 206/200/416 语义返回；符合条件的请求走双线路分块 |
-| 多个 Range、HLS 切片、实时转码或无法确认文件版本一致 | 自动退回单线路普通转发，不影响基本播放 |
-| 一条线路变慢、失败、返回异常数据 | 自动重试或切换到另一条线路；如果已经开始输出且无法保证数据正确，会中断本次响应让客户端重试 |
-| 暂停、拖动进度、关闭播放 | 自动取消对应的后台下载任务并释放内存 |
+| 单个 HTTP Range（如 `bytes=0-1048575`、`bytes=1048576-`、`bytes=-65536`）或 HEAD | 按标准 206/200/416 语义返回；HEAD 不返回正文；`If-Range` 与 Range 一并透传并遵守源站条件语义；符合条件的请求走双线路分块 |
+| 多个 Range、HLS 切片、实时转码或无法确认文件版本一致 | 自动退回单线路普通转发，不影响基本播放；源站忽略 Range 返回 200 时原样透传完整对象，绝不当作单个分块拼接 |
+| 403 / 404 / 416 / 429 / 5xx | 正确返回对应状态码（429 尊重并透传 `Retry-After`），会话标记为 `upstream_error` 且不计入有效交付；401/403/404/416/429 等永久拒绝不会更换出口反复绕过授权或限流 |
+| 实体一致性 | 必须存在一致的强 ETag（且不弱校验），并抽样比对 prefix/mid/tail 各 64 KiB 的 SHA-256；仅文件长度相同但内容不同时，排除该出口并回退单线路；分块下载中 ETag/Last-Modified/范围变化会失败而不错误拼接 |
+| 控制面故障 | 主线路传输失败时，仅对可安全重放的 GET/HEAD 且响应未提交的请求切换备用出口；登录等 POST 与 WebSocket 升级不自动重发，管理面板明确提示错误 |
+| 一条线路变慢、失败、返回异常数据 | 自动重试或切换到已探测健康的线路；窄预算时对冲请求不抢占必选块资源；如果已经开始输出且无法保证数据正确，会中断本次响应让客户端重试 |
+| 暂停、拖动进度、关闭播放 | 自动取消对应的后台下载任务，幂等释放缓冲区并归还全局预算 |
 
 **适合的场景**：家中有两条可用线路，希望普通 Emby 客户端在播放单个视频时获得更高吞吐或更稳的体验。
 
@@ -141,7 +145,16 @@ wget -qO- https://raw.githubusercontent.com/woosphinx/EmbyBond/main/scripts/inst
 2. 检查 PassWall 节点数量、`/usr/bin/xray`、`/usr/bin/sing-box`、overlay 与 `/tmp` 剩余空间；
 3. 从 GitHub Release 下载 `embybond-openwrt-<arch>.tar.gz` 和 `.sha256`，校验 SHA-256；
 4. 调用安装脚本；升级时保留已有 `/etc/embybond` 配置，旧程序备份到 `/tmp/embybond.bin.bak`；
-5. 安装并启动 `embybond`、`embybond-exits`、`embybond-admin` 三个服务，并打印管理页地址。
+5. 安装并启动 `embybond`、`embybond-exits`、`embybond-admin` 三个服务；
+6. 首次安装且 `/etc/embybond/admin-auth.json` 不存在时，生成随机 16 位初始管理密码，以 PBKDF2-SHA256 加盐哈希写入 `/etc/embybond/admin-auth.json`（仅 root 可读，不保存明文），并在终端打印一次。升级时不会重置已有管理密码。
+
+如果安装脚本提示无法自动初始化密码，或你是手动安装，SSH 登录路由器后执行以下命令设置管理密码（输入两次，不回显，不写入 shell 历史）：
+
+```sh
+embybond --set-admin-password
+```
+
+> 管理密码独立于路由器 root 密码和 Emby 账号密码，至少 8 个字符。忘记密码时重新执行上面的命令覆盖即可。
 
 只检查、不安装：
 
@@ -189,14 +202,20 @@ pwsh -File scripts/build-openwrt.ps1
 ```sh
 git clone https://github.com/woosphinx/EmbyBond.git EmbyBond
 cd EmbyBond
+VER=0.3.0
+SHA=$(git rev-parse --short=12 HEAD)
 GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
-  go build -trimpath -ldflags="-s -w" -o embybond-linux-arm64 ./cmd/embybond
+  go build -trimpath -ldflags="-s -w -X embybond/internal/version.Version=$VER -X embybond/internal/version.Commit=$SHA" \
+  -o embybond-linux-arm64 ./cmd/embybond
 ```
 
-Windows 脚本会在 `dist/` 下生成 `embybond-openwrt-<arch>.tar.gz` 及 `.sha256` 安装包。运行自动化测试：
+Windows 脚本会自动读取 `internal/version/version.go` 并尝试注入当前 Git 短提交号，在 `dist/` 下生成 `embybond-openwrt-<arch>.tar.gz` 及 `.sha256` 安装包。运行自动化测试：
 
 ```sh
-go test ./... -count=1
+gofmt -l cmd internal
+go vet ./...
+go test ./... -count=1 -timeout 10m
+go test -race ./... -count=1 -timeout 15m   # 需要 CGO 与 C 编译器，建议 Linux amd64 CI 运行
 ```
 
 手动安装（以 arm64 为例）：把安装包上传到路由器 `/tmp` 后执行：
@@ -234,14 +253,14 @@ uci show passwall | grep -E '=nodes|address|tls_serverName' | head -30
 http://<你的路由器局域网IP>:8099/
 ```
 
-面板会读取 PassWall 中已配置的节点（自动隐藏不支持的节点类型），你可以：
+面板首次使用需要管理员密码（见安装章节）；密码只以加盐哈希保存，登录后获得随机会话 Cookie 与 CSRF 令牌，12 小时过期，退出立即失效。面板会读取 PassWall 中已配置的节点（自动隐藏不支持的节点类型），你可以：
 
 1. 选择 Emby 服务器协议与地址，填写服务器端口和路径；
 2. 从 PassWall 中选择线路 A 和线路 B（支持 VLESS Reality、Hysteria2、TUIC 以及任意混合组合）；
 3. 填写 Emby 账号密码并点击“测试”，面板会临时启动两条独立线路，验证登录、媒体地址发现、两条线路的 206 Range 支持、内容一致性以及并行拉取；
 4. 选择或使用系统推荐的未占用本地端口，点击“应用”即可写入配置并自动重启相关服务，失败会自动回滚。
 
-测试过程不影响当前播放；测试时的账号密码只用于本次检测，不会保存。面板也支持查看端口占用、推荐空闲端口、当前线路和最近播放会话。
+测试过程不影响当前播放；测试时的账号密码只用于本次检测，不会保存。面板也支持查看端口占用、推荐空闲端口、当前线路和最近播放会话。为避免局域网内任意设备修改配置，`/api/state`、`/api/check-port`、`/api/apply`、`/api/test` 均要求登录会话，写操作还要求同源、JSON Content-Type、Host/Origin 校验与 CSRF 令牌；同一时间只允许一个应用或测试任务，重复请求返回 409 忙碌。首次设置管理密码只允许从路由器本机回环地址完成（或使用 SSH 命令）。管理 Cookie 与 CSRF 头在转发到上游 Emby 前会被剥离，不会泄露给 Emby 服务器。
 
 也可以直接编辑 `/etc/embybond/config.json`，至少把下面几项换成你自己的信息：
 
@@ -290,26 +309,33 @@ http://<你的路由器局域网IP>:8098
 | `media_hosts` | 允许进入媒体加速流程的域名白名单，必须精确填写，不支持通配符 |
 | `media_redirect_hosts` | 可选的额外跳转域名白名单，仅在你确认媒体会再次跳转时填写 |
 | `aggregate` | 是否启用双线路聚合；设为 `false` 时只走单线路 |
-| `chunk_size_kb` | 每个数据块的大小，推荐 512 KiB |
-| `window_mb` | 本机预取缓冲上限，推荐 8 MiB；内存较小的路由器可以调到 4 |
-| `exit_concurrency` | 每条线路同时下载的数据块数量，推荐 4；调高会增加内存和源站压力 |
-| `hedge_delay_ms` | 慢线路切换阈值（毫秒），默认 2000；设为 0 可关闭 |
-| `chunk_timeout_sec` | 单个数据块的超时时间，推荐 30 秒 |
-| `probe_timeout_sec` | 开始播放前确认媒体信息的超时时间，推荐 25 秒 |
+| `chunk_size_kb` | 每个数据块的大小，范围 64–4096 KiB，推荐 512 KiB（256 MB 路由器） |
+| `window_mb` | 单请求滑动窗口大小，范围 2–64 MiB，推荐 8 MiB；必须至少容纳 `exit_concurrency × 2 × chunk_size` |
+| `exit_concurrency` | 每条线路同时下载的数据块数量，范围 1–8，256 MB 路由器推荐 1–4；调高会增加内存和源站压力 |
+| `hedge_delay_ms` | 慢线路对冲阈值（毫秒），0–10000，默认 2000；设为 0 可关闭，对冲请求也占用全局缓冲预算 |
+| `chunk_timeout_sec` | 单个数据块超时，范围 5–300 秒，推荐 30 秒 |
+| `probe_timeout_sec` | 开始播放前确认媒体信息的超时，范围 5–120 秒，推荐 25 秒 |
 | `mapping_ttl_sec` | 媒体映射有效期，默认 10800 秒（3 小时） |
-| `max_mappings` | 同时保留的媒体映射数量上限，默认 512 |
+| `max_mappings` | 媒体映射数量上限，范围 16–8192，默认 512 |
+| `global_buffer_mb` | 全局媒体缓冲预算（MiB），范围 2–128，默认 12；限制所有聚合会话/对冲/重试/待写出块的合计缓冲区，不是进程 RSS 硬上限 |
+| `max_active_sessions` | 最大并发聚合请求数，范围 1–16，默认 2；超出时后续请求自动回退单线路透传 |
 | `log_level` | `info` 或 `warn`；日常使用推荐 `warn` |
 | `tls_insecure_skip_verify` | 仅用于本地自动化测试，日常使用不要开启 |
+
+旧版配置（没有 `global_buffer_mb` / `max_active_sessions` 字段）会自动按默认 `12` / `2` 读取，保持向后兼容。超出资源承受能力的组合会在启动或应用配置时被拒绝并说明原因，不会静默放大窗口。
 
 启动参数：
 
 ```text
 embybond --config <配置文件路径> [--listen 地址] [--exits A,B|A|B] [--aggregate=false]
          [--check] [--version]
-embybond --admin --config <配置文件路径> [--admin-listen 地址:端口]
+embybond --admin --config <配置文件路径> [--admin-listen 地址:端口] [--admin-auth-file 路径]
+embybond --set-admin-password [--admin-auth-file 路径]
 ```
 
 - `--check`：只检查配置并打印摘要。
+- `--version`：显示统一版本号与构建注入的 Git Commit（发行包由 CI 注入）。
+- `--set-admin-password`：从标准输入读取新密码并写入加盐哈希文件，默认 `/etc/embybond/admin-auth.json`。
 - `--admin`：运行网页管理面板，默认监听 `127.0.0.1:8099`；OpenWrt 服务脚本会自动绑定路由器局域网 IP。
 - `--exits A` / `--exits B`：只用指定线路，方便对比测速。
 - `--aggregate=false`：关闭聚合，排查基础播放问题。
@@ -321,24 +347,29 @@ embybond --admin --config <配置文件路径> [--admin-listen 地址:端口]
 | --- | --- |
 | 程序文件 | `/usr/bin/embybond` |
 | 配置文件 | `/etc/embybond/config.json`、`/etc/embybond/xray-split.json` 或 `singbox-split.json` |
+| 管理认证 | `/etc/embybond/admin-auth.json`（仅保存加盐哈希，权限 0600；首次安装由脚本生成或 `embybond --set-admin-password` 设置） |
 | 服务管理 | `/etc/init.d/embybond start|stop|restart|status` |
 | 线路服务 | `/etc/init.d/embybond-exits start|stop|restart|status` |
 | 管理面板服务 | `/etc/init.d/embybond-admin start|stop|restart|status` |
 | 查看日志 | `logread -e embybond` |
-| 状态页 | `http://<你的路由器局域网IP>:8098/__embybond/status` |
+| 详细状态 | 只允许本机访问：`http://127.0.0.1:8098/__embybond/status`（SSH 到路由器后执行），或在管理面板查看最近会话 |
+| 最小健康检查 | `http://<路由器IP>:8098/__embybond/healthz` 返回 `ok`，可匿名访问 |
 
-状态页只显示匿名统计信息，不包含账号、密码、token、Cookie、完整播放地址或媒体链接。可以看到每条线路的下载块数、字节数、失败次数、重试次数，以及当前播放会话的进度。
+> `/__embybond/status` 会暴露线路与请求统计，因此默认拒绝局域网其他设备直接访问；管理面板通过路由器本机接口读取并展示摘要。局域网客户端仍可正常使用 8098 上的全部原生 Emby API。
+
+状态页只显示匿名统计信息，不包含账号、密码、token、Cookie、完整播放地址或媒体链接。详细分块日志最多保留最近 128 条（环形缓存），累计统计保持准确，避免长视频占用内存。
 
 ### 如何确认真的在加速
 
-“能正常播放”不等于“带宽叠加成功”。播放时打开状态页，查看 `recent_sessions` 中最新会话：
+“能正常播放”不等于“带宽叠加成功”。播放时在管理面板查看最近会话（或 SSH 到路由器本机查看 `/__embybond/status`）：
 
-- `mode` 应为 `aggregate`；
-- 线路 A 和线路 B 的 `chunks_ok` 都大于 0，`delivered_bytes` 都明显大于 0；
-- `overlap_ratio` 大于 0，表示两条线路确实在同一时间段分别下载了不同数据块；
-- `chunks_failed` 和 `retries` 为 0 更理想；偶发重试不代表失败，但频繁重试说明某条线路不稳定。
-
-如果只看到其中一条线路有数据，说明当前请求可能回退到了单线路，并不是加速成功。
+- `mode` 应为 `aggregate`，且 `configured_aggregate=true`；
+- 必须同时满足 `dual_exit_delivered=true`：线路 A 和线路 B 的 `delivered_bytes` 都大于 0（两条线路都实际交付了有效媒体数据）；
+- `parallel_delivered=true` 且 `overlap_ms > 0`、`overlap_ratio > 0`：两条线路确实在同一时间段分别下载，而不是先后串行；
+- 重叠比例按“双线路同时活跃时间 ÷ 两条线路中较短的实际活跃时间”计算，同一条线路的多个并发连接先合并时间并集，不会被误算成双线路重叠；
+- 上游流量、冗余流量（含对冲/重试额外读取）、HTTP 错误正文流量与交付给客户端的有效媒体流量分开统计；错误响应（403/404/429/5xx 等）标记为 `upstream_error`，不计为有效播放；
+- 如果只看到其中一条线路有数据，或 `mode=passthrough`，说明当前请求回退到了单线路，并不是加速成功；
+- 面板在缺少可比基线时不显示“加速倍数”，只显示本会话实际有效吞吐与每条线路贡献。
 
 ### 卸载与回滚
 
@@ -362,33 +393,44 @@ sh /tmp/embybond/embybond-openwrt-arm64/uninstall.sh
 
 ## 性能与资源建议
 
-- **内存要求**：建议整机内存 256 MB 及以上。在 244 MB 实机上，单路聚合播放时 EmbyBond 常驻内存约 23–33 MB，加上专用线路进程合计约 45–56 MB，系统仍有约 38 MB 可用内存；64–128 MB 的路由器不建议运行。
-- **CPU 占用较轻**：测速时两个相关进程合计平均约占整机 CPU 的 11%，峰值约 17.7%，温度仅小幅上升。
-- **多个视频同时播放**：内存是主要限制。256 MB 路由器建议同时只让一个视频走聚合加速；如果经常有多人同时播放，建议使用 512 MB 或以上内存的路由器，并降低 `window_mb` 或 `exit_concurrency`。
+- **内存要求**：建议整机内存 256 MB 及以上。在 244 MB 实机上，单路聚合播放时 EmbyBond 常驻内存约 23–33 MB（v0.2.0 观测），加上专用线路进程合计约 45–56 MB，系统仍有约 38 MB 可用内存；64–128 MB 的路由器不建议运行。
+- **低内存路由器（256 MB）建议参数**：`chunk_size_kb=512`、`window_mb=8`、`exit_concurrency=4`（或 2）、`global_buffer_mb=12`、`max_active_sessions=2`、`hedge_delay_ms=2000`。以上为首轮验证建议值，不是最终最优参数；`global_buffer_mb` 只是媒体缓冲区预算，不包含 Go 运行时、线路进程与连接开销，不能当作整个进程 RSS 上限。
+- **全局内存控制**：v0.3.0 不再按整部视频总块数预建 Channel；聚合只使用固定大小的滑动窗口与有界全局缓冲池，播放器断开、拖动、错误、对冲取消都会归还预算。缓冲区峰值、上限与当前使用量可在管理面板或状态中查看（`buffer.limit_bytes/used_bytes/peak_bytes`）。
+- **并发限制**：超过 `max_active_sessions` 的聚合请求会自动回退为单线路透传，避免路由器内存被多个 4K 原盘会话同时耗尽。
+- **CPU 占用较轻**：v0.2.0 测速时两个相关进程合计平均约占整机 CPU 的 11%，峰值约 17.7%，温度仅小幅上升；v0.3.0 尚未在路由器上重新测 CPU。
+- **多个视频同时播放**：内存是主要限制。256 MB 路由器建议保持 `max_active_sessions` 为 1–2；如果经常有多人同时播放，建议使用 512 MB 或以上内存的路由器。
 - **播放器会预读**：部分客户端会提前缓存后续内容，实际消耗流量可能高于视频本身大小；如果使用有流量限制的网络，请留意客户端预读设置。
-- **速度上限取决于源站**：如果播放源本身的并行下载能力有限，增加线路也不一定继续提速；通常两条线路的聚合上限会在状态页和实际测速中体现。
+- **速度上限取决于源站**：如果播放源本身的并行下载能力有限，增加线路也不一定继续提速；v0.3.0 的公平对照实验（同总并发数下单/双线路）尚未在路由器上执行，旧 v0.2.0 数据不能替代公平对照结论。
 
 ## 隐私与安全
 
-- EmbyBond **不保存**你的 Emby 账号、密码或播放 token；这些信息仍由客户端与 Emby 服务器按原有流程处理。
-- 状态页和日志不记录凭据、完整 URL、媒体签名参数或账号名；只保留匿名会话统计。
-- 媒体映射只保存在内存中，有有效期和数量上限；未知映射、非法域名、非 HTTPS 跳转会被拒绝，不会成为开放代理。
-- 媒体域名白名单是精确匹配，不会自动信任任意域名；请只填写你有权访问的媒体域名。
-- 请勿把 8098 端口直接暴露到公网；如果需要外网访问，请自行增加 HTTPS、访问控制或 VPN。
+- EmbyBond **不保存**你的 Emby 账号、密码或播放 token；这些信息仍由客户端与 Emby 服务器按原有流程处理。管理面板登录测试使用的 Emby 账号密码只用于当次检测，不写配置、不写日志。
+- 管理面板使用独立管理员密码（PBKDF2-HMAC-SHA256，10 万次迭代，随机盐，仅存哈希，文件权限 0600）、随机会话令牌（12 小时过期、退出立即失效）、CSRF 令牌、Host/Origin/Content-Type 校验、每 IP 登录失败限流（5 次/5 分钟锁定 5 分钟）、64 KiB 请求体上限与请求超时，并对应用/测试操作做互斥（409 忙碌）。管理凭据不会转发给上游 Emby。
+- 日志、错误信息与管理面板输出会进行结构化脱敏：移除控制字符，URL 仅保留 `scheme://host/[redacted]`，对密码、Token、Cookie、UUID、长随机串、节点私钥/密码等做模式与已知值双重替换，不再仅靠截断。
+- 媒体映射只保存在内存中，有有效期和数量上限；未知映射、非法域名、非 HTTPS、含 userinfo、非法端口及重定向每一跳的越权域名都会被拒绝，不会成为开放代理。外部媒体请求只带必要请求头（Range/If-Range/User-Agent/Accept-Encoding），不转发 Emby 凭据。
+- 媒体域名白名单是精确匹配，不会自动信任任意域名；管理面板“测试”发现的媒体域名需要你在应用时确认后才会写入 `media_hosts`，不会静默永久信任。
+- 配置应用采用事务式备份/回滚；任何写入、线路重启、代理重启或健康检查（`/__embybond/healthz` 返回 200 `ok`）失败都会恢复旧文件并重启旧服务；回滚中任一步失败会明确提示失败原因与手动恢复命令，不会伪称回滚成功。
+- 详细状态接口仅限路由器本机访问；`/__embybond/healthz` 仅返回存活状态。
+- 请勿把 8098 / 8099 端口直接暴露到公网；管理面板当前为局域网 HTTP，如需外网管理请通过 HTTPS 反向代理或 VPN/SSH 隧道。
 - 仓库中不包含任何真实账号、密码、token、节点密钥、服务器地址、媒体域名或个人配置；本地私有配置与构建产物均不会提交。
 
 ## 常见问题
 
 **1. 能登录、能看媒体库，但一点播放就失败或没有走加速？**  
-打开状态页，查看 `recent_events`。如果媒体跳转的模式是 `pass-through`，通常说明播放地址不在 `media_hosts` 里，或者跳转地址不是 HTTPS。请只添加实际使用的媒体域名，不要填写不必要的通配范围。
+在管理面板查看最近会话，或 SSH 到路由器本机查看 `http://127.0.0.1:8098/__embybond/status` 的 `recent_events`。如果媒体跳转的模式是 `passthrough`，通常说明播放地址不在 `media_hosts` 里、跳转地址不是 HTTPS、实体版本不一致，或者当前请求超出了 `max_active_sessions`。请只添加实际使用的媒体域名，不要填写不必要的通配范围。
 
 **2. 能播放，但速度没有明显提升？**  
-先在状态页确认两条线路是否都承担了数据块（见“如何确认真的在加速”）。如果显示只有一条线路工作，检查 `xray-split.json` 和线路是否正常；如果两条线路都在工作但速度仍上不去，瓶颈通常在上游媒体服务器的并行能力或宽带本身。可以尝试适度调整 `exit_concurrency`，但不要盲目调高。
+先在管理面板确认 `dual_exit_delivered`、`parallel_delivered` 与 `overlap_ms`（见“如何确认真的在加速”）。如果显示只有一条线路工作，检查 `xray-split.json` 或 `singbox-split.json` 对应线路服务是否正常；如果两条线路都在工作但速度仍上不去，瓶颈通常在上游媒体服务器的并行能力或宽带本身。可以尝试调整 `exit_concurrency`，但不要盲目调高。
 
 **3. 路由器内存紧张或播放卡顿？**  
-把 `window_mb` 调到 4、`chunk_size_kb` 调到 256，或把 `exit_concurrency` 降到 2；然后重启服务并观察状态页的 `runtime.rss_kb` 与系统剩余内存。
+查看管理面板的内存预算使用量与峰值，确认未超过 `global_buffer_mb`；把 `max_active_sessions` 降到 1 或 2、`global_buffer_mb` 保持在 12 MiB 左右，必要时再把 `exit_concurrency` 降到 2、`window_mb` 保持 8 MiB（需满足校验约束）；然后重启服务并观察 `logread -e embybond` 与系统剩余内存。若出现 409 忙碌提示，说明已有测试或应用任务在运行，稍后重试即可。
 
-**4. 安装或启动失败？**  
+**4. 管理面板登录或升级后打不开？**  
+- 首次安装：查看一键安装结束时的初始管理员密码；升级不会重置密码。忘记密码时 SSH 执行 `embybond --set-admin-password`。
+- 登录失败过多被锁定：等待 5 分钟，或从路由器本机用 SSH 操作。
+- 升级后原来的状态页链接打不开：`/__embybond/status` 现在只允许路由器本机访问，请使用管理面板查看会话摘要，或 SSH 到路由器后访问 `127.0.0.1:8098`。
+
+**5. 安装或启动失败？**  
 依次检查：
 
 ```sh
@@ -398,10 +440,17 @@ sh /tmp/embybond/embybond-openwrt-arm64/uninstall.sh
 logread -e embybond
 ```
 
-确认 `/usr/bin/embybond`、`/usr/bin/xray` 或 `/usr/bin/sing-box`、`/etc/embybond/config.json`、`/etc/embybond/xray-split.json` 或 `singbox-split.json` 都存在，并且配置文件里的 `origin`、`media_hosts` 已替换成真实值。
+确认 `/usr/bin/embybond`、`/usr/bin/xray`（或 `/usr/bin/sing-box`）、`/etc/embybond/config.json`、`/etc/embybond/xray-split.json` 或 `/etc/embybond/singbox-split.json` 都存在，并且配置文件里的 `origin`、`media_hosts` 已替换成真实值。
 
-**5. 重启路由器后会自动运行吗？**  
-安装脚本会启用开机自启。首次部署后建议重启一次路由器，再访问状态页确认服务正常。
+**6. 重启路由器后会自动运行吗？**  
+安装脚本会启用开机自启。升级后首次部署建议重启一次路由器，再访问状态页确认服务正常。
+
+**7. 当前不支持或尚未验证的场景**
+- HLS / DASH 切片、实时转码、DRM 加密内容、未发生外部 302 跳转的直出媒体：不会启用双线路聚合，只做单线路透传。
+- 源站没有可靠强 ETag 时默认走安全的单线路回退，不尝试凭文件长度猜测内容一致。
+- 公网暴露、HTTPS 管理面板、多实例集群、PassWall2 节点读取不支持。
+- v0.3.0 已通过本地模拟源自动化测试与多架构交叉编译；**尚未在 OpenWrt 路由器实机重新验证**、未执行同总并发数的公平带宽对照实验，也未重新进行 30 分钟原生客户端长测。这些项目需要用户授权维护时段后再做，不能引用旧 v0.2.0 数据替代。
+- 不同服务器、不同媒体资源的提速不同；项目不承诺固定 Mbps 或固定加速倍数。
 
 更多测试数据和限制说明见 [TEST_REPORT.md](TEST_REPORT.md)。
 

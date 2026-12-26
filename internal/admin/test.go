@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
@@ -18,7 +19,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"crypto/subtle"
 
 	"embybond/internal/passwall"
 )
@@ -43,6 +43,7 @@ type TestStep struct {
 
 type TestResult struct {
 	OK               bool           `json:"ok"`
+	Busy             bool           `json:"busy,omitempty"`
 	Supported        *bool          `json:"supported"`
 	NeedsCredentials bool           `json:"needs_credentials,omitempty"`
 	Error            string         `json:"error,omitempty"`
@@ -200,20 +201,20 @@ func socks5DialContext(socksAddr string, dialTimeout time.Duration) func(ctx con
 
 func newSocksClient(socksAddr string, timeout time.Duration) *http.Client {
 	tr := &http.Transport{
-		Proxy: nil,
-		DialContext: socks5DialContext(socksAddr, 8*time.Second),
-		ForceAttemptHTTP2: false,
-		MaxIdleConns: 4,
-		MaxIdleConnsPerHost: 4,
-		IdleConnTimeout: 30 * time.Second,
-		TLSHandshakeTimeout: 12 * time.Second,
+		Proxy:                 nil,
+		DialContext:           socks5DialContext(socksAddr, 8*time.Second),
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          4,
+		MaxIdleConnsPerHost:   4,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   12 * time.Second,
 		ResponseHeaderTimeout: 25 * time.Second,
-		DisableCompression: true,
-		TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+		DisableCompression:    true,
+		TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 	}
 	return &http.Client{
 		Transport: tr,
-		Timeout: timeout,
+		Timeout:   timeout,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -297,10 +298,13 @@ func (a *Admin) startTempExits(plan *passwall.PairPlan) (*exitPairProcess, error
 type limitedBuffer struct {
 	buf bytes.Buffer
 }
+
 func (b *limitedBuffer) Write(p []byte) (int, error) {
 	if b.buf.Len() < 4096 {
 		rem := 4096 - b.buf.Len()
-		if len(p) > rem { p = p[:rem] }
+		if len(p) > rem {
+			p = p[:rem]
+		}
 		b.buf.Write(p)
 	}
 	return len(p), nil
@@ -315,12 +319,19 @@ func stripSecrets(s string, plan passwall.PairPlan) string {
 			}
 		}
 	}
-	return s
+	// Pattern-based pass for tokens/URLs/UUIDs that may be unknown to the plan.
+	return redactAdminLog(s)
 }
 
 func (a *Admin) Test(req TestRequest) TestResult {
-	a.mu.Lock()
+	if !a.mu.TryLock() {
+		return TestResult{Busy: true, Error: "已有配置应用或线路测试正在执行，请稍后再试", Steps: []TestStep{}}
+	}
 	defer a.mu.Unlock()
+	return a.testLocked(req)
+}
+
+func (a *Admin) testLocked(req TestRequest) TestResult {
 	res := TestResult{Steps: []TestStep{}}
 	addStep := func(key, title string, ok bool, detail string) {
 		res.Steps = append(res.Steps, TestStep{Key: key, Title: title, OK: ok, Detail: detail})
@@ -388,12 +399,18 @@ func (a *Admin) Test(req TestRequest) TestResult {
 		elapsed := time.Since(start).Milliseconds()
 		if errText == "" && status == 200 {
 			nodeOK[i] = true
-			if apiClient == nil { apiClient = clients[i] }
+			if apiClient == nil {
+				apiClient = clients[i]
+			}
 			addStep(fmt.Sprintf("node%d", i+1), "线路 "+string(rune('A'+i))+" 连通", true,
 				fmt.Sprintf("%s · HTTP 200 · %d ms", nodeLabels[i], elapsed))
 		} else {
 			detail := nodeLabels[i] + " · "
-			if errText != "" { detail += errText } else { detail += fmt.Sprintf("HTTP %d", status) }
+			if errText != "" {
+				detail += errText
+			} else {
+				detail += fmt.Sprintf("HTTP %d", status)
+			}
 			addStep(fmt.Sprintf("node%d", i+1), "线路 "+string(rune('A'+i))+" 连通", false, detail)
 		}
 	}
@@ -426,13 +443,13 @@ func (a *Admin) Test(req TestRequest) TestResult {
 	// Libraries often contain a few stale or access-restricted STRM entries;
 	// try several items so one dead source does not fail the whole check.
 	var (
-		itemID      string
-		streamURL   string
-		mediaURL    string
-		hosts       []string
-		lastErr     error
-		sawDirect   bool
-		triedItems  int
+		itemID     string
+		streamURL  string
+		mediaURL   string
+		hosts      []string
+		lastErr    error
+		sawDirect  bool
+		triedItems int
 	)
 	for _, id := range itemIDs {
 		if triedItems >= 8 {
@@ -512,7 +529,9 @@ func (a *Admin) Test(req TestRequest) TestResult {
 
 	// --- Same range through both exits must have identical bytes ---
 	overlap := int64(64 * 1024)
-	if totalA < overlap { overlap = totalA }
+	if totalA < overlap {
+		overlap = totalA
+	}
 	if overlap < 1 {
 		return fail(fmt.Errorf("媒体文件为空，无法测试"))
 	}
@@ -520,8 +539,18 @@ func (a *Admin) Test(req TestRequest) TestResult {
 	var ba, bb []byte
 	var errBa, errBb error
 	done := make(chan struct{}, 2)
-	go func() { var e error; ba, e = fetchExact(clients[0], mediaURL, rng, int(overlap)); errBa = e; done <- struct{}{} }()
-	go func() { var e error; bb, e = fetchExact(clients[1], mediaURL, rng, int(overlap)); errBb = e; done <- struct{}{} }()
+	go func() {
+		var e error
+		ba, e = fetchExact(clients[0], mediaURL, rng, int(overlap))
+		errBa = e
+		done <- struct{}{}
+	}()
+	go func() {
+		var e error
+		bb, e = fetchExact(clients[1], mediaURL, rng, int(overlap))
+		errBb = e
+		done <- struct{}{}
+	}()
 	<-done
 	<-done
 	if errBa != nil || errBb != nil || len(ba) != int(overlap) || len(bb) != int(overlap) {
@@ -536,7 +565,9 @@ func (a *Admin) Test(req TestRequest) TestResult {
 
 	// --- Parallel non-overlapping chunks, one per exit ---
 	chunk := int64(256 * 1024)
-	if totalA < chunk*2 { chunk = totalA / 2 }
+	if totalA < chunk*2 {
+		chunk = totalA / 2
+	}
 	if chunk < 1 {
 		return fail(fmt.Errorf("媒体文件太小，无法测试并行拉取"))
 	}
@@ -603,7 +634,9 @@ func embyLogin(c *http.Client, origin, user, pass string) (token, uid string, er
 	}
 	var data struct {
 		AccessToken string `json:"AccessToken"`
-		User struct { ID string `json:"Id"` } `json:"User"`
+		User        struct {
+			ID string `json:"Id"`
+		} `json:"User"`
 	}
 	if json.Unmarshal(b, &data) != nil || data.AccessToken == "" || data.User.ID == "" {
 		return "", "", fmt.Errorf("Emby 登录返回格式异常")
@@ -614,18 +647,24 @@ func embyLogin(c *http.Client, origin, user, pass string) (token, uid string, er
 func embyPickItems(c *http.Client, origin, uid, token string) ([]string, error) {
 	u := origin + "/Users/" + url.PathEscape(uid) + "/Items?Recursive=true&IncludeItemTypes=Movie,Episode&Limit=12&Fields=Path"
 	req, err := http.NewRequest("GET", u, nil)
-	if err != nil { return nil, fmt.Errorf("无法构建媒体库请求") }
+	if err != nil {
+		return nil, fmt.Errorf("无法构建媒体库请求")
+	}
 	req.Header.Set("X-Emby-Token", token)
 	req.Header.Set("User-Agent", "EmbyBond-Admin/"+Version)
 	resp, err := c.Do(req)
-	if err != nil { return nil, fmt.Errorf("读取媒体库失败：%s", testErrText(err)) }
+	if err != nil {
+		return nil, fmt.Errorf("读取媒体库失败：%s", testErrText(err))
+	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("读取媒体库失败（HTTP %d）", resp.StatusCode)
 	}
 	var data struct {
-		Items []struct { ID string `json:"Id"` } `json:"Items"`
+		Items []struct {
+			ID string `json:"Id"`
+		} `json:"Items"`
 	}
 	if json.Unmarshal(b, &data) != nil {
 		return nil, fmt.Errorf("媒体库返回格式异常")
@@ -635,7 +674,9 @@ func embyPickItems(c *http.Client, origin, uid, token string) ([]string, error) 
 	}
 	ids := make([]string, 0, len(data.Items))
 	for _, it := range data.Items {
-		if it.ID != "" { ids = append(ids, it.ID) }
+		if it.ID != "" {
+			ids = append(ids, it.ID)
+		}
 	}
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("媒体库中没有找到可测试的电影或剧集")
@@ -765,52 +806,66 @@ func followMediaRedirects(c *http.Client, origin, first string) (string, []strin
 }
 
 type rangeProbe struct {
-	status int
+	status       int
 	contentRange string
-	etag string
+	etag         string
 	lastModified string
 }
 
 func parseTotal(cr string) (int64, error) {
 	parts := strings.SplitN(cr, "/", 2)
-	if len(parts) != 2 { return 0, fmt.Errorf("bad content-range") }
+	if len(parts) != 2 {
+		return 0, fmt.Errorf("bad content-range")
+	}
 	total, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || total <= 0 { return 0, fmt.Errorf("bad total") }
+	if err != nil || total <= 0 {
+		return 0, fmt.Errorf("bad total")
+	}
 	return total, nil
 }
 
 func probeRange(c *http.Client, mediaURL, rng string) (*rangeProbe, error) {
 	req, err := http.NewRequest("GET", mediaURL, nil)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Range", rng)
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("User-Agent", "EmbyBond-Admin/"+Version)
 	resp, err := c.Do(req)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	io.CopyN(io.Discard, resp.Body, 64)
 	resp.Body.Close()
 	return &rangeProbe{
-		status: resp.StatusCode,
+		status:       resp.StatusCode,
 		contentRange: resp.Header.Get("Content-Range"),
-		etag: resp.Header.Get("ETag"),
+		etag:         resp.Header.Get("ETag"),
 		lastModified: resp.Header.Get("Last-Modified"),
 	}, nil
 }
 
 func fetchExact(c *http.Client, mediaURL, rng string, expected int) ([]byte, error) {
 	req, err := http.NewRequest("GET", mediaURL, nil)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	req.Header.Set("Range", rng)
 	req.Header.Set("Accept-Encoding", "identity")
 	req.Header.Set("User-Agent", "EmbyBond-Admin/"+Version)
 	resp, err := c.Do(req)
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 206 {
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, int64(expected)+1))
-	if err != nil { return nil, err }
+	if err != nil {
+		return nil, err
+	}
 	if len(b) != expected {
 		return nil, fmt.Errorf("short read %d", len(b))
 	}

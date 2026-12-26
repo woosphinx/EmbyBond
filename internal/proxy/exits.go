@@ -9,7 +9,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -114,34 +117,38 @@ func socks5DialContext(socksAddr string, dialTimeout time.Duration) func(ctx con
 
 // Exit is one fixed upstream SOCKS5 exit with its own keep-alive HTTPS pool.
 type Exit struct {
-	Name  string
-	Socks string
-	tr    *http.Transport
+	Name   string
+	Socks  string
+	tr     *http.Transport
 	Client *http.Client
 
-	mu       sync.Mutex
-	ewmaBps  float64
-	okChunks uint64
-	failChunks uint64
-	retries  uint64
-	upstreamBytes uint64
-	lastErr  string
-	lastErrAt time.Time
+	mu             sync.Mutex
+	ewmaBps        float64
+	okChunks       uint64
+	failChunks     uint64
+	retries        uint64
+	upstreamBytes  uint64
+	hedgeBytes     uint64
+	discardedBytes uint64
+	probeBytes     uint64
+	lastErr        string
+	lastErrAt      time.Time
+	lastOKAt       time.Time
 }
 
 func newHTTPTransport(dial func(context.Context, string, string) (net.Conn, error), insecure bool) *http.Transport {
 	return &http.Transport{
-		Proxy:               nil,
-		DialContext:         dial,
-		ForceAttemptHTTP2:   false,
-		MaxIdleConns:        16,
-		MaxIdleConnsPerHost: 8,
-		MaxConnsPerHost:     8,
-		IdleConnTimeout:     90 * time.Second,
-		TLSHandshakeTimeout: 15 * time.Second,
+		Proxy:                 nil,
+		DialContext:           dial,
+		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          16,
+		MaxIdleConnsPerHost:   8,
+		MaxConnsPerHost:       8,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 		ExpectContinueTimeout: time.Second,
-		DisableCompression:  true,
+		DisableCompression:    true,
 		TLSClientConfig: &tls.Config{
 			MinVersion:         tls.VersionTLS12,
 			InsecureSkipVerify: insecure, // test-only config flag
@@ -175,6 +182,7 @@ func (e *Exit) recordAttempt(bytes int64, elapsed time.Duration, ok bool) {
 	}
 	if ok {
 		e.okChunks++
+		e.lastOKAt = time.Now()
 		if elapsed > 0 {
 			bps := float64(bytes) / elapsed.Seconds()
 			if e.ewmaBps == 0 {
@@ -204,6 +212,26 @@ func (e *Exit) recordRetry() {
 	e.mu.Unlock()
 }
 
+// recordDiscarded counts bytes consumed by a canceled/lost hedge attempt. It
+// deliberately does not increment failChunks or mark the exit degraded.
+func (e *Exit) recordDiscarded(bytes int64, _ time.Duration) {
+	e.mu.Lock()
+	if bytes > 0 {
+		e.upstreamBytes += uint64(bytes)
+		e.hedgeBytes += uint64(bytes)
+	}
+	e.mu.Unlock()
+}
+
+func (e *Exit) recordProbe(bytes int64) {
+	if bytes <= 0 {
+		return
+	}
+	e.mu.Lock()
+	e.probeBytes += uint64(bytes)
+	e.mu.Unlock()
+}
+
 func (e *Exit) recordRequest() {}
 
 type ExitSnapshot struct {
@@ -215,7 +243,10 @@ type ExitSnapshot struct {
 	FailedChunks  uint64  `json:"failed_chunks"`
 	Retries       uint64  `json:"retries"`
 	UpstreamBytes uint64  `json:"upstream_bytes"`
+	HedgeBytes    uint64  `json:"hedge_bytes,omitempty"`
+	ProbeBytes    uint64  `json:"probe_bytes,omitempty"`
 	LastError     string  `json:"last_error,omitempty"`
+	Degraded      bool    `json:"degraded"`
 }
 
 func (e *Exit) Snapshot() ExitSnapshot {
@@ -225,7 +256,11 @@ func (e *Exit) Snapshot() ExitSnapshot {
 	if e.okChunks > 0 {
 		state = "ok"
 	}
-	if !e.lastErrAt.IsZero() && time.Since(e.lastErrAt) < 30*time.Second && e.failChunks > 0 {
+	// Degraded only while the most recent event is a failure within 30s. A
+	// subsequent successful chunk restores the exit to ok automatically.
+	degraded := !e.lastErrAt.IsZero() && time.Since(e.lastErrAt) < 30*time.Second &&
+		e.failChunks > 0 && e.lastErrAt.After(e.lastOKAt)
+	if degraded {
 		state = "degraded"
 	}
 	return ExitSnapshot{
@@ -237,11 +272,17 @@ func (e *Exit) Snapshot() ExitSnapshot {
 		FailedChunks:  e.failChunks,
 		Retries:       e.retries,
 		UpstreamBytes: e.upstreamBytes,
+		HedgeBytes:    e.hedgeBytes,
+		ProbeBytes:    e.probeBytes,
 		LastError:     e.lastErr,
+		Degraded:      degraded,
 	}
 }
 
-// sanitizeErr keeps error strings short and free of URLs or secrets.
+// sanitizeErr produces a structured, bounded error string that is safe for
+// logs and the status API. It never relies on truncation alone: URLs lose
+// path/query, key=value secrets are redacted, UUIDs and long opaque tokens are
+// replaced, and line breaks/control characters are collapsed.
 func sanitizeErr(err error) string {
 	if err == nil {
 		return ""
@@ -251,8 +292,48 @@ func sanitizeErr(err error) string {
 		return "timeout"
 	}
 	s := err.Error()
-	if len(s) > 120 {
-		s = s[:120]
+	s = strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 {
+			return -1
+		}
+		return r
+	}, s)
+	parts := strings.Fields(s)
+	for i, p := range parts {
+		if strings.Contains(p, "://") {
+			if u, err := url.Parse(strings.Trim(p, "\"',;)")); err == nil && u.Host != "" {
+				parts[i] = u.Scheme + "://" + u.Host + "/[redacted]"
+				continue
+			}
+		}
+		if strings.ContainsAny(p, "?&") {
+			parts[i] = "[redacted-query]"
+			continue
+		}
+		if eq := strings.IndexByte(p, '='); eq > 0 {
+			k := strings.ToLower(strings.TrimSpace(p[:eq]))
+			if secretKeyRe.MatchString(k) {
+				parts[i] = k + "=[redacted]"
+				continue
+			}
+		}
+		trimmed := strings.Trim(p, "\"',;()")
+		if uuidRe.MatchString(trimmed) || longOpaqueRe.MatchString(trimmed) {
+			parts[i] = "[redacted-token]"
+		}
 	}
-	return s
+	out := strings.Join(parts, " ")
+	if len(out) > 180 {
+		out = out[:180] + "…"
+	}
+	return out
 }
+
+var (
+	uuidRe       = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	longOpaqueRe = regexp.MustCompile(`^[A-Za-z0-9_\-]{32,}$`)
+	secretKeyRe  = regexp.MustCompile(`(token|password|passwd|pwd|cookie|authorization|secret|signature|sig|key|uuid)`)
+)

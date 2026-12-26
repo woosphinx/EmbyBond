@@ -56,9 +56,9 @@ func TestRangeResolve(t *testing.T) {
 		{"bytes=900-2000", want{900, 999, true}}, // clamp end
 		{"bytes=1000-", want{0, 0, false}},       // start beyond EOF
 		{"bytes=1001-2000", want{0, 0, false}},
-		{"bytes=500-400", want{0, 0, false}},     // end < start
+		{"bytes=500-400", want{0, 0, false}}, // end < start
 		{"bytes=-100", want{900, 999, true}},
-		{"bytes=-5000", want{0, 999, true}},      // suffix longer than entity
+		{"bytes=-5000", want{0, 999, true}}, // suffix longer than entity
 		{"bytes=-0", want{0, 0, false}},
 		{"bytes=999-", want{999, 999, true}},
 	}

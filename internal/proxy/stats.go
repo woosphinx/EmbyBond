@@ -81,46 +81,57 @@ type interval struct {
 }
 
 type exitTrace struct {
-	ChunksOK       int       `json:"chunks_ok"`
-	ChunksFailed   int       `json:"chunks_failed"`
-	DeliveredBytes int64     `json:"delivered_bytes"`
-	UpstreamBytes  int64     `json:"upstream_bytes"`
-	Retries        int       `json:"retries"`
-	ActiveMS       int64     `json:"active_ms"`
+	ChunksOK       int        `json:"chunks_ok"`
+	ChunksFailed   int        `json:"chunks_failed"`
+	DeliveredBytes int64      `json:"delivered_bytes"`
+	UpstreamBytes  int64      `json:"upstream_bytes"`
+	HedgeBytes     int64      `json:"hedge_bytes,omitempty"`
+	HedgeAttempts  int        `json:"hedge_attempts,omitempty"`
+	ErrorBytes     int64      `json:"error_bytes,omitempty"`
+	Retries        int        `json:"retries"`
+	ActiveMS       int64      `json:"active_ms"`
 	Intervals      []interval `json:"-"`
 }
 
 // SessionSummary is the public, sanitized snapshot of one media request.
 type SessionSummary struct {
-	ID                string                     `json:"id"`
-	StartedAt         string                     `json:"started_at"`
-	DurationMS        int64                      `json:"duration_ms"`
-	Active            bool                       `json:"active,omitempty"`
-	Status            string                     `json:"status,omitempty"`
-	Mode              string                     `json:"mode"`
-	Range             string                     `json:"range"`
-	DeliveredRange    string                     `json:"delivered_range,omitempty"`
-	Total             int64                      `json:"total,omitempty"`
-	RequestedBytes    int64                      `json:"requested_bytes,omitempty"`
-	DeliveredBytes    int64                      `json:"delivered_bytes"`
-	DeliveredMbps     float64                    `json:"delivered_mbps"`
-	TTFBMS            int64                      `json:"ttfb_ms"`
-	ExitNames         []string                   `json:"exit_names,omitempty"`
-	Exits             map[string]*exitTrace      `json:"exits,omitempty"`
-	ChunksTotal       int                        `json:"chunks_total,omitempty"`
-	ChunksOK          int                        `json:"chunks_ok,omitempty"`
-	ChunksFailed      int                        `json:"chunks_failed,omitempty"`
-	Retries           int                        `json:"retries,omitempty"`
-	OverlapMS         int64                      `json:"overlap_ms,omitempty"`
-	OverlapRatio      float64                    `json:"overlap_ratio,omitempty"`
-	ChunkSizeKB       int                        `json:"chunk_size_kb,omitempty"`
-	PeakBufferedBytes int64                      `json:"peak_buffered_bytes,omitempty"`
-	ChunkLog          []ChunkRecord              `json:"chunk_log,omitempty"`
+	ID                  string                `json:"id"`
+	StartedAt           string                `json:"started_at"`
+	DurationMS          int64                 `json:"duration_ms"`
+	Active              bool                  `json:"active,omitempty"`
+	Status              string                `json:"status,omitempty"`
+	Mode                string                `json:"mode"`
+	Range               string                `json:"range"`
+	DeliveredRange      string                `json:"delivered_range,omitempty"`
+	Total               int64                 `json:"total,omitempty"`
+	RequestedBytes      int64                 `json:"requested_bytes,omitempty"`
+	DeliveredBytes      int64                 `json:"delivered_bytes"`
+	DeliveredMbps       float64               `json:"delivered_mbps"`
+	UpstreamBytes       int64                 `json:"upstream_bytes,omitempty"`
+	RedundantBytes      int64                 `json:"redundant_bytes,omitempty"`
+	HedgeBytes          int64                 `json:"hedge_bytes,omitempty"`
+	ErrorBytes          int64                 `json:"error_bytes,omitempty"`
+	ConfiguredAggregate bool                  `json:"configured_aggregate"`
+	ActualAggregate     bool                  `json:"actual_aggregate"`
+	DualExitDelivered   bool                  `json:"dual_exit_delivered"`
+	ParallelDelivered   bool                  `json:"parallel_delivered"`
+	TTFBMS              int64                 `json:"ttfb_ms"`
+	ExitNames           []string              `json:"exit_names,omitempty"`
+	Exits               map[string]*exitTrace `json:"exits,omitempty"`
+	ChunksTotal         int                   `json:"chunks_total,omitempty"`
+	ChunksOK            int                   `json:"chunks_ok,omitempty"`
+	ChunksFailed        int                   `json:"chunks_failed,omitempty"`
+	Retries             int                   `json:"retries,omitempty"`
+	OverlapMS           int64                 `json:"overlap_ms,omitempty"`
+	OverlapRatio        float64               `json:"overlap_ratio,omitempty"`
+	ChunkSizeKB         int                   `json:"chunk_size_kb,omitempty"`
+	PeakBufferedBytes   int64                 `json:"peak_buffered_bytes,omitempty"`
+	ChunkLog            []ChunkRecord         `json:"chunk_log,omitempty"`
 }
 
 // ChunkRecord is a compact audit record for one successfully delivered chunk.
 type ChunkRecord struct {
-	Idx   int    `json:"idx"`
+	Idx   int64  `json:"idx"`
 	Start int64  `json:"start"`
 	End   int64  `json:"end"`
 	Exit  string `json:"exit"`
@@ -134,28 +145,30 @@ type ChunkRecord struct {
 type sessionRun struct {
 	mu sync.Mutex
 
-	id         string
-	started    time.Time
-	status     string
-	mode       string
-	rangeHdr   string
+	id             string
+	started        time.Time
+	status         string
+	mode           string
+	rangeHdr       string
 	deliveredRange string
-	total      int64
-	requested  int64
-	delivered  int64
-	ttfb       time.Duration
-	firstByteAt time.Time
-	exits      map[string]*exitTrace
-	exitNames  []string
-	chunksTotal int
-	chunksOK   int
-	chunksFailed int
-	retries    int
-	chunkSize  int64
-	peakBuffered int64
-	buffered   int64
-	chunkLog   []ChunkRecord
-	recordChunks bool
+	total          int64
+	requested      int64
+	delivered      int64
+	ttfb           time.Duration
+	firstByteAt    time.Time
+	exits          map[string]*exitTrace
+	exitNames      []string
+	chunksTotal    int
+	chunksOK       int
+	chunksFailed   int
+	retries        int
+	chunkSize      int64
+	peakBuffered   int64
+	buffered       int64
+	errorBytes     int64
+	upstreamExtra  int64
+	chunkLog       []ChunkRecord
+	recordChunks   bool
 }
 
 func newSessionRun(id, mode, rangeHdr string, started time.Time, exits []string, chunkSize int64, recordChunks bool) *sessionRun {
@@ -181,12 +194,9 @@ func (s *sessionRun) ensureExit(name string) *exitTrace {
 }
 
 func (s *sessionRun) addInterval(exit string, st, en time.Time) {
-	if !en.After(st) {
-		en = st.Add(time.Millisecond)
-	}
-	t := s.ensureExit(exit)
-	t.Intervals = append(t.Intervals, interval{Start: st, End: en})
-	t.ActiveMS = totalIntervalMS(t.Intervals)
+	s.mu.Lock()
+	s.addIntervalLocked(exit, st, en)
+	s.mu.Unlock()
 }
 
 func totalIntervalMS(iv []interval) int64 {
@@ -199,19 +209,48 @@ func totalIntervalMS(iv []interval) int64 {
 	return ms
 }
 
-// overlapMS computes the total wall time during which at least two exits were
-// active concurrently (sweep over interval endpoints).
+// unionIntervals sorts and merges one exit's intervals so overlapping or
+// duplicate connections on the same exit are counted only once.
+func unionIntervals(in []interval) []interval {
+	if len(in) == 0 {
+		return nil
+	}
+	cp := make([]interval, 0, len(in))
+	for _, iv := range in {
+		if iv.End.After(iv.Start) {
+			cp = append(cp, iv)
+		}
+	}
+	if len(cp) == 0 {
+		return nil
+	}
+	sort.Slice(cp, func(i, j int) bool { return cp[i].Start.Before(cp[j].Start) })
+	out := []interval{cp[0]}
+	for _, iv := range cp[1:] {
+		last := &out[len(out)-1]
+		if !iv.Start.After(last.End) {
+			if iv.End.After(last.End) {
+				last.End = iv.End
+			}
+		} else {
+			out = append(out, iv)
+		}
+	}
+	return out
+}
+
+// overlapMS computes the wall time during which at least two distinct exits
+// were simultaneously active. Each exit's intervals are unioned first so
+// multiple concurrent connections on one exit never masquerade as two lines.
 func overlapMS(ivs [][]interval) int64 {
 	type endpoint struct {
-		t    time.Time
+		t     time.Time
 		delta int
 	}
 	var eps []endpoint
 	for _, list := range ivs {
-		for _, iv := range list {
-			if iv.End.After(iv.Start) {
-				eps = append(eps, endpoint{iv.Start, +1}, endpoint{iv.End, -1})
-			}
+		for _, iv := range unionIntervals(list) {
+			eps = append(eps, endpoint{iv.Start, +1}, endpoint{iv.End, -1})
 		}
 	}
 	if len(eps) < 2 {
@@ -224,15 +263,18 @@ func overlapMS(ivs [][]interval) int64 {
 		}
 		return eps[i].t.Before(eps[j].t)
 	})
-	active := 0
+	activeExits := 0
 	var total time.Duration
 	var last time.Time
 	for _, ep := range eps {
-		if active >= 2 && !last.IsZero() {
+		if activeExits >= 2 && !last.IsZero() {
 			total += ep.t.Sub(last)
 		}
-		active += ep.delta
+		activeExits += ep.delta
 		last = ep.t
+	}
+	if total < 0 {
+		return 0
 	}
 	return total.Milliseconds()
 }
@@ -259,21 +301,38 @@ func (s *sessionRun) snapshotLocked() SessionSummary {
 		DeliveredBytes: s.delivered, TTFBMS: s.ttfb.Milliseconds(), ExitNames: append([]string(nil), s.exitNames...),
 		ChunksTotal: s.chunksTotal, ChunksOK: s.chunksOK, ChunksFailed: s.chunksFailed, Retries: s.retries,
 		ChunkSizeKB: int(s.chunkSize / 1024), PeakBufferedBytes: s.peakBuffered,
+		ErrorBytes:          s.errorBytes,
+		ConfiguredAggregate: s.mode == "aggregate" && len(s.exitNames) >= 2,
 	}
 	if s.delivered > 0 && dur > 0 {
 		ss.DeliveredMbps = float64(s.delivered*8) / dur.Seconds() / 1e6
 	}
-	// copy traces (deep copy intervals)
 	exits := map[string]*exitTrace{}
 	var lists [][]interval
+	var upstreamTotal, hedgeTotal int64
+	var deliveredExits int
 	for _, n := range s.exitNames {
 		t := s.exits[n]
 		cp := *t
-		cp.Intervals = append([]interval(nil), t.Intervals...)
+		cp.Intervals = append([]interval(nil), unionIntervals(t.Intervals)...)
 		exits[n] = &cp
 		lists = append(lists, cp.Intervals)
+		upstreamTotal += cp.UpstreamBytes
+		hedgeTotal += cp.HedgeBytes
+		if cp.DeliveredBytes > 0 {
+			deliveredExits++
+		}
 	}
 	ss.Exits = exits
+	ss.UpstreamBytes = upstreamTotal
+	ss.HedgeBytes = hedgeTotal
+	ss.RedundantBytes = upstreamTotal - s.delivered - s.errorBytes
+	if ss.RedundantBytes < 0 {
+		ss.RedundantBytes = 0
+	}
+	ss.ActualAggregate = ss.ConfiguredAggregate && s.delivered > 0
+	ss.DualExitDelivered = deliveredExits >= 2
+	ss.ParallelDelivered = ss.DualExitDelivered && ss.OverlapMS > 0
 	if len(lists) >= 2 {
 		ss.OverlapMS = overlapMS(lists)
 		var minActive int64 = -1
@@ -286,6 +345,7 @@ func (s *sessionRun) snapshotLocked() SessionSummary {
 		if minActive > 0 {
 			ss.OverlapRatio = float64(ss.OverlapMS) / float64(minActive)
 		}
+		ss.ParallelDelivered = ss.DualExitDelivered && ss.OverlapMS > 0
 	}
 	if s.recordChunks {
 		ss.ChunkLog = append([]ChunkRecord(nil), s.chunkLog...)
@@ -294,13 +354,13 @@ func (s *sessionRun) snapshotLocked() SessionSummary {
 }
 
 type RuntimeStats struct {
-	Goroutines  int    `json:"goroutines"`
-	HeapAlloc   uint64 `json:"heap_alloc_bytes"`
-	HeapSys     uint64 `json:"heap_sys_bytes"`
-	Sys         uint64 `json:"sys_bytes"`
-	NumGC       uint32 `json:"num_gc"`
-	RSSKB       int64  `json:"rss_kb,omitempty"`
-	UptimeSec   int64  `json:"uptime_sec"`
+	Goroutines int    `json:"goroutines"`
+	HeapAlloc  uint64 `json:"heap_alloc_bytes"`
+	HeapSys    uint64 `json:"heap_sys_bytes"`
+	Sys        uint64 `json:"sys_bytes"`
+	NumGC      uint32 `json:"num_gc"`
+	RSSKB      int64  `json:"rss_kb,omitempty"`
+	UptimeSec  int64  `json:"uptime_sec"`
 }
 
 func readRuntimeStats(started time.Time) RuntimeStats {

@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -15,22 +16,44 @@ import (
 	"embybond/internal/admin"
 	"embybond/internal/config"
 	"embybond/internal/proxy"
+	"embybond/internal/version"
 )
 
 func main() {
 	var (
-		configPath = flag.String("config", "", "path to config JSON")
-		listen     = flag.String("listen", "", "override listen address")
-		exitsFlag  = flag.String("exits", "", "comma-separated subset of exit names to enable (e.g. A,B or A)")
-		aggregate  = flag.Bool("aggregate", true, "enable dual-exit range aggregation")
-		checkOnly  = flag.Bool("check", false, "validate config and exit")
-		version    = flag.Bool("version", false, "print version")
-		adminMode  = flag.Bool("admin", false, "run the local web management server")
-		adminListen = flag.String("admin-listen", "", "admin listen address (default 127.0.0.1:8099)")
+		configPath    = flag.String("config", "", "path to config JSON")
+		listen        = flag.String("listen", "", "override listen address")
+		exitsFlag     = flag.String("exits", "", "comma-separated subset of exit names to enable (e.g. A,B or A)")
+		aggregate     = flag.Bool("aggregate", true, "enable dual-exit range aggregation")
+		checkOnly     = flag.Bool("check", false, "validate config and exit")
+		showVersion   = flag.Bool("version", false, "print version")
+		adminMode     = flag.Bool("admin", false, "run the local web management server")
+		adminListen   = flag.String("admin-listen", "", "admin listen address (default 127.0.0.1:8099)")
+		setAdminPW    = flag.Bool("set-admin-password", false, "read a new admin password from stdin and store only its salted hash")
+		adminAuthFile = flag.String("admin-auth-file", "", "path to admin auth file (default /etc/embybond/admin-auth.json)")
 	)
 	flag.Parse()
-	if *version {
-		fmt.Println("embybond", proxy.Version)
+	if *showVersion {
+		fmt.Println("embybond", version.String())
+		return
+	}
+	if *setAdminPW {
+		path := *adminAuthFile
+		if path == "" {
+			path = os.Getenv("EMBYBOND_ADMIN_AUTH_FILE")
+		}
+		if path == "" {
+			path = "/etc/embybond/admin-auth.json"
+		}
+		b, err := io.ReadAll(io.LimitReader(os.Stdin, 512))
+		if err != nil {
+			log.Fatalf("embybond: read password: %v", err)
+		}
+		pw := strings.TrimRight(string(b), "\r\n")
+		if err := admin.SetAdminPassword(path, pw); err != nil {
+			log.Fatalf("embybond: %v", err)
+		}
+		fmt.Println("admin password updated (only salted hash stored)")
 		return
 	}
 	if *adminMode {
@@ -38,13 +61,21 @@ func main() {
 		if *adminListen != "" {
 			deps.AdminListen = *adminListen
 		}
+		if *adminAuthFile != "" {
+			deps.AdminAuthPath = *adminAuthFile
+		}
+		if *configPath != "" {
+			deps.ConfigPath = *configPath
+		}
 		ad := admin.New(deps)
 		hs := &http.Server{
 			Addr: deps.AdminListen, Handler: ad.Handler(),
-			ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 120 * time.Second,
+			ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
+			WriteTimeout: 5 * time.Minute, IdleTimeout: 60 * time.Second,
+			MaxHeaderBytes: 1 << 20,
 		}
 		go func() {
-			log.Printf("embybond-admin %s listening on %s", admin.Version, deps.AdminListen)
+			log.Printf("embybond-admin %s listening on %s", version.String(), deps.AdminListen)
 			if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 				log.Fatalf("embybond-admin: %v", err)
 			}
@@ -100,8 +131,8 @@ func main() {
 	}
 
 	// Soft memory ceiling keeps the router safe when many buffers are churning.
-	if cfg.WindowMB > 0 {
-		softLimit := int64(cfg.WindowMB)*1024*1024*3 + 16*1024*1024
+	if cfg.GlobalBufferMB > 0 {
+		softLimit := cfg.GlobalBufferBytes()*3 + 16*1024*1024
 		debug.SetMemoryLimit(softLimit)
 	}
 
@@ -122,8 +153,8 @@ func main() {
 	httpSrv.ErrorLog = log.New(filterAbortWriter{os.Stderr}, "", log.LstdFlags)
 
 	go func() {
-		log.Printf("embybond %s listening on %s (origin=%s exits=%d aggregate=%v chunk=%dKiB window=%dMiB)",
-			proxy.Version, cfg.Listen, cfg.OriginURL.Host, len(cfg.Exits), cfg.Aggregate, cfg.ChunkSizeKB, cfg.WindowMB)
+		log.Printf("embybond %s listening on %s (origin=%s exits=%d aggregate=%v chunk=%dKiB window=%dMiB global_buffer=%dMiB)",
+			version.String(), cfg.Listen, cfg.OriginURL.Host, len(cfg.Exits), cfg.Aggregate, cfg.ChunkSizeKB, cfg.WindowMB, cfg.GlobalBufferMB)
 		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("embybond: listen: %v", err)
 		}

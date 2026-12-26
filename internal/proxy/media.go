@@ -2,10 +2,12 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,6 +31,12 @@ func externalHeaders(in http.Header, rangeVal string) http.Header {
 	h.Set("Accept-Encoding", "identity")
 	if rangeVal != "" {
 		h.Set("Range", rangeVal)
+	}
+	// If-Range is part of conditional range semantics and must be preserved for
+	// pass-through/fallback requests (aggregation itself is never enabled when
+	// If-Range is present).
+	if v := strings.TrimSpace(in.Get("If-Range")); v != "" {
+		h.Set("If-Range", v)
 	}
 	return h
 }
@@ -76,12 +84,121 @@ func (s *Server) putBuf(b *[]byte) {
 	}
 }
 
+// mediaBuffer carries explicit ownership of one checked-out chunk buffer. It
+// must be released exactly once; release is idempotent and returns both the
+// pooled memory and the global budget.
+type mediaBuffer struct {
+	ptr  *[]byte
+	data []byte
+	size int64
+	once sync.Once
+	srv  *Server
+	sess *sessionRun
+}
+
+func (b *mediaBuffer) release() {
+	if b == nil {
+		return
+	}
+	b.once.Do(func() {
+		b.srv.putBuf(b.ptr)
+		b.srv.releaseBudget(b.size)
+		if b.sess != nil {
+			b.sess.addBuffered(-b.size)
+		}
+	})
+}
+
+func (s *Server) releaseBudget(n int64) {
+	s.bufMu.Lock()
+	s.bufUsed -= n
+	if s.bufUsed < 0 {
+		s.bufUsed = 0
+	}
+	close(s.bufWake)
+	s.bufWake = make(chan struct{})
+	s.bufMu.Unlock()
+}
+
+func (s *Server) takeBudgetLocked(n int64) bool {
+	if s.bufUsed+n > s.bufLimit {
+		return false
+	}
+	s.bufUsed += n
+	if s.bufUsed > s.bufPeak {
+		s.bufPeak = s.bufUsed
+	}
+	return true
+}
+
+// acquireBuffer blocks until both global budget and pooled memory are available,
+// respecting the caller's context. Head-of-line progress is preserved because
+// the writer releases completed buffers in order while workers wait for budget.
+func (s *Server) acquireBuffer(ctx context.Context, n int64, sess *sessionRun) (*mediaBuffer, error) {
+	if n <= 0 {
+		n = 1
+	}
+	s.bufMu.Lock()
+	if s.bufLimit < n {
+		s.bufLimit = n
+	}
+	for !s.takeBudgetLocked(n) {
+		wake := s.bufWake
+		s.bufMu.Unlock()
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		s.bufMu.Lock()
+	}
+	s.bufMu.Unlock()
+	ptr := s.getBuf(n)
+	mb := &mediaBuffer{ptr: ptr, data: (*ptr)[:n], size: n, srv: s, sess: sess}
+	if sess != nil {
+		sess.addBuffered(n)
+	}
+	return mb, nil
+}
+
+// tryAcquireBuffer is the non-blocking variant used to decide whether a hedged
+// request fits inside the remaining budget.
+func (s *Server) tryAcquireBuffer(n int64, sess *sessionRun) *mediaBuffer {
+	if n <= 0 {
+		n = 1
+	}
+	s.bufMu.Lock()
+	if !s.takeBudgetLocked(n) {
+		s.bufMu.Unlock()
+		return nil
+	}
+	s.bufMu.Unlock()
+	ptr := s.getBuf(n)
+	mb := &mediaBuffer{ptr: ptr, data: (*ptr)[:n], size: n, srv: s, sess: sess}
+	if sess != nil {
+		sess.addBuffered(n)
+	}
+	return mb
+}
+
+func (s *Server) bufferStats() BufferStats {
+	s.bufMu.Lock()
+	defer s.bufMu.Unlock()
+	return BufferStats{LimitBytes: s.bufLimit, UsedBytes: s.bufUsed, PeakBytes: s.bufPeak}
+}
+
 // mediaRoundTrip performs one GET against the signed media URL through a fixed
 // exit, following only explicitly allow-listed HTTPS redirects.
-func (s *Server) mediaRoundTrip(ctx context.Context, e *Exit, m *mapping, hdr http.Header) (*http.Response, error) {
+func (s *Server) mediaRoundTrip(ctx context.Context, e *Exit, m *mapping, method string, hdr http.Header) (*http.Response, error) {
 	cur := m.currentURL()
 	for hop := 0; hop <= 3; hop++ {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cur.String(), nil)
+		if err := s.validateMediaURL(cur); err != nil {
+			return nil, err
+		}
+		if method == "" {
+			method = http.MethodGet
+		}
+		req, err := http.NewRequestWithContext(ctx, method, cur.String(), nil)
 		if err != nil {
 			return nil, fmt.Errorf("build media request: %w", err)
 		}
@@ -102,7 +219,7 @@ func (s *Server) mediaRoundTrip(ctx context.Context, e *Exit, m *mapping, hdr ht
 				return nil, errors.New("redirect without location")
 			}
 			lu, err := cur.Parse(loc)
-			if err != nil || lu.Scheme != "https" || lu.User != nil || !s.cfg.IsMediaRedirectHost(lu.Hostname()) {
+			if err != nil || s.validateMediaURL(lu) != nil || !s.cfg.IsMediaRedirectHost(lu.Hostname()) {
 				return nil, errors.New("redirect target not allowed")
 			}
 			s.events.add(Event{Kind: "media-redirect", Status: resp.StatusCode, RedirectHost: lu.Hostname()})
@@ -116,6 +233,29 @@ func (s *Server) mediaRoundTrip(ctx context.Context, e *Exit, m *mapping, hdr ht
 	return nil, errors.New("too many redirects")
 }
 
+// validateMediaURL enforces the URL safety rules on every hop: HTTPS only,
+// no userinfo, a non-empty host already on the media allow-list, and a valid
+// explicit port when present. This keeps EmbyBond from becoming an open proxy.
+func (s *Server) validateMediaURL(u *url.URL) error {
+	if u == nil || u.Scheme != "https" || u.Host == "" {
+		return errors.New("media url must be https")
+	}
+	if u.User != nil {
+		return errors.New("media url userinfo rejected")
+	}
+	host := u.Hostname()
+	if host == "" || !s.cfg.IsMediaRedirectHost(host) {
+		return errors.New("media host not allowed")
+	}
+	if p := u.Port(); p != "" {
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 1 || n > 65535 {
+			return errors.New("media url port invalid")
+		}
+	}
+	return nil
+}
+
 type probeOutcome struct {
 	exit   *Exit
 	status int
@@ -124,10 +264,11 @@ type probeOutcome struct {
 }
 
 func (s *Server) probeOne(ctx context.Context, e *Exit, m *mapping, hdr http.Header) probeOutcome {
-	resp, err := s.mediaRoundTrip(ctx, e, m, hdr)
+	resp, err := s.mediaRoundTrip(ctx, e, m, http.MethodGet, hdr)
 	if err != nil {
 		return probeOutcome{exit: e, err: err}
 	}
+	e.recordProbe(1)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusPartialContent {
 		_, _ = io.CopyN(io.Discard, resp.Body, 1024)
@@ -162,11 +303,92 @@ func (s *Server) probeOne(ctx context.Context, e *Exit, m *mapping, hdr http.Hea
 	return probeOutcome{exit: e, status: resp.StatusCode, meta: meta}
 }
 
+// sampleWindows returns deterministic verification ranges (prefix, middle,
+// suffix) used to compare actual bytes across exits when a strong ETag is
+// present. This catches origins that reuse an ETag/length across different
+// content without ever doubling the whole video transfer.
+func sampleWindows(total int64) [][2]int64 {
+	const sampleSize = 64 * 1024
+	if total <= 0 {
+		return nil
+	}
+	n := int64(sampleSize)
+	if n > total {
+		n = total
+	}
+	prefix := [2]int64{0, n - 1}
+	if total <= n*2 {
+		return [][2]int64{prefix}
+	}
+	midStart := total/2 - n/2
+	if midStart < 0 {
+		midStart = 0
+	}
+	mid := [2]int64{midStart, midStart + n - 1}
+	tail := [2]int64{total - n, total - 1}
+	if tail[0] <= mid[1] {
+		return [][2]int64{prefix, tail}
+	}
+	return [][2]int64{prefix, mid, tail}
+}
+
+func (s *Server) sampleHashes(ctx context.Context, e *Exit, m *mapping, meta *mediaMeta, clientHdr http.Header) ([][32]byte, error) {
+	wins := sampleWindows(meta.total)
+	out := make([][32]byte, 0, len(wins))
+	for _, w := range wins {
+		hdr := externalHeaders(clientHdr, fmt.Sprintf("bytes=%d-%d", w[0], w[1]))
+		hdr.Del("If-Range")
+		resp, err := s.mediaRoundTrip(ctx, e, m, http.MethodGet, hdr)
+		if err != nil {
+			return nil, err
+		}
+		ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+		crs, cre, tot, okCR := ParseContentRange(resp.Header.Get("Content-Range"))
+		expected := int(w[1] - w[0] + 1)
+		if resp.StatusCode != http.StatusPartialContent || !okCR || crs != w[0] || cre != w[1] || tot != meta.total ||
+			(ce != "" && ce != "identity") || resp.Header.Get("ETag") != meta.etag {
+			resp.Body.Close()
+			return nil, fmt.Errorf("sample verification failed status=%d", resp.StatusCode)
+		}
+		buf := make([]byte, expected)
+		n, rerr := io.ReadFull(resp.Body, buf)
+		resp.Body.Close()
+		if rerr != nil || n != expected {
+			return nil, errors.New("sample short read")
+		}
+		e.recordProbe(int64(n))
+		out = append(out, sha256.Sum256(buf))
+	}
+	return out, nil
+}
+
+func hashesEqual(a, b [][32]byte) bool {
+	if len(a) != len(b) || len(a) == 0 {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func isStrongETag(etag string) bool {
+	etag = strings.TrimSpace(etag)
+	return etag != "" && !strings.HasPrefix(etag, "W/") && strings.HasPrefix(etag, "\"")
+}
+
 func metaConsistent(base, other *mediaMeta) bool {
 	if base.total != other.total || base.encoding != other.encoding {
 		return false
 	}
-	if base.etag != other.etag || base.lastModified != other.lastModified {
+	// Without a reliable strong validator two responses with the same length
+	// may still be different entities. Default to the safe single-exit path.
+	if !isStrongETag(base.etag) || base.etag != other.etag {
+		return false
+	}
+	if base.lastModified != "" && other.lastModified != "" && base.lastModified != other.lastModified {
 		return false
 	}
 	return true
@@ -177,24 +399,17 @@ func metaConsistent(base, other *mediaMeta) bool {
 func (s *Server) probeMetadata(ctx context.Context, m *mapping, clientHdr http.Header) (*mediaMeta, []*Exit, error) {
 	m.probeMu.Lock()
 	defer m.probeMu.Unlock()
-	if m.meta != nil && len(m.active) > 0 {
+	if m.meta != nil && len(m.active) > 0 && time.Since(m.meta.probedAt) < 2*time.Minute {
 		return m.meta, m.active, nil
 	}
 	pctx, cancel := context.WithTimeout(ctx, s.cfg.ProbeTimeout())
 	defer cancel()
 	hdr := externalHeaders(clientHdr, "bytes=0-0")
+	hdr.Del("If-Range")
 	outs := make([]probeOutcome, len(s.exits))
-	// In addition to validating the entity, open ExitConcurrency connections per
-	// exit during the probe so the first chunked request can start on already
-	// handshaked keep-alive TLS connections instead of paying extra Reality
-	// handshakes at first-byte time.
-	warm := s.cfg.ExitConcurrency
-	if warm < 1 {
-		warm = 1
-	}
-	if warm > 8 {
-		warm = 8
-	}
+	// Probe the necessary entity metadata on each exit once. Extra keep-alive
+	// prewarming is intentionally not allowed to block first-byte delivery.
+	warm := 1
 	var wg sync.WaitGroup
 	for i, e := range s.exits {
 		for k := 0; k < warm; k++ {
@@ -232,22 +447,39 @@ func (s *Server) probeMetadata(ctx context.Context, m *mapping, clientHdr http.H
 		return nil, nil, errProbeUnavailable
 	}
 	base := &outs[baseIdx]
+	// If no strong ETag is available, deliberately keep only the base exit so
+	// callers fall back to a single safe pass-through instead of risking a
+	// corrupt splice of two same-length but different entities.
 	meta := base.meta
 	active := []*Exit{base.exit}
-	for i := range outs {
-		if i == baseIdx {
-			continue
-		}
-		o := &outs[i]
-		switch {
-		case o.err == nil && o.meta != nil && metaConsistent(meta, o.meta):
-			active = append(active, o.exit)
-		case o.err == nil && o.meta != nil:
-			s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: "entity mismatch; exit excluded"})
-		case o.err != nil:
-			s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: sanitizeErr(o.err) + "; exit excluded"})
-		default:
-			s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: "non-206 probe; exit excluded"})
+	if !isStrongETag(meta.etag) {
+		s.events.add(Event{Kind: "probe", Exit: base.exit.Name, Status: base.status, Error: "no strong ETag; aggregation disabled for this mapping"})
+	} else {
+		baseSamples, sampleErr := s.sampleHashes(pctx, base.exit, m, meta, clientHdr)
+		for i := range outs {
+			if i == baseIdx {
+				continue
+			}
+			o := &outs[i]
+			switch {
+			case o.err == nil && o.meta != nil && metaConsistent(meta, o.meta):
+				if sampleErr != nil {
+					s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: "base content sample failed; exit excluded"})
+					continue
+				}
+				candSamples, err := s.sampleHashes(pctx, o.exit, m, meta, clientHdr)
+				if err == nil && hashesEqual(baseSamples, candSamples) {
+					active = append(active, o.exit)
+				} else {
+					s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: "same length/etag but sample bytes differ; exit excluded"})
+				}
+			case o.err == nil && o.meta != nil:
+				s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: "entity mismatch; exit excluded"})
+			case o.err != nil:
+				s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: sanitizeErr(o.err) + "; exit excluded"})
+			default:
+				s.events.add(Event{Kind: "probe", Exit: o.exit.Name, Status: o.status, Error: "non-206 probe; exit excluded"})
+			}
 		}
 	}
 	m.meta = meta
@@ -266,28 +498,28 @@ func (s *Server) serveMappedMedia(w http.ResponseWriter, r *http.Request, m *map
 	rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
 	spec := ParseRangeHeader(rangeHdr)
 
-	fallback := func(reason string) {
+	fallback := func(reason string, preferred []*Exit) {
 		s.events.add(Event{Kind: "media-route", Session: sid, Method: r.Method, Range: compactRange(rangeHdr), Msg: "passthrough: " + reason})
-		s.passThrough(w, r, m, sid, started, "passthrough", rangeHdr)
+		s.passThrough(w, r, m, sid, started, "passthrough", rangeHdr, preferred)
 	}
 
 	// Only a single explicit byte range is aggregated. Everything else is
 	// transparently passed through on one fixed exit.
 	if !s.cfg.Aggregate || len(s.exits) < 2 {
-		fallback("aggregation disabled")
+		fallback("aggregation disabled", nil)
 		return
 	}
 	if r.Header.Get("If-Range") != "" {
-		fallback("if-range header")
+		fallback("if-range header", nil)
 		return
 	}
 	if !spec.IsRange || !spec.SyntaxOK || spec.Multi {
-		fallback("non-single-range")
+		fallback("non-single-range", nil)
 		return
 	}
 	meta, active, err := s.probeMetadata(r.Context(), m, r.Header)
 	if err != nil || meta == nil || len(active) < 2 {
-		fallback("metadata probe failed or single exit")
+		fallback("metadata probe failed or single exit", active)
 		return
 	}
 	rangeStart, rangeEnd, ok := spec.Resolve(meta.total)
@@ -319,48 +551,75 @@ func (s *Server) serveMappedMedia(w http.ResponseWriter, r *http.Request, m *map
 		s.events.add(Event{Kind: "media-head", Session: sid, Method: r.Method, Status: 206, Range: compactRange(rangeHdr), ContentRange: FormatContentRange(rangeStart, rangeEnd, meta.total)})
 		return
 	}
+	select {
+	case s.sessSem <- struct{}{}:
+		defer func() { <-s.sessSem }()
+	default:
+		fallback("max active aggregation sessions reached", active)
+		return
+	}
 	wroteAny, err := s.aggregate(w, r, m, meta, active, sid, started, rangeHdr, rangeStart, rangeEnd)
 	if err != nil && !wroteAny {
 		s.events.add(Event{Kind: "media-route", Session: sid, Error: sanitizeErr(err), Msg: "aggregate failed before first byte; passthrough"})
-		s.passThrough(w, r, m, sid, started, "passthrough", rangeHdr)
+		s.passThrough(w, r, m, sid, started, "passthrough", rangeHdr, active)
 	}
 }
 
 type chunkResult struct {
-	idx          int
+	idx          int64
 	start, end   int64
 	data         []byte
+	buf          *mediaBuffer
 	owner        string
 	exitName     string
 	attempts     int
 	err          error
+	permanent    bool
 	firstStarted time.Time
 	ended        time.Time
 }
 
 type chunkTry struct {
-	e             *Exit
-	ok            bool
-	buf           *[]byte
-	data          []byte
-	upBytes       int64
-	started       time.Time
-	ended         time.Time
-	err           error
-	status        int
+	e         *Exit
+	ok        bool
+	buf       *mediaBuffer
+	data      []byte
+	upBytes   int64
+	started   time.Time
+	ended     time.Time
+	err       error
+	status    int
+	permanent bool
 }
 
-// tryChunk performs one ranged attempt against a single exit without updating
-// session/exit statistics; callers record only the attempts they keep.
+func permanentUpstreamStatus(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound,
+		http.StatusRequestedRangeNotSatisfiable, http.StatusTooManyRequests:
+		return true
+	}
+	return false
+}
+
+// tryChunk performs one ranged attempt using a pre-acquired buffer. It never
+// touches session/exit statistics; callers decide whether the attempt is a
+// kept success, a failure, or a discarded hedge.
 func (s *Server) tryChunk(ctx context.Context, m *mapping, meta *mediaMeta, e *Exit,
-	cStart, cEnd int64, expected int, clientHdr http.Header) *chunkTry {
+	cStart, cEnd int64, expected int, clientHdr http.Header, mb *mediaBuffer) *chunkTry {
 
 	tr := &chunkTry{e: e, started: time.Now()}
-	bufPtr := s.getBufFor()
-	buf := (*bufPtr)[:expected]
+	if mb == nil || mb.size < int64(expected) {
+		tr.ended = time.Now()
+		tr.err = errors.New("no buffer budget")
+		tr.permanent = true
+		return tr
+	}
+	tr.buf = mb
+	buf := mb.data[:expected]
 	actx, cancel := context.WithTimeout(ctx, s.cfg.ChunkTimeout())
+	defer cancel()
 	hdr := externalHeaders(clientHdr, fmt.Sprintf("bytes=%d-%d", cStart, cEnd))
-	resp, err := s.mediaRoundTrip(actx, e, m, hdr)
+	resp, err := s.mediaRoundTrip(actx, e, m, http.MethodGet, hdr)
 	var failErr error
 	if err != nil {
 		failErr = err
@@ -370,13 +629,15 @@ func (s *Server) tryChunk(ctx context.Context, m *mapping, meta *mediaMeta, e *E
 		crs, cre, tot, okCR := ParseContentRange(resp.Header.Get("Content-Range"))
 		switch {
 		case resp.StatusCode != http.StatusPartialContent:
+			tr.permanent = permanentUpstreamStatus(resp.StatusCode)
 			failErr = fmt.Errorf("unexpected status %d", resp.StatusCode)
-			_, _ = io.CopyN(io.Discard, resp.Body, 512)
+			n, _ := io.CopyN(io.Discard, resp.Body, 512)
+			tr.upBytes += n
 		case !okCR || crs != cStart || cre != cEnd || tot != meta.total:
 			failErr = errors.New("content-range mismatch")
 		case ce != "" && ce != "identity":
 			failErr = fmt.Errorf("content-encoding %s", ce)
-		case meta.etag != "" && resp.Header.Get("ETag") != meta.etag:
+		case !isStrongETag(meta.etag) || resp.Header.Get("ETag") != meta.etag:
 			failErr = errors.New("etag mismatch")
 		case meta.lastModified != "" && resp.Header.Get("Last-Modified") != meta.lastModified:
 			failErr = errors.New("last-modified mismatch")
@@ -385,14 +646,14 @@ func (s *Server) tryChunk(ctx context.Context, m *mapping, meta *mediaMeta, e *E
 		}
 		if failErr == nil {
 			n, rerr := io.ReadFull(resp.Body, buf)
-			tr.upBytes = int64(n)
+			tr.upBytes += int64(n)
 			if rerr != nil {
 				failErr = fmt.Errorf("short read %d/%d", n, expected)
 			} else {
 				var extra [1]byte
 				en, _ := resp.Body.Read(extra[:])
 				if en > 0 {
-					tr.upBytes++
+					tr.upBytes += int64(en)
 					failErr = errors.New("extra bytes beyond range")
 				} else {
 					tr.ok = true
@@ -401,62 +662,92 @@ func (s *Server) tryChunk(ctx context.Context, m *mapping, meta *mediaMeta, e *E
 		}
 		resp.Body.Close()
 	}
-	cancel()
 	tr.ended = time.Now()
 	if tr.ok {
-		tr.buf = bufPtr
 		tr.data = buf
 	} else {
 		tr.err = failErr
-		s.putBuf(bufPtr)
 	}
 	return tr
 }
 
 func (s *Server) recordChunkFailure(tr *chunkTry, sess *sessionRun, sid string, cStart, cEnd int64, attempt int) {
 	elapsed := tr.ended.Sub(tr.started)
+	tr.buf.release()
+	tr.buf = nil
 	sess.recordAttempt(tr.e.Name, tr.started, tr.ended, tr.upBytes, false)
 	tr.e.recordAttempt(tr.upBytes, elapsed, false)
+	tr.e.recordFailure(tr.err)
 	s.events.add(Event{Kind: "chunk", Session: sid, Exit: tr.e.Name, Status: tr.status, Range: fmt.Sprintf("%d-%d", cStart, cEnd), Attempt: attempt, MS: elapsed.Milliseconds(), Error: sanitizeErr(tr.err)})
 }
 
+func (s *Server) recordDiscarded(tr *chunkTry, sess *sessionRun, cStart, cEnd int64) {
+	if tr == nil {
+		return
+	}
+	elapsed := tr.ended.Sub(tr.started)
+	if elapsed <= 0 {
+		elapsed = time.Millisecond
+	}
+	tr.buf.release()
+	tr.buf = nil
+	sess.recordDiscarded(tr.e.Name, tr.started, tr.ended, tr.upBytes)
+	tr.e.recordDiscarded(tr.upBytes, elapsed)
+}
+
 // raceFirstAttempt runs the owner attempt and, once hedgeDelay elapses without
-// completion, starts a speculative attempt on another healthy exit. The first
-// success wins; the losing request is canceled and its buffer released without
-// being counted as an upstream failure. This prevents one degraded exit from
-// stalling ordered delivery (head-of-line blocking).
+// completion, starts a speculative attempt on another healthy exit if the
+// global buffer budget has room. The first success wins; the losing request is
+// canceled and its buffer released. Losing/canceled upstream bytes are still
+// accounted as redundant traffic, not as an upstream failure.
 func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMeta, active []*Exit, owner *Exit,
-	cStart, cEnd int64, expected int, clientHdr http.Header, sess *sessionRun, delay time.Duration) (winner *chunkTry, failed []*chunkTry) {
+	cStart, cEnd int64, expected int, clientHdr http.Header, sess *sessionRun, delay time.Duration) (winner *chunkTry, failed []*chunkTry, discarded []*chunkTry) {
 
 	raceCtx, raceCancel := context.WithCancel(ctx)
 	defer raceCancel()
 
+	launch := func(e *Exit, mb *mediaBuffer, bufErr error, ch chan<- *chunkTry) {
+		go func() {
+			if mb == nil {
+				now := time.Now()
+				tr := &chunkTry{e: e, started: now, ended: now, err: bufErr}
+				if tr.err == nil {
+					tr.err = errors.New("no buffer budget")
+				}
+				ch <- tr
+				return
+			}
+			ch <- s.tryChunk(raceCtx, m, meta, e, cStart, cEnd, expected, clientHdr, mb)
+		}()
+	}
+
 	primCh := make(chan *chunkTry, 1)
-	sess.addBuffered(int64(expected))
 	go func() {
-		tr := s.tryChunk(raceCtx, m, meta, owner, cStart, cEnd, expected, clientHdr)
-		if !tr.ok {
-			sess.addBuffered(-int64(expected))
-		}
-		primCh <- tr
+		mb, err := s.acquireBuffer(raceCtx, int64(expected), sess)
+		launch(owner, mb, err, primCh)
 	}()
 
 	timer := time.NewTimer(delay)
 	defer timer.Stop()
 	select {
 	case tr := <-primCh:
-		if tr.ok || ctx.Err() == nil {
-			return tr, nil
+		if tr.ok {
+			return tr, nil, nil
 		}
-		return nil, nil
+		return nil, []*chunkTry{tr}, nil
 	case <-timer.C:
-		// primary is slow; launch a hedged attempt on another exit
 	case <-ctx.Done():
 		raceCancel()
-		<-primCh
-		return nil, nil
+		tr := <-primCh
+		if tr != nil && tr.buf != nil {
+			tr.ended = time.Now()
+			discarded = append(discarded, tr)
+		}
+		return nil, nil, discarded
 	}
 
+	backupCtx := raceCtx
+	_ = backupCtx
 	var backup *Exit
 	for _, cand := range active {
 		if cand != owner {
@@ -464,68 +755,112 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 			break
 		}
 	}
-	backupCh := make(chan *chunkTry, 1)
-	sess.addBuffered(int64(expected))
-	go func() {
-		tr := s.tryChunk(raceCtx, m, meta, backup, cStart, cEnd, expected, clientHdr)
-		if !tr.ok {
-			sess.addBuffered(-int64(expected))
+	var backupCh chan *chunkTry
+	if backup != nil {
+		if mb := s.tryAcquireBuffer(int64(expected), sess); mb != nil {
+			backupCh = make(chan *chunkTry, 1)
+			launch(backup, mb, nil, backupCh)
 		}
-		backupCh <- tr
-	}()
+	}
+	if backupCh == nil {
+		// No spare budget for a hedge: wait for the primary attempt only.
+		select {
+		case tr := <-primCh:
+			if tr.ok {
+				return tr, nil, nil
+			}
+			return nil, []*chunkTry{tr}, nil
+		case <-ctx.Done():
+			raceCancel()
+			tr := <-primCh
+			if tr != nil && tr.buf != nil {
+				tr.ended = time.Now()
+				discarded = append(discarded, tr)
+			}
+			return nil, nil, discarded
+		}
+	}
 
 	pendingPrim, pendingBackup := true, true
+	handle := func(tr *chunkTry, isPrim bool) {
+		if isPrim {
+			pendingPrim = false
+		} else {
+			pendingBackup = false
+		}
+		if winner == nil && tr.ok {
+			winner = tr
+			raceCancel()
+			return
+		}
+		if tr == winner {
+			return
+		}
+		if tr.ok {
+			// Both hedge legs completed around the same time; release the extra.
+			discarded = append(discarded, tr)
+			return
+		}
+		if winner != nil || errors.Is(tr.err, context.Canceled) || errors.Is(tr.err, context.DeadlineExceeded) && raceCtx.Err() != nil {
+			discarded = append(discarded, tr)
+			return
+		}
+		if raceCtx.Err() == nil && !errors.Is(tr.err, context.Canceled) {
+			failed = append(failed, tr)
+		} else if tr.upBytes > 0 || tr.buf != nil {
+			discarded = append(discarded, tr)
+		}
+	}
 	for pendingPrim || pendingBackup {
-		if winner != nil && raceCtx.Err() == nil {
+		if winner != nil {
 			raceCancel()
 		}
 		select {
 		case tr := <-primCh:
-			pendingPrim = false
-			if winner == nil {
-				if tr.ok {
-					winner = tr
-					raceCancel()
-				} else if ctx.Err() == nil && !errors.Is(tr.err, context.Canceled) {
-					failed = append(failed, tr)
-				}
-			}
+			handle(tr, true)
 		case tr := <-backupCh:
-			pendingBackup = false
-			if winner == nil {
-				if tr.ok {
-					winner = tr
-					raceCancel()
-				} else if ctx.Err() == nil && !errors.Is(tr.err, context.Canceled) {
-					failed = append(failed, tr)
-				}
-			}
+			handle(tr, false)
 		case <-ctx.Done():
 			raceCancel()
-			if pendingPrim {
-				pendingPrim = false
-				<-primCh
+			for pendingPrim || pendingBackup {
+				select {
+				case tr := <-primCh:
+					pendingPrim = false
+					if tr != nil && tr.buf != nil {
+						tr.ended = time.Now()
+						discarded = append(discarded, tr)
+					}
+				case tr := <-backupCh:
+					pendingBackup = false
+					if tr != nil && tr.buf != nil {
+						tr.ended = time.Now()
+						discarded = append(discarded, tr)
+					}
+				}
 			}
-			if pendingBackup {
-				pendingBackup = false
-				<-backupCh
+			if winner != nil && winner.buf != nil {
+				// Caller is gone; release even the would-be winner.
+				discarded = append(discarded, winner)
+				winner = nil
 			}
-			return nil, failed
+			return nil, failed, discarded
 		}
 	}
 	if winner != nil {
-		return winner, failed
+		return winner, failed, discarded
 	}
 	if len(failed) > 0 {
-		return failed[len(failed)-1], failed[:len(failed)-1]
+		last := failed[len(failed)-1]
+		return last, failed[:len(failed)-1], discarded
 	}
-	return nil, nil
+	return nil, nil, discarded
 }
 
 // fetchChunk downloads and validates one chunk, preferring owner and retrying
-// on the other healthy exit when the preferred one fails.
+// on the other healthy exit when the preferred one fails. Ownership of the
+// returned buffer transfers to the caller via chunkResult.buf.
 func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, active []*Exit, owner *Exit,
-	idx int, cStart, cEnd int64, expected int, sess *sessionRun, clientHdr http.Header, sid string) *chunkResult {
+	idx int64, cStart, cEnd int64, expected int, sess *sessionRun, clientHdr http.Header, sid string) *chunkResult {
 
 	res := &chunkResult{idx: idx, start: cStart, end: cEnd, owner: owner.Name, firstStarted: time.Now()}
 	const maxAttempts = 4
@@ -547,30 +882,36 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, ac
 			return res
 		}
 		var tr *chunkTry
-		var extraFailed []*chunkTry
+		var extraFailed, extraDiscarded []*chunkTry
+		tries := 1
 		if attempt == 1 && hedgeDelay > 0 && len(active) >= 2 {
-			tr, extraFailed = s.raceFirstAttempt(ctx, m, meta, active, owner, cStart, cEnd, expected, clientHdr, sess, hedgeDelay)
+			tr, extraFailed, extraDiscarded = s.raceFirstAttempt(ctx, m, meta, active, owner, cStart, cEnd, expected, clientHdr, sess, hedgeDelay)
+			tries += len(extraFailed) + len(extraDiscarded)
 		} else {
 			e := choose(attempt)
-			sess.addBuffered(int64(expected))
-			tr = s.tryChunk(ctx, m, meta, e, cStart, cEnd, expected, clientHdr)
-			if !tr.ok {
-				sess.addBuffered(-int64(expected))
+			mb, aerr := s.acquireBuffer(ctx, int64(expected), sess)
+			if aerr != nil {
+				res.err = aerr
+				return res
 			}
+			tr = s.tryChunk(ctx, m, meta, e, cStart, cEnd, expected, clientHdr, mb)
 		}
-		res.attempts = attempt + len(extraFailed)
+		res.attempts += tries
 		for i, ft := range extraFailed {
 			s.recordChunkFailure(ft, sess, sid, cStart, cEnd, attempt+i)
 		}
+		for _, dt := range extraDiscarded {
+			s.recordDiscarded(dt, sess, cStart, cEnd)
+		}
 		if ctx.Err() != nil {
+			if tr != nil && tr.buf != nil {
+				s.recordDiscarded(tr, sess, cStart, cEnd)
+			}
 			res.err = ctx.Err()
 			return res
 		}
 		if tr == nil {
 			res.err = errors.New("chunk canceled")
-			if ctx.Err() != nil {
-				res.err = ctx.Err()
-			}
 			return res
 		}
 		elapsed := tr.ended.Sub(tr.started)
@@ -578,6 +919,8 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, ac
 		tr.e.recordAttempt(tr.upBytes, elapsed, tr.ok)
 		if tr.ok {
 			res.data = tr.data
+			res.buf = tr.buf
+			tr.buf = nil
 			res.exitName = tr.e.Name
 			res.ended = tr.ended
 			res.err = nil
@@ -588,37 +931,38 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, ac
 		if failErr == nil {
 			failErr = errors.New("unknown chunk error")
 		}
-		errText := sanitizeErr(failErr)
 		if ctx.Err() != nil {
-			errText = "canceled"
 			failErr = ctx.Err()
 		}
-		s.events.add(Event{Kind: "chunk", Session: sid, Exit: tr.e.Name, Status: tr.status, Range: fmt.Sprintf("%d-%d", cStart, cEnd), Attempt: res.attempts, MS: elapsed.Milliseconds(), Error: errText})
-		if ctx.Err() != nil {
-			res.err = ctx.Err()
-			return res
-		}
-		if res.attempts < maxAttempts {
-			sess.addRetry()
-			select {
-			case <-time.After(time.Duration(res.attempts*100) * time.Millisecond):
-			case <-ctx.Done():
-				res.err = ctx.Err()
-				return res
-			}
-			attempt = res.attempts + 1
-		} else {
+		tr.buf.release()
+		tr.buf = nil
+		res.permanent = tr.permanent
+		s.events.add(Event{Kind: "chunk", Session: sid, Exit: tr.e.Name, Status: tr.status, Range: fmt.Sprintf("%d-%d", cStart, cEnd), Attempt: res.attempts, MS: elapsed.Milliseconds(), Error: sanitizeErr(failErr)})
+		if res.permanent {
 			res.err = failErr
 			return res
 		}
+		if res.attempts >= maxAttempts {
+			res.err = failErr
+			return res
+		}
+		sess.addRetry()
+		tr.e.recordRetry()
+		select {
+		case <-time.After(time.Duration(res.attempts*100) * time.Millisecond):
+		case <-ctx.Done():
+			res.err = ctx.Err()
+			return res
+		}
+		attempt++
 	}
 	return res
 }
 
-
 // aggregate streams [rangeStart, rangeEnd] as one ordered HTTP 206 response,
-// downloading disjoint chunks in parallel through the healthy exits.
-// It returns wroteAny=true once any response byte has been committed.
+// downloading disjoint chunks in parallel through the healthy exits. Memory
+// usage is bounded by the configured window instead of growing with the total
+// number of chunks in the video file.
 func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, meta *mediaMeta, active []*Exit,
 	sid string, started time.Time, rangeHdr string, rangeStart, rangeEnd int64) (wroteAny bool, retErr error) {
 
@@ -626,32 +970,48 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	defer cancel()
 
 	chunkSize := s.cfg.ChunkSize()
+	if chunkSize <= 0 {
+		return false, errors.New("invalid chunk size")
+	}
 	totalLen := rangeEnd - rangeStart + 1
-	totalChunks := int((totalLen + chunkSize - 1) / chunkSize)
+	if totalLen <= 0 {
+		return false, errors.New("empty range")
+	}
+	totalChunks := (totalLen + chunkSize - 1) / chunkSize
 	if totalChunks <= 0 {
 		return false, errors.New("empty range")
 	}
 	maxSlots := int(s.cfg.WindowBytes() / chunkSize)
-	if maxSlots < len(active)*s.cfg.ExitConcurrency {
-		maxSlots = len(active) * s.cfg.ExitConcurrency
+	needWorkers := len(active) * s.cfg.ExitConcurrency
+	if maxSlots < needWorkers {
+		maxSlots = needWorkers
 	}
 	if maxSlots > 32 {
 		maxSlots = 32
 	}
-	slots := make(chan struct{}, maxSlots)
-	chs := make([]chan *chunkResult, totalChunks)
-	for i := range chs {
-		chs[i] = make(chan *chunkResult, 1)
+	if maxSlots < 1 {
+		maxSlots = 1
 	}
+	if int64(maxSlots) > totalChunks {
+		maxSlots = int(totalChunks)
+	}
+	// Fixed-size ring: only maxSlots result slots exist regardless of whether
+	// the file is 10 MiB or 100 GiB.
+	slotChs := make([]chan *chunkResult, maxSlots)
+	for i := range slotChs {
+		slotChs[i] = make(chan *chunkResult, 1)
+	}
+	slots := make(chan struct{}, maxSlots)
 
 	clientHdr := externalHeaders(r.Header, "")
 	sess := newSessionRun(sid, "aggregate", compactRange(rangeHdr), started, exitNames(active), chunkSize, true)
 	sess.setMeta(meta.total, totalLen)
-	sess.setTotalChunks(totalChunks)
+	sess.setTotalChunks(int(totalChunks))
 	s.registerSession(sess)
 	finished := false
 	defer func() {
 		if !finished {
+			cancel()
 			sess.finish("aborted")
 			s.finishSession(sess)
 		}
@@ -671,32 +1031,51 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 					case <-ctx.Done():
 						return
 					}
-					idx := int(nextIdx.Add(1))
+					idx := nextIdx.Add(1)
 					if idx >= totalChunks {
 						<-slots
 						return
 					}
-					cStart := rangeStart + int64(idx)*chunkSize
+					cStart := rangeStart + idx*chunkSize
 					cEnd := cStart + chunkSize - 1
 					if cEnd > rangeEnd {
 						cEnd = rangeEnd
 					}
 					expected := int(cEnd - cStart + 1)
 					res := s.fetchChunk(ctx, m, meta, active, owner, idx, cStart, cEnd, expected, sess, clientHdr, sid)
-					chs[idx] <- res
+					slotChs[idx%int64(maxSlots)] <- res
 				}
 			}(e)
 		}
 	}
 
+	drainSlots := func() {
+		for _, ch := range slotChs {
+			for {
+				select {
+				case res := <-ch:
+					if res != nil {
+						res.buf.release()
+					}
+				default:
+					goto nextCh
+				}
+			}
+		nextCh:
+		}
+	}
+
 	headerSent := false
-	nextWrite := 0
+	var nextWrite int64
 	for ; nextWrite < totalChunks; nextWrite++ {
 		select {
-		case res := <-chs[nextWrite]:
+		case res := <-slotChs[nextWrite%int64(maxSlots)]:
+			<-slots
 			if res.err != nil {
+				res.buf.release()
 				cancel()
 				wg.Wait()
+				drainSlots()
 				if !headerSent {
 					sess.finish("error")
 					finished = true
@@ -738,12 +1117,11 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 				}
 				sess.recordDeliveredChunk(res.exitName, int64(n), rec)
 			}
-			sess.addBuffered(-int64(len(res.data)))
-			s.putBuf(&res.data)
-			<-slots
+			res.buf.release()
 			if werr != nil {
 				cancel()
 				wg.Wait()
+				drainSlots()
 				sess.finish("client_canceled")
 				finished = true
 				s.finishSession(sess)
@@ -752,6 +1130,7 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 		case <-ctx.Done():
 			cancel()
 			wg.Wait()
+			drainSlots()
 			st := "error"
 			if r.Context().Err() != nil {
 				st = "client_canceled"
@@ -766,13 +1145,13 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 		}
 	}
 	wg.Wait()
+	drainSlots()
 	sess.mu.Lock()
 	sess.deliveredRange = FormatContentRange(rangeStart, rangeEnd, meta.total)
 	sess.mu.Unlock()
 	sess.finish("ok")
 	finished = true
 	s.finishSession(sess)
-	// final summary event
 	sum := s.lastSummaryFor(sid)
 	s.events.add(Event{Kind: "media-complete", Session: sid, Status: 206, Range: compactRange(rangeHdr), Bytes: sum.DeliveredBytes, MS: sum.DurationMS, Exit: strings.Join(sum.ExitNames, "+")})
 	return true, nil
@@ -790,19 +1169,37 @@ func (s *Server) lastSummaryFor(sid string) SessionSummary {
 }
 
 // passThrough streams the media response transparently through one fixed exit.
-// It is the safe fallback for disabled aggregation, non-single-range requests,
-// metadata failures, single-exit degradation and any pre-first-byte failure.
-func (s *Server) passThrough(w http.ResponseWriter, r *http.Request, m *mapping, sid string, started time.Time, mode, rangeHdr string) {
-	clientIP := remoteIP(r.RemoteAddr)
-	_ = clientIP
-	var lastErr error
+// preferred, when non-empty, is the probe-verified healthy ordering so a failed
+// first exit does not force fallback onto a dead line. HTTP error responses are
+// preserved verbatim for the client but recorded as upstream_error rather than
+// being counted as delivered media.
+func (s *Server) passThrough(w http.ResponseWriter, r *http.Request, m *mapping, sid string, started time.Time, mode, rangeHdr string, preferred []*Exit) {
+	ordered := make([]*Exit, 0, len(s.exits))
+	seen := map[*Exit]bool{}
+	for _, e := range preferred {
+		if e != nil && !seen[e] {
+			seen[e] = true
+			ordered = append(ordered, e)
+		}
+	}
 	for _, e := range s.exits {
+		if !seen[e] {
+			seen[e] = true
+			ordered = append(ordered, e)
+		}
+	}
+	method := http.MethodGet
+	if r.Method == http.MethodHead {
+		method = http.MethodHead
+	}
+	var lastErr error
+	for _, e := range ordered {
 		if r.Context().Err() != nil {
 			break
 		}
 		actx, cancel := context.WithCancel(r.Context())
 		hdr := externalHeaders(r.Header, rangeHdr)
-		resp, err := s.mediaRoundTrip(actx, e, m, hdr)
+		resp, err := s.mediaRoundTrip(actx, e, m, method, hdr)
 		if err != nil {
 			cancel()
 			lastErr = err
@@ -821,14 +1218,19 @@ func (s *Server) passThrough(w http.ResponseWriter, r *http.Request, m *mapping,
 		s.registerSession(sess)
 		copyMediaHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)
-		var written int64
+		var written, upstream, errBytes int64
 		ttfbSet := false
+		upstreamError := resp.StatusCode >= 400
 		status := "ok"
+		if upstreamError {
+			status = "upstream_error"
+		}
 		if r.Method != http.MethodHead {
 			buf := make([]byte, 64*1024)
 			for {
 				n, rerr := resp.Body.Read(buf)
 				if n > 0 {
+					upstream += int64(n)
 					if !ttfbSet {
 						sess.setFirstByte(time.Since(started))
 						ttfbSet = true
@@ -836,7 +1238,11 @@ func (s *Server) passThrough(w http.ResponseWriter, r *http.Request, m *mapping,
 					wn, werr := w.Write(buf[:n])
 					if wn > 0 {
 						written += int64(wn)
-						sess.addDelivered(int64(wn))
+						if upstreamError {
+							errBytes += int64(wn)
+						} else {
+							sess.addDelivered(int64(wn))
+						}
 					}
 					if werr != nil {
 						status = "client_canceled"
@@ -847,6 +1253,8 @@ func (s *Server) passThrough(w http.ResponseWriter, r *http.Request, m *mapping,
 					if rerr == io.EOF {
 						if r.Context().Err() != nil {
 							status = "client_canceled"
+						} else if upstreamError {
+							status = "upstream_error"
 						} else {
 							status = "ok"
 						}
@@ -862,7 +1270,7 @@ func (s *Server) passThrough(w http.ResponseWriter, r *http.Request, m *mapping,
 		}
 		resp.Body.Close()
 		cancel()
-		sess.recordPassThrough(e.Name, written, started, time.Now())
+		sess.recordPassThrough(e.Name, upstream, written, errBytes, started, time.Now())
 		sess.finish(status)
 		s.finishSession(sess)
 		s.events.add(Event{Kind: "media-passthrough", Session: sid, Method: r.Method, Status: resp.StatusCode, Range: compactRange(rangeHdr), ContentRange: resp.Header.Get("Content-Range"), Exit: e.Name, Bytes: written, MS: time.Since(started).Milliseconds()})

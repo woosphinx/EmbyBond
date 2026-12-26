@@ -3,7 +3,9 @@ package admin
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -16,23 +18,27 @@ import (
 )
 
 type ApplyRequest struct {
-	ListenPort int      `json:"listen_port"`
-	Port       int      `json:"port"` // alias accepted from older UI builds
-	ServerHost string   `json:"server_host"`
-	ServerPort int      `json:"server_port"`
-	ServerPath string   `json:"server_path"`
-	Origin     string   `json:"origin"`
-	NodeA      string   `json:"node_a"`
-	NodeB      string   `json:"node_b"`
-	MediaHosts []string `json:"media_hosts"`
-	Aggregate  *bool    `json:"aggregate"`
+	ListenPort        int      `json:"listen_port"`
+	Port              int      `json:"port"` // alias accepted from older UI builds
+	ServerHost        string   `json:"server_host"`
+	ServerPort        int      `json:"server_port"`
+	ServerPath        string   `json:"server_path"`
+	Origin            string   `json:"origin"`
+	NodeA             string   `json:"node_a"`
+	NodeB             string   `json:"node_b"`
+	MediaHosts        []string `json:"media_hosts"`
+	Aggregate         *bool    `json:"aggregate"`
+	GlobalBufferMB    int      `json:"global_buffer_mb,omitempty"`
+	MaxActiveSessions int      `json:"max_active_sessions,omitempty"`
+	HedgeDelayMS      *int     `json:"hedge_delay_ms,omitempty"`
 }
 
 type ApplyResult struct {
-	OK     bool     `json:"ok"`
-	Error  string   `json:"error,omitempty"`
-	Steps  []string `json:"steps,omitempty"`
-	State  *State   `json:"state,omitempty"`
+	OK    bool     `json:"ok"`
+	Busy  bool     `json:"busy,omitempty"`
+	Error string   `json:"error,omitempty"`
+	Steps []string `json:"steps,omitempty"`
+	State *State   `json:"state,omitempty"`
 }
 
 type fileBackup struct {
@@ -42,30 +48,44 @@ type fileBackup struct {
 	mode    os.FileMode
 }
 
-func (a *Admin) backupFiles(paths ...string) []fileBackup {
+func (a *Admin) backupFiles(paths ...string) ([]fileBackup, error) {
 	var out []fileBackup
 	for _, p := range paths {
 		b := fileBackup{path: p, mode: 0600}
 		if st, err := os.Stat(p); err == nil {
 			b.mode = st.Mode().Perm()
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("读取 %s 状态失败：%v", filepath.Base(p), err)
 		}
-		if data, err := os.ReadFile(p); err == nil {
+		data, err := os.ReadFile(p)
+		if err == nil {
 			b.data = data
 			b.existed = true
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("备份 %s 失败：%v", filepath.Base(p), err)
 		}
 		out = append(out, b)
 	}
-	return out
+	return out, nil
 }
 
-func (a *Admin) restoreFiles(bs []fileBackup) {
+func (a *Admin) restoreFiles(bs []fileBackup) error {
+	var errs []string
 	for _, b := range bs {
 		if b.existed {
-			_ = writeFileAtomic(b.path, b.data, b.mode)
+			if err := writeFileAtomic(b.path, b.data, b.mode); err != nil {
+				errs = append(errs, fmt.Sprintf("%s 恢复失败：%v", filepath.Base(b.path), err))
+			}
 		} else {
-			_ = os.Remove(b.path)
+			if err := os.Remove(b.path); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, fmt.Sprintf("%s 清理失败：%v", filepath.Base(b.path), err))
+			}
 		}
 	}
+	if len(errs) > 0 {
+		return fmt.Errorf("%s", strings.Join(errs, "；"))
+	}
+	return nil
 }
 
 func (a *Admin) serviceExists(name string) bool {
@@ -135,12 +155,30 @@ func (a *Admin) restartProxy(host string, port int) error {
 	if !waitTCP(hostDial(host), port, 12*time.Second) {
 		return fmt.Errorf("EmbyBond 主服务未在端口 %d 启动，请查看 logread -e embybond", port)
 	}
+	// A listening socket alone is not proof of a working proxy: require the
+	// local health endpoint to answer HTTP 200 with the expected body.
+	c := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := c.Get(fmt.Sprintf("http://%s:%d/__embybond/healthz", hostDial(host), port))
+	if err != nil {
+		return fmt.Errorf("EmbyBond 主服务健康检查失败：%v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 32))
+	if resp.StatusCode != http.StatusOK || strings.TrimSpace(string(body)) != "ok" {
+		return fmt.Errorf("EmbyBond 主服务健康检查异常：HTTP %d", resp.StatusCode)
+	}
 	return nil
 }
 
 func (a *Admin) Apply(req ApplyRequest) ApplyResult {
-	a.mu.Lock()
+	if !a.mu.TryLock() {
+		return ApplyResult{Busy: true, Error: "已有配置应用或线路测试正在执行，请稍后再试"}
+	}
 	defer a.mu.Unlock()
+	return a.applyLocked(req)
+}
+
+func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 	res := ApplyResult{}
 	addStep := func(s string) { res.Steps = append(res.Steps, s) }
 	fail := func(err error) ApplyResult {
@@ -213,6 +251,15 @@ func (a *Admin) Apply(req ApplyRequest) ApplyResult {
 	if req.Aggregate != nil {
 		newCfg.Aggregate = *req.Aggregate
 	}
+	if req.GlobalBufferMB > 0 {
+		newCfg.GlobalBufferMB = req.GlobalBufferMB
+	}
+	if req.MaxActiveSessions > 0 {
+		newCfg.MaxActiveSessions = req.MaxActiveSessions
+	}
+	if req.HedgeDelayMS != nil {
+		newCfg.HedgeDelayMS = *req.HedgeDelayMS
+	}
 	newCfg.Exits = []config.ExitConfig{
 		{Name: "A", Socks: "127.0.0.1:10901"},
 		{Name: "B", Socks: "127.0.0.1:10902"},
@@ -234,16 +281,37 @@ func (a *Admin) Apply(req ApplyRequest) ApplyResult {
 	metaBytes, _ := json.MarshalIndent(meta, "", "  ")
 	metaBytes = append(metaBytes, '\n')
 
-	backup := a.backupFiles(a.d.ConfigPath, a.d.ExitMetaPath, a.d.ExitEnginePath, a.d.XrayConfigPath, a.d.SingboxConfigPath)
-	rollback := func(cause error) ApplyResult {
-		a.restoreFiles(backup)
-		oldEngine := "xray"
-		if b, err := os.ReadFile(a.d.ExitEnginePath); err == nil && strings.TrimSpace(string(b)) != "" {
-			oldEngine = strings.TrimSpace(string(b))
+	oldEngine := "xray"
+	if b, rerr := os.ReadFile(a.d.ExitEnginePath); rerr == nil {
+		if e := strings.TrimSpace(string(b)); e != "" {
+			oldEngine = e
 		}
-		_ = a.restartExits(oldEngine)
-		_ = a.restartProxy(oldHost, oldPort)
-		addStep("已回滚到修改前的配置")
+	} else if !os.IsNotExist(rerr) {
+		return fail(fmt.Errorf("读取旧线路引擎标记失败：%v", rerr))
+	}
+	backup, berr := a.backupFiles(a.d.ConfigPath, a.d.ExitMetaPath, a.d.ExitEnginePath, a.d.XrayConfigPath, a.d.SingboxConfigPath)
+	if berr != nil {
+		return fail(fmt.Errorf("配置备份不完整，已停止应用：%v", berr))
+	}
+	rollback := func(cause error) ApplyResult {
+		var rollbackErrs []string
+		if rerr := a.restoreFiles(backup); rerr != nil {
+			rollbackErrs = append(rollbackErrs, rerr.Error())
+			addStep("回滚文件恢复失败：" + rerr.Error())
+		}
+		if rerr := a.restartExits(oldEngine); rerr != nil {
+			rollbackErrs = append(rollbackErrs, "旧线路服务恢复失败："+rerr.Error())
+			addStep("回滚旧线路服务失败：" + rerr.Error())
+		}
+		if rerr := a.restartProxy(oldHost, oldPort); rerr != nil {
+			rollbackErrs = append(rollbackErrs, "旧代理服务恢复失败："+rerr.Error())
+			addStep("回滚旧代理服务失败：" + rerr.Error())
+		}
+		if len(rollbackErrs) > 0 {
+			addStep("回滚未完全成功，请查看 logread -e embybond，并手动执行 /etc/init.d/embybond-exits restart 与 /etc/init.d/embybond restart")
+			return fail(fmt.Errorf("%v；回滚失败：%s", cause, strings.Join(rollbackErrs, "；")))
+		}
+		addStep("已回滚到修改前的配置并验证旧服务恢复")
 		return fail(cause)
 	}
 
@@ -252,20 +320,16 @@ func (a *Admin) Apply(req ApplyRequest) ApplyResult {
 		exitConfigPath = a.d.SingboxConfigPath
 	}
 	if err := writeFileAtomic(exitConfigPath, plan.Config, 0600); err != nil {
-		a.restoreFiles(backup)
-		return fail(fmt.Errorf("写入线路配置失败：%v", err))
+		return rollback(fmt.Errorf("写入线路配置失败：%v", err))
 	}
 	if err := writeFileAtomic(a.d.ExitEnginePath, []byte(plan.Engine+"\n"), 0600); err != nil {
-		a.restoreFiles(backup)
-		return fail(fmt.Errorf("写入引擎标记失败：%v", err))
+		return rollback(fmt.Errorf("写入引擎标记失败：%v", err))
 	}
 	if err := writeFileAtomic(a.d.ExitMetaPath, metaBytes, 0600); err != nil {
-		a.restoreFiles(backup)
-		return fail(fmt.Errorf("写入线路信息失败：%v", err))
+		return rollback(fmt.Errorf("写入线路信息失败：%v", err))
 	}
 	if err := writeFileAtomic(a.d.ConfigPath, cfgBytes, 0600); err != nil {
-		a.restoreFiles(backup)
-		return fail(fmt.Errorf("写入代理配置失败：%v", err))
+		return rollback(fmt.Errorf("写入代理配置失败：%v", err))
 	}
 	addStep("已写入配置")
 	if err := a.restartExits(plan.Engine); err != nil {

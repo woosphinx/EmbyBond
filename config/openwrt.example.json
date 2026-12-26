@@ -17,5 +17,7 @@
   "probe_timeout_sec": 25,
   "mapping_ttl_sec": 10800,
   "max_mappings": 512,
+  "global_buffer_mb": 12,
+  "max_active_sessions": 2,
   "log_level": "warn"
 }

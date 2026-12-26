@@ -106,3 +106,6 @@ fi
 ps w | grep -q '[e]mbybond --admin' && echo "embybond-admin: running" || echo "embybond-admin: NOT running (check logread -e embybond-admin)"
 echo "LAN Emby URL: http://$LAN_IP:<listen-port> (check $CONF)"
 echo "Admin panel:  http://$LAN_IP:8099/"
+if [ ! -f /etc/embybond/admin-auth.json ]; then
+	echo "Admin password not set yet. Run over SSH (input is hidden): embybond --set-admin-password"
+fi

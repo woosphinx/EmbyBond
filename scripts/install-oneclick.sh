@@ -9,7 +9,7 @@
 # Options:
 #   --check             Only check OpenWrt, CPU architecture, dependencies and free space.
 #   --bundle FILE       Install from a local embybond-openwrt-<arch>.tar.gz instead of downloading.
-#   --version TAG       Release tag to download (default: latest, for example v0.2.0).
+#   --version TAG       Release tag to download (default: latest, for example v0.3.0).
 #   --help              Show this help.
 #
 # Environment overrides:
@@ -48,7 +48,7 @@ Usage (as root in SSH or ttyd):
 Options:
   --check            Check platform, architecture, dependencies and free space only.
   --bundle FILE      Use a local embybond-openwrt-<arch>.tar.gz bundle (offline mode).
-  --version TAG      Release tag to install (default: latest, e.g. v0.2.0).
+  --version TAG      Release tag to install (default: latest, e.g. v0.3.0).
   --help             Show this help.
 
 Supported OpenWrt architectures:
@@ -75,7 +75,7 @@ while [ $# -gt 0 ]; do
 			shift
 			;;
 		--version)
-			[ $# -ge 2 ] || die "--version requires a tag such as v0.2.0"
+			[ $# -ge 2 ] || die "--version requires a tag such as v0.3.0"
 			VERSION="$2"
 			shift
 			;;
@@ -316,8 +316,21 @@ fi
 
 LAN_IP="$(uci -q get network.lan.ipaddr 2>/dev/null | cut -d/ -f1)"
 [ -n "$LAN_IP" ] || LAN_IP='<router-LAN-IP>'
+if [ ! -f /etc/embybond/admin-auth.json ]; then
+	INITIAL_PW="$(dd if=/dev/urandom bs=48 count=1 2>/dev/null | base64 | tr -dc 'A-Za-z0-9' | cut -c1-16)"
+	[ "${#INITIAL_PW}" -ge 8 ] || INITIAL_PW="EmbyBond-$(date +%s)"
+	if printf '%s\n' "$INITIAL_PW" | /usr/bin/embybond --set-admin-password >/dev/null 2>&1; then
+		say ""
+		say "Initial web admin password: $INITIAL_PW"
+		say "Save this password now. It is stored only as a salted hash."
+		say "Change it later over SSH with: embybond --set-admin-password"
+	else
+		warn "Could not initialize admin password automatically. Run over SSH: embybond --set-admin-password"
+	fi
+fi
 say ""
 say "Done. Open the web panel (SSH and ttyd both work for this command):"
 say "  http://$LAN_IP:8099/"
+say "Log in with the admin password (independent from Emby accounts)."
 say "Choose two PassWall nodes, fill in the Emby server address, click Test, then Apply."
 say "Logs: logread -e embybond"

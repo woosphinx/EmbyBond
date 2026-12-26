@@ -26,10 +26,10 @@ type Config struct {
 	// endpoint may redirect to (strict allowlist, never wildcard).
 	MediaRedirectHosts []string `json:"media_redirect_hosts,omitempty"`
 
-	Aggregate       bool   `json:"aggregate"`
-	ChunkSizeKB     int    `json:"chunk_size_kb"`
-	WindowMB        int    `json:"window_mb"`
-	ExitConcurrency int    `json:"exit_concurrency"`
+	Aggregate       bool `json:"aggregate"`
+	ChunkSizeKB     int  `json:"chunk_size_kb"`
+	WindowMB        int  `json:"window_mb"`
+	ExitConcurrency int  `json:"exit_concurrency"`
 	// HedgeDelayMS enables speculative cross-exit hedging for a slow chunk:
 	// if a chunk attempt has not completed after this many milliseconds, a
 	// second attempt starts on another healthy exit and the first success wins.
@@ -41,6 +41,12 @@ type Config struct {
 	MaxMappings     int    `json:"max_mappings"`
 	LogLevel        string `json:"log_level"`
 
+	// GlobalBufferMB is the shared in-flight media buffer budget across all
+	// aggregation sessions. It is an application-level budget, not a hard RSS cap.
+	GlobalBufferMB int `json:"global_buffer_mb"`
+	// MaxActiveSessions limits concurrent aggregation requests.
+	MaxActiveSessions int `json:"max_active_sessions"`
+
 	// TLSInsecureSkipVerify is for local automated tests only. Never enable in production.
 	TLSInsecureSkipVerify bool `json:"tls_insecure_skip_verify,omitempty"`
 
@@ -50,16 +56,18 @@ type Config struct {
 
 func Default() *Config {
 	return &Config{
-		Listen:          "127.0.0.1:8098",
-		Aggregate:       true,
-		ChunkSizeKB:     1024,
-		WindowMB:        8,
-		ExitConcurrency: 1,
-		ChunkTimeoutSec: 45,
-		ProbeTimeoutSec: 25,
-		MappingTTLSec:   10800,
-		MaxMappings:     512,
-		LogLevel:        "info",
+		Listen:            "127.0.0.1:8098",
+		Aggregate:         true,
+		ChunkSizeKB:       1024,
+		WindowMB:          8,
+		ExitConcurrency:   1,
+		ChunkTimeoutSec:   45,
+		ProbeTimeoutSec:   25,
+		MappingTTLSec:     10800,
+		MaxMappings:       512,
+		LogLevel:          "info",
+		GlobalBufferMB:    12,
+		MaxActiveSessions: 2,
 	}
 }
 
@@ -140,11 +148,50 @@ func (c *Config) Finalize() error {
 	if c.LogLevel == "" {
 		c.LogLevel = "info"
 	}
+	// Validate explicit tuning limits instead of silently creating a configuration
+	// the router cannot afford. Zero values (old configs without the field) fall
+	// back to resource-safe defaults above.
+	if c.ChunkSizeKB < 64 || c.ChunkSizeKB > 4096 {
+		return fmt.Errorf("chunk_size_kb must be between 64 and 4096")
+	}
+	if c.WindowMB < 2 || c.WindowMB > 64 {
+		return fmt.Errorf("window_mb must be between 2 and 64")
+	}
+	if c.ExitConcurrency < 1 || c.ExitConcurrency > 8 {
+		return fmt.Errorf("exit_concurrency must be between 1 and 8")
+	}
+	if c.GlobalBufferMB < 2 || c.GlobalBufferMB > 128 {
+		return fmt.Errorf("global_buffer_mb must be between 2 and 128")
+	}
+	if c.MaxActiveSessions < 1 || c.MaxActiveSessions > 16 {
+		return fmt.Errorf("max_active_sessions must be between 1 and 16")
+	}
+	if c.HedgeDelayMS < 0 || c.HedgeDelayMS > 10000 {
+		return fmt.Errorf("hedge_delay_ms must be between 0 and 10000")
+	}
+	if c.ChunkTimeoutSec < 5 || c.ChunkTimeoutSec > 300 {
+		return fmt.Errorf("chunk_timeout_sec must be between 5 and 300")
+	}
+	if c.ProbeTimeoutSec < 5 || c.ProbeTimeoutSec > 120 {
+		return fmt.Errorf("probe_timeout_sec must be between 5 and 120")
+	}
+	if c.MaxMappings < 16 || c.MaxMappings > 8192 {
+		return fmt.Errorf("max_mappings must be between 16 and 8192")
+	}
+	// A window must at least fit all workers' in-flight chunks; refuse
+	// combinations that would force unbounded buffers or guarantee starvation.
+	if int64(c.WindowMB)*1024*1024 < int64(c.ExitConcurrency)*2*c.ChunkSize() {
+		return fmt.Errorf("window_mb is too small for exit_concurrency and chunk_size_kb")
+	}
+	if int64(c.GlobalBufferMB)*1024*1024 < int64(c.ChunkSizeKB)*1024*2 {
+		return fmt.Errorf("global_buffer_mb must hold at least two chunks")
+	}
 	return nil
 }
 
-func (c *Config) ChunkSize() int64      { return int64(c.ChunkSizeKB) * 1024 }
-func (c *Config) WindowBytes() int64    { return int64(c.WindowMB) * 1024 * 1024 }
+func (c *Config) ChunkSize() int64            { return int64(c.ChunkSizeKB) * 1024 }
+func (c *Config) WindowBytes() int64          { return int64(c.WindowMB) * 1024 * 1024 }
+func (c *Config) GlobalBufferBytes() int64    { return int64(c.GlobalBufferMB) * 1024 * 1024 }
 func (c *Config) ChunkTimeout() time.Duration { return time.Duration(c.ChunkTimeoutSec) * time.Second }
 func (c *Config) HedgeDelay() time.Duration   { return time.Duration(c.HedgeDelayMS) * time.Millisecond }
 func (c *Config) ProbeTimeout() time.Duration { return time.Duration(c.ProbeTimeoutSec) * time.Second }

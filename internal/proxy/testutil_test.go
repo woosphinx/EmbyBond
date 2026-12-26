@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"crypto/sha1"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -181,9 +183,11 @@ func makeTestFile(n int) []byte {
 }
 
 type mediaRecord struct {
-	Range string
-	UA    string
-	Leak  []string
+	Range   string
+	UA      string
+	Method  string
+	IfRange string
+	Leak    []string
 }
 
 type mediaState struct {
@@ -212,7 +216,7 @@ func (ms *mediaState) setMode(m string) {
 }
 
 func (ms *mediaState) record(r *http.Request) {
-	rec := mediaRecord{Range: r.Header.Get("Range"), UA: r.Header.Get("User-Agent")}
+	rec := mediaRecord{Range: r.Header.Get("Range"), UA: r.Header.Get("User-Agent"), Method: r.Method, IfRange: r.Header.Get("If-Range")}
 	for k, vv := range r.Header {
 		lk := strings.ToLower(k)
 		if lk == "x-emby-token" || lk == "authorization" || lk == "cookie" {
@@ -239,6 +243,21 @@ func (ms *mediaState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ms.mu.Unlock()
 	if mode == "500" {
 		http.Error(w, "upstream error", http.StatusInternalServerError)
+		return
+	}
+	if mode == "404" {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	if mode == "403" {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(strings.Repeat("X", 506)))
+		return
+	}
+	if mode == "429" {
+		w.Header().Set("Retry-After", "7")
+		http.Error(w, "too many requests", http.StatusTooManyRequests)
 		return
 	}
 	w.Header().Set("Content-Type", "video/x-matroska")
@@ -286,6 +305,8 @@ type originState struct {
 	mediaURL    string
 	lastOrigin  string
 	lastHost    string
+	lastCookie  string
+	lastCSRF    string
 	apiTokens   []string
 	streamCalls int
 }
@@ -300,6 +321,8 @@ func (os *originState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	os.mu.Lock()
 	os.lastOrigin = r.Header.Get("Origin")
 	os.lastHost = r.Host
+	os.lastCookie = r.Header.Get("Cookie")
+	os.lastCSRF = r.Header.Get("X-CSRF-Token")
 	mediaURL := os.mediaURL
 	os.mu.Unlock()
 	switch {
@@ -326,6 +349,36 @@ func (os *originState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/echo-origin":
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"origin": r.Header.Get("Origin"), "host": r.Host, "ref": r.Header.Get("Referer")})
+	case r.URL.Path == "/ws" && strings.EqualFold(r.Header.Get("Upgrade"), "websocket"):
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "no hijacker", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			return
+		}
+		key := r.Header.Get("Sec-WebSocket-Key")
+		sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+		accept := base64.StdEncoding.EncodeToString(sum[:])
+		_, _ = rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n\r\n")
+		_ = rw.Flush()
+		go func() {
+			defer conn.Close()
+			buf := make([]byte, 4096)
+			for {
+				n, err := conn.Read(buf)
+				if n > 0 {
+					if _, werr := conn.Write(buf[:n]); werr != nil {
+						return
+					}
+				}
+				if err != nil {
+					return
+				}
+			}
+		}()
 	default:
 		http.NotFound(w, r)
 	}

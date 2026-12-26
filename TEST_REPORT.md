@@ -1,7 +1,55 @@
 # EmbyBond 实测与兼容性说明
 
-适用版本：EmbyBond v0.2.0（v0.1.0 基础数据保留）  
-说明范围：家庭网络环境下的速度、数据完整性、客户端使用、管理面板、多协议聚合与资源占用。本文不包含设备型号、地理位置、线路服务商、服务器域名、账号信息、媒体名称或个人配置。
+适用版本：EmbyBond v0.3.0（自动化测试）与 v0.2.0（历史实机实测，仅作历史基线）  
+说明范围：家庭网络环境下的速度、数据完整性、客户端使用与资源占用。本文不包含设备型号、地理位置、线路服务商、服务器域名、账号信息、媒体名称或个人配置。
+
+## v0.3.0 整改验证（本地模拟环境，2026-12-26）
+
+本节是 v0.3.0 代码的**新**测试结果，不沿用 v0.2.0 的实机结果。测试在开发电脑上使用本地 HTTPS 模拟 Emby 源、可控 Range 媒体源与模拟 SOCKS 出口完成；未使用真实 Emby 账号、节点密钥或媒体签名地址。
+
+### 测试命令与结果
+
+| 项目 | 命令 | 结果 |
+| --- | --- | --- |
+| 格式化检查 | `gofmt -l cmd internal` | 通过（无输出） |
+| 静态检查 | `go vet ./...` | 通过 |
+| 全部自动化测试 | `go test ./... -count=1 -timeout 240s` | 通过：`internal/admin`、`internal/config`、`internal/passwall`、`internal/proxy` 全部 ok（proxy 约 37–38 秒） |
+| Race Detector | `go test -race ./... -count=1` | 本地 Windows 环境无 C 编译器（`gcc` 不可用，CGO 关闭），未在本机执行；已配置 `.github/workflows/ci.yml` 在 Linux amd64 上执行 `go test -race ./...` 与 20 次并发重复，需以该 CI 结果为准 |
+| 多架构交叉编译 | CI 中执行 arm64 / amd64 / armv7(7) / mipsle(softfloat) | 在 GitHub Actions 中验证；本地 Windows 可构建 arm64/amd64/armv7/mipsle |
+
+### P0 验收证据（自动化测试名）
+
+| 任务 | 测试覆盖 | 状态 |
+| --- | --- | --- |
+| P0-1 管理端安全 | `TestAdminAnonymousCannotReadOrMutate`（匿名 401/403、文件不被写入）；`TestAdminPasswordHashAndSetupOnlyLoopback`（首次设置仅回环、无明文密码）；`TestAdminLoginSessionCSRFAndGuards`（登录/锁定/过期/登出、CSRF、Host/Origin/Content-Type、64 KiB 上限、非法 JSON、409 忙碌）；`TestAdminLogSanitization`（密码/Token/Cookie/UUID/签名 URL 脱敏）；`TestWebSocketUpgradeAndAdminCredentialIsolation`（管理 Cookie/CSRF 不转发上游、无关 Cookie 保留）；管理端与 Emby 认证分离 | 已修改并通过本地测试；真实路由器未重测 |
+| P0-2 全局内存控制 | `TestSlidingWindowLargeFilesMemory`（10/50/100 GiB 模拟文件，读 8 MiB；全局预算 4 MiB，实测峰值 2–2.5 MiB，结束后归零）；`TestSmallGlobalBudgetNoDeadlockAndChunkLogRing`（64 KiB 块、2 MiB 全局预算、10 MiB 请求 160 块无死锁，分块日志环形上限 128）；`TestLargeFileCancelSeekAndConcurrency`（读 8 MiB 后取消、双并发聚合会话、连续 100 次 Seek/取消，预算归零）；`TestBufferOwnershipDoubleRelease`（重复释放幂等）；`TestConfigValidationRejectsUnsafeTuning` 等 | 已修改并通过本地模拟测试；256 MB 实机 RSS 未重测 |
+| P0-3 并发安全 | `TestStatusConcurrentMappingChurn`（8 goroutine 创建/删除/过期映射、注册/结束会话、状态读取与 JSON 编码同时执行）；本地普通测试通过；Race 结果以 CI 为准 | 已修改并通过普通测试；Race 待 CI |
+
+> 10/50/100 GiB 大文件测试只声明长度并按区间生成确定性字节，不生成真实 100 GiB 文件，因此耗时仅代表模拟环境，不代表真实网络吞吐。全局预算仅统计应用层媒体缓冲（下载中、待写出、预取、对冲/重试、等待写出），不等于整个进程 RSS 上限。
+
+### P1 验收证据
+
+| 任务 | 测试覆盖 | 状态 |
+| --- | --- | --- |
+| P1-4 HTTP 与故障回退 | `TestIfRangeAndHeadFallback`（If-Range/Range 透传、HEAD 无正文）；`TestHTTPErrorStatusesAndStats`（403 506 字节正文、429 带 Retry-After、500 均返回原状态、`upstream_error`、不计交付、错误正文计入 error_bytes、无出口重试放大）；`TestHTTPRangeEdgeCasesAndPassthroughSafety`（404、416+Content-Range、多 Range 透传、源站忽略 Range 返回 200 完整对象不拼接）；`TestSameLengthDifferentContentFallsBackSafely`（同长度同 ETag 类型但中段字节不同，抽样 SHA-256 发现并回退单线路）；`TestExternalHeadersIfRange`（不转发 Cookie/X-Emby-Token） | 已修改并通过本地测试；ETag 在分块中途变化由 `tryChunk` 校验失败中止（代码路径已覆盖到 ETag/Last-Modified/Content-Range/长度不一致即失败；未单列独立测试） |
+| P1-5 统计准确性 | `TestOverlapMSRequirements`（测试 A：仅 A 两个嵌套区间重叠=0；测试 B：A 活跃 100 ms、B 活跃 100 ms、双线路重叠 50 ms、比例 0.5；零分母=0）；`TestHTTPErrorStatusesAndStats`（错误正文不计交付）；对冲输掉计入 discarded/HedgeBytes 不算失败；面板展示字段与后端对齐 | 已修改并通过本地测试；尚未在真实双线路下重新测速 |
+| P1-6 WebSocket 与控制面故障恢复 | `TestWebSocketUpgradeAndAdminCredentialIsolation`（原生 TCP 握手 101 + 双向原始字节回显 + 关闭）；`TestAPIFailoverTransportSafety`（GET 传输失败切备用；POST 与 Upgrade 请求绝不重试） | 已修改并通过本地测试；真实客户端 WebSocket 长连未重测 |
+| P1-7 工程与配置回滚 | `TestAdminRollbackFailureIsReportedAndRestoresConfig`（无 init 服务时应用失败：旧配置恢复、明确报告“回滚失败”与旧线路/旧代理失败）；`TestAdminBackupAndRestoreFileErrors`（目录备份失败、恢复失败、缺失文件容忍）；`TestAdminVersionMatchesUnifiedVersion`；CI 配置 gofmt/vet/test/race/交叉编译；Release 从 `internal/version/version.go` 读取版本并注入 ldflags | 已修改并通过本地测试；回滚健康检查使用真实本地 HTTP 与 TCP 端口，未在路由器上制造破坏性故障 |
+| P2-8 播放性能与公平带宽实验 | 未执行 | 本轮按用户要求优先 P0/P1，尚未开始 P2；不引用旧数据作为 v0.3.0 结论 |
+
+### v0.3.0 已知限制与未完成项
+
+- 路由器实机切换、真实 PassWall 节点下 30 分钟播放、温度/内存/CPU 复测尚未执行；需要用户授权维护时段，未改动路由器现有 PassWall、默认路由或防火墙。
+- 生产构建的 `go test -race` 以 GitHub Actions 结果为准，本机环境不支持 CGO。
+- 媒体域名白名单目前通过管理面板测试发现后需管理员点击应用确认写入，未实现单独的“待确认域名队列”。
+- 管理面板为局域网 HTTP；远程访问需 SSH 隧道、VPN 或 HTTPS 反向代理。
+- 控制面自动故障切换仅覆盖可安全重放的 GET/HEAD 且主线路存在另一 SOCKS 出口；登录等 POST 失败时不会自动重发，需要客户端重试。
+
+---
+
+## v0.2.0 历史实机实测（保留作基线，不代表 v0.3.0 已实机验证）
+
+适用版本：EmbyBond v0.2.0
 
 ## 一、结论摘要
 
@@ -14,9 +62,7 @@
 | 原生客户端播放 | 通过核心链路 | 通过路由器地址完成登录、媒体库访问、实际播放和进度回报；单个会话约 23 Mbps，两条线路均有贡献 |
 | 一条线路变慢时的处理 | 通过 | 自动化模拟测试中，慢线路不会拖死播放，另一条线路可以完成传输 |
 | 线路失败自动重试/切换 | 通过 | 自动化测试覆盖了 500 错误、ETag 变化、忽略 Range 等异常情况 |
-| 安装和开机自启配置 | 已完成 | 程序与三个后台服务已安装并设为开机自启；尚未实际重启路由器验证 |
-| 网页管理面板 | 通过 | 可从 PassWall 选择 Reality / Hysteria2 / TUIC 节点，推荐端口、测试聚合支持、应用配置与失败回滚 |
-| 多协议混合聚合 | 通过 | Hysteria2+TUIC、TUIC+TUIC、Hysteria2+Reality、TUIC+Reality、Reality+Reality 均通过真实测试 |
+| 安装和开机自启配置 | 已完成 | 程序与两个后台服务已安装并设为开机自启；尚未实际重启路由器验证 |
 | 路由器性能影响 | 可控 | 测速期间插件合计平均约占整机 CPU 的 11%，峰值约 17.7%；常驻内存约 45–56 MB；单路播放稳定，多路并发需注意内存 |
 
 ## 二、测试环境（已脱敏）
@@ -126,8 +172,8 @@ go test ./... -count=1
 ## 七、安装与开机自启状态
 
 - 已安装 `/usr/bin/embybond` 以及配套配置文件。
-- 已安装 `embybond`、`embybond-exits` 和 `embybond-admin` 三个 OpenWrt 后台服务，并设置为开机自启；旧的 `embybond-xray` 已禁用保留。
-- 服务运行时 `embybond` 监听局域网 8098 端口，`embybond-admin` 监听局域网 8099 端口；专用线路进程只监听本机回环地址，不对外暴露。
+- 已安装 `embybond`、`embybond-exits` 和 `embybond-admin` 三个 OpenWrt 后台服务，并设置为开机自启。
+- 服务运行时监听局域网 8098 端口；专用线路进程只监听本机回环地址，不对外暴露。
 - 原有代理插件的进程、端口和配置没有改动，正常上网不受影响。
 - **尚未实际重启路由器验证开机自启**：目前只确认了启动脚本和开机自启配置存在且服务正在运行。首次部署后建议自行重启一次路由器，并打开状态页确认服务恢复。
 

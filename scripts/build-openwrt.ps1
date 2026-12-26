@@ -31,6 +31,24 @@ if ($Arch -ne "all") { $Targets = @($Targets | Where-Object { $_.Name -eq $Arch 
 $Dist = Join-Path $Root $OutDir
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 
+# Keep version/commit in sync with the single source of truth unless overridden.
+$Version = $env:EMBYBOND_VERSION
+if (-not $Version) {
+    $verFile = Join-Path $Root "internal\version\version.go"
+    if (Test-Path $verFile) {
+        $m = [regex]::Match((Get-Content $verFile -Raw), 'Version\s*=\s*"([^"]+)"')
+        if ($m.Success) { $Version = $m.Groups[1].Value }
+    }
+}
+if (-not $Version) { $Version = "0.3.0" }
+$Commit = $env:EMBYBOND_COMMIT
+if (-not $Commit) {
+    try { $Commit = (& git -C $Root rev-parse --short=12 HEAD 2>$null).Trim() } catch { $Commit = "" }
+}
+if (-not $Commit) { $Commit = "unknown" }
+$LdFlags = "-s -w -X embybond/internal/version.Version=$Version -X embybond/internal/version.Commit=$Commit"
+Write-Host "building EmbyBond $Version ($Commit)"
+
 foreach ($t in $Targets) {
     $name = $t.Name
     $env:GOOS = "linux"
@@ -40,7 +58,7 @@ foreach ($t in $Targets) {
     if ($t.GOMIPS) { $env:GOMIPS = $t.GOMIPS } else { Remove-Item Env:GOMIPS -ErrorAction SilentlyContinue }
 
     $Bin = Join-Path $Root "embybond-linux-$name"
-    & $GoExe build -trimpath -ldflags="-s -w" -o $Bin ./cmd/embybond
+    & $GoExe build -trimpath -ldflags="$LdFlags" -o $Bin ./cmd/embybond
     if ($LASTEXITCODE -ne 0) { throw "go build failed for $name" }
 
     $Stage = Join-Path $Dist "embybond-openwrt-$name"
