@@ -485,7 +485,7 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 			if winner == nil {
 				if tr.ok {
 					winner = tr
-					raceCancel()
+					traceCancel()
 				} else if ctx.Err() == nil && !errors.Is(tr.err, context.Canceled) {
 					failed = append(failed, tr)
 				}
@@ -495,7 +495,7 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 			if winner == nil {
 				if tr.ok {
 					winner = tr
-					traceCancel()
+					raceCancel()
 				} else if ctx.Err() == nil && !errors.Is(tr.err, context.Canceled) {
 					failed = append(failed, tr)
 				}
