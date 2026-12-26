@@ -4,7 +4,7 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 
 你只需要在原来的 Emby 客户端里，把服务器地址改成一个局域网地址，然后继续使用原来的账号和密码即可。
 
-> 当前版本：v0.3.2，运行在 **OpenWrt 路由器**上。v0.2.0 已在 ARM64（aarch64，256 MB 内存 MT7622）设备上完成实机播放与双线路聚合验证；v0.3.0 完成安全、内存、并发与协议兼容整改，新增自动化测试与 CI；v0.3.1 修复“全局缓冲预算小于滑动窗口槽位数时可能死锁”的边界问题，并新增无强 ETag 媒体源的可选采样校验模式（`entity_validation=sampled`），已在真实 ARM64 路由器上以独立端口、真实双线路完成非破坏性聚合验证（见 [TEST_REPORT.md](TEST_REPORT.md)）；v0.3.2 在 LuCI 左侧“服务”菜单增加 **EmbyBond** 入口，点击即可进入独立管理面板，无需记住 8099 端口。另提供 x86_64、ARMv7、MIPSel 构建。
+> 当前版本：v0.3.3，运行在 **OpenWrt 路由器**上。v0.2.0 已在 ARM64（aarch64，256 MB 内存 MT7622）设备上完成实机播放与双线路聚合验证；v0.3.0 完成安全、内存、并发与协议兼容整改，新增自动化测试与 CI；v0.3.1 修复“全局缓冲预算小于滑动窗口槽位数时可能死锁”的边界问题，并新增无强 ETag 媒体源的可选采样校验模式（`entity_validation=sampled`）；v0.3.2 在 LuCI 左侧“服务”菜单增加 **EmbyBond** 入口；v0.3.3 新增 **VMess** 节点支持（Xray / sing-box 双引擎，支持 TCP/RAW、WebSocket、gRPC、HTTPUpgrade 与可选 TLS）。另提供 x86_64、ARMv7、MIPSel 构建。
 > 在 v0.2.0 家庭网络实测中，两条线路合并后的单视频流速度约为单条较快线路的 **1.7–2.2 倍**；实际效果取决于你的宽带、上游 Emby 服务器和线路质量，不承诺固定倍数。v0.3.x 不把“能正常播放”当作聚合成功，必须同时看到两条线路交付数据且存在并行重叠。
 
 ## 它能做什么
@@ -99,8 +99,8 @@ grep DISTRIB_ARCH /etc/openwrt_release
 | --- | --- | --- |
 | OpenWrt | 23.05 及以上（已实测 23.05；需要 `uci` 和 `procd`） | 系统与服务管理 |
 | PassWall | 已安装并配置至少两条可用节点；读取 `uci show passwall`，**暂不支持 PassWall2** | 为管理面板提供节点配置 |
-| Xray | `/usr/bin/xray`（`xray-core` 包） | 两条线路均为 VLESS Reality 时的双出口引擎 |
-| sing-box | `/usr/bin/sing-box`（1.11+ 已测试） | 包含 Hysteria2、TUIC 或混合组合时的双出口引擎 |
+| Xray | `/usr/bin/xray`（`xray-core` 包） | 两条线路均为 VLESS Reality / VMess（Xray 节点）时的双出口引擎 |
+| sing-box | `/usr/bin/sing-box`（1.11+ 已测试） | 包含 Hysteria2、TUIC、sing-box 类型 VMess 或混合组合时的双出口引擎 |
 | HTTPS 下载 | `ca-bundle`，以及 `wget` / `curl` / `uclient-fetch` 之一 | 一键脚本下载 GitHub Release 安装包 |
 | 解包工具 | `tar`、`gzip`（OpenWrt 默认自带） | 解压安装包 |
 | 存储 | `/overlay` 至少留 8 MB（主程序约 6.2 MB；旧程序升级备份放 `/tmp`，不占 overlay） | 安装主程序与配置 |
@@ -116,7 +116,7 @@ opkg install passwall xray-core sing-box ca-bundle curl
 说明：
 
 - 管理面板不会修改 PassWall 的节点和规则，只读取 UCI 中的节点参数，生成 EmbyBond 自己的独立出口配置。
-- `xray` 与 `sing-box` 至少要有一个；两个都装好后才能使用全部协议组合：VLESS Reality + Reality（Xray）、Hysteria2 + TUIC、TUIC + TUIC、Hysteria2 + Reality、TUIC + Reality。
+- `xray` 与 `sing-box` 至少要有一个；两个都装好后才能使用全部协议组合：VLESS Reality / VMess（Xray 节点）之间的任意组合走 Xray，包含 Hysteria2、TUIC、sing-box 类型 VMess 或跨引擎混合组合时走 sing-box。VMess 支持 TCP/RAW、WebSocket、gRPC、HTTPUpgrade 和可选 TLS；mKCP、XHTTP、Reality 及 TCP HTTP 伪装暂不支持，面板会隐藏这些节点。
 - 节点必须位于 PassWall 的 `passwall` 配置中；其他插件（例如 PassWall2）的节点暂时无法读取。
 - 还需要一个可用的 Emby HTTPS 地址，以及播放时实际重定向到的媒体域名（管理面板的“测试”会自动探测）。
 
@@ -260,7 +260,7 @@ http://<你的路由器局域网IP>:8099/
 面板首次使用需要管理员密码（见安装章节）；密码只以加盐哈希保存，登录后获得随机会话 Cookie 与 CSRF 令牌，12 小时过期，退出立即失效。面板会读取 PassWall 中已配置的节点（自动隐藏不支持的节点类型），你可以：
 
 1. 选择 Emby 服务器协议与地址，填写服务器端口和路径；
-2. 从 PassWall 中选择线路 A 和线路 B（支持 VLESS Reality、Hysteria2、TUIC 以及任意混合组合）；
+2. 从 PassWall 中选择线路 A 和线路 B（支持 VLESS Reality、VMess、Hysteria2、TUIC 以及任意混合组合）；
 3. 填写 Emby 账号密码并点击“测试”，面板会临时启动两条独立线路，验证登录、媒体地址发现、两条线路的 206 Range 支持、内容一致性以及并行拉取；
 4. 选择或使用系统推荐的未占用本地端口，点击“应用”即可写入配置并自动重启相关服务，失败会自动回滚。
 

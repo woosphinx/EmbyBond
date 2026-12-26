@@ -60,8 +60,8 @@ Supported OpenWrt architectures:
 Runtime dependencies (checked by this script):
   - OpenWrt with procd + uci (23.05 or newer recommended)
   - PassWall (uci config "passwall") with at least two usable nodes
-  - /usr/bin/xray       for VLESS Reality + Reality pairs
-  - /usr/bin/sing-box   for Hysteria2, TUIC and any mixed protocol pair
+  - /usr/bin/xray       for VLESS Reality / VMess (Xray nodes) pairs
+  - /usr/bin/sing-box   for VMess, Hysteria2, TUIC and mixed pairs
   - ca-bundle plus wget/curl for online download; tar + gzip for unpacking
 EOF
 }
@@ -158,19 +158,19 @@ if [ "$HAS_XRAY" = 0 ] && [ "$HAS_SBOX" = 0 ]; then
 	cat >&2 <<EOF
 ERROR: neither /usr/bin/xray nor /usr/bin/sing-box is installed.
 EmbyBond needs them as the dedicated exit engines:
-  - /usr/bin/xray       required for VLESS Reality + Reality
-  - /usr/bin/sing-box   required for Hysteria2, TUIC and mixed pairs
+  - /usr/bin/xray       required for VLESS Reality / VMess (Xray nodes) pairs
+  - /usr/bin/sing-box   required for VMess, Hysteria2, TUIC and mixed pairs
 Install them first, for example:
 EOF
 	pkg_hint xray-core sing-box ca-bundle
 	exit 1
 fi
 if [ "$HAS_XRAY" = 0 ]; then
-	warn "/usr/bin/xray is missing: VLESS Reality + Reality pairs will not work until xray-core is installed."
+	warn "/usr/bin/xray is missing: VLESS Reality / VMess (Xray nodes) pairs will not work until xray-core is installed."
 	pkg_hint xray-core
 fi
 if [ "$HAS_SBOX" = 0 ]; then
-	warn "/usr/bin/sing-box is missing: Hysteria2, TUIC and mixed pairs will not work until sing-box is installed."
+	warn "/usr/bin/sing-box is missing: VMess, Hysteria2, TUIC and mixed pairs will not work until sing-box is installed."
 	pkg_hint sing-box
 fi
 

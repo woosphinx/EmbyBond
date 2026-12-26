@@ -217,7 +217,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
       <div class="card">
         <h2><span class="num">i</span> 使用步骤</h2>
         <p class="hint" style="font-size:13px;line-height:1.8">
-          1. 选择两条 PassWall 节点（支持 VLESS Reality、Hysteria2、TUIC）。<br>
+          1. 选择两条 PassWall 节点（支持 VLESS Reality、VMess、Hysteria2、TUIC）。<br>
           2. 填写 Emby 服务器地址、端口和路径，确认本地聚合端口。<br>
           3. 输入 Emby 用户名和密码，点击“测试”，确认出现“支持双线路聚合”。<br>
           4. 点击“保存并应用”，然后把本地 Emby 客户端的服务器地址改成上方显示的地址，继续用原来的账号密码登录。
@@ -235,7 +235,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
         <h2><span class="num">?</span> 常见问题</h2>
         <p class="hint" style="line-height:1.8">
           <b>测试提示“未返回外部重定向”</b>：说明这个 Emby 服务器直接在本域返回视频，当前版本只对跳转到媒体域名的视频做聚合。<br><br>
-          <b>测试提示某条线路失败</b>：先在 PassWall 里确认该节点可用，或换一条同协议的节点。Hysteria2 / TUIC 节点会由路由器上的 sing-box 独立运行，不会修改 PassWall 的节点配置。<br><br>
+          <b>测试提示某条线路失败</b>：先在 PassWall 里确认该节点可用，或换一条同协议的节点。VMess 与 VLESS Reality 节点由 Xray 独立运行，Hysteria2 / TUIC 及混合组合由 sing-box 独立运行，不会修改 PassWall 的节点配置。VMess 目前支持 TCP/RAW、WebSocket、gRPC、HTTPUpgrade，可选 TLS；不支持 mKCP、XHTTP 和 Reality。<br><br>
           <b>更换端口后旧地址失效</b>：在本地 Emby 客户端里改成新显示的地址即可。
         </p>
       </div>

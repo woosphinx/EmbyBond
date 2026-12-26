@@ -1,6 +1,6 @@
 #!/bin/sh /etc/rc.common
-# EmbyBond dedicated exit daemon. Runs Xray for VLESS Reality pairs or
-# sing-box for Hysteria2 / TUIC (and mixed) pairs without touching PassWall.
+# EmbyBond dedicated exit daemon. Runs Xray for VLESS Reality / VMess pairs or
+# sing-box for VMess, Hysteria2, TUIC (and mixed) pairs without touching PassWall.
 
 USE_PROCD=1
 START=90

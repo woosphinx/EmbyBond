@@ -2,7 +2,7 @@
 # Install / upgrade EmbyBond on an OpenWrt router (run as root from the unpacked bundle).
 # Usage: sh install.sh [passwall-node-id-A passwall-node-id-B]
 # Existing /etc/embybond/config.json and exit configs are preserved on upgrade.
-# The recommended way to choose Hysteria2 / TUIC / VLESS Reality pairs is the
+# The recommended way to choose VMess / Hysteria2 / TUIC / VLESS Reality pairs is the
 # local web panel started by this script.
 set -eu
 

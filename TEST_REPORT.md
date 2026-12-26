@@ -231,7 +231,7 @@ http://<你的路由器局域网IP>:8098/__embybond/status
 
 在 OpenWrt 路由器上通过网页管理面板（`http://<路由器局域网IP>:8099/`）完成以下真实验证：
 
-- 面板可从 PassWall 自动读取节点并隐藏不支持的 vmess 节点，支持 VLESS Reality、Hysteria2、TUIC 以及任意两种混合组合；
+- 面板可从 PassWall 自动读取节点并隐藏不支持的节点（v0.2.0 当时不含 VMess；v0.3.3 起已新增 VMess 支持），支持 VLESS Reality、VMess、Hysteria2、TUIC 以及任意两种混合组合；
 - 通过面板的“测试”接口临时启动独立线路，以下组合均通过：Hysteria2 + TUIC、TUIC + TUIC、Hysteria2 + VLESS Reality、TUIC + VLESS Reality、VLESS Reality + VLESS Reality；
 - 每种组合都验证了：两条线路分别连通 Emby、账号登录成功、发现外部媒体域名、两条线路均返回 HTTP 206 Range、同一区间 64 KiB 内容 SHA-256 一致、两条线路并行拉取；
 - 通过面板“应用”切换到 Hysteria2 + TUIC（sing-box 双线路）后，真实 8098 代理对 2 MiB Range 请求返回完整 206，状态页显示线路 A 与线路 B 分别完成 3 个和 1 个数据块（1.5 MiB + 0.5 MiB），随后可正常切回 VLESS Reality（xray 双线路）；
@@ -248,5 +248,14 @@ http://<你的路由器局域网IP>:8098/__embybond/status
 - 升级安装保留了已有 `/etc/embybond/config.json`；安装后 `embybond`、`embybond-exits`、`embybond-admin` 全部为 `running`，管理页 `:8099` 返回正常页面。
 - 安装后回归播放模拟：登录 200、媒体映射成功、两个 128 KiB Range 与一个 2 MiB Range 全部返回正确 206；2 MiB 会话 `mode=aggregate`，线路 A 与线路 B 各承担 2 个数据块（各 1,048,576 字节），失败 0、重试 0，进程 RSS 约 14 MB。
 - 四个架构中仅 `arm64` 完成实机安装与播放回归；`amd64`、`armv7`、`mipsle` 已成功交叉构建并发布，尚未在对应硬件上实测。
+
+## 十二、v0.3.3 VMess 支持验证
+
+- 自动化测试覆盖 VMess 的 PassWall UCI 字段解析、Xray/sing-box 双引擎生成、VMess + VLESS Reality / Hysteria2 / TUIC / 跨引擎 VMess 混合组合、WS/TLS 参数，以及 mKCP、未知加密方式、TCP HTTP 伪装、Reality 和缺少 UUID 等不支持变体。
+- 在 ARM64 路由器上使用 PassWall 中真实 VMess 节点生成临时配置，并仅占用临时本地端口验证：
+  - Xray 双 VMess 配置：`xray run -test` 返回 `Configuration OK`；两个 SOCKS 出口访问 `https://www.gstatic.com/generate_204` 均返回 HTTP 204；
+  - sing-box 的 VMess + TUIC 配置：`sing-box check` 通过；两个 SOCKS 出口访问同一地址均返回 HTTP 204。
+- 使用合成节点生成的 Xray VMess WS+TLS / gRPC 配置与 sing-box VMess WS+TLS / HTTPUpgrade 配置，均通过对应引擎的官方配置校验。
+- 验证结束后临时配置与临时进程已全部清理；未修改 PassWall、默认路由、防火墙或生产 8098 代理。
 
 > 本文所有数据均为特定测试环境下的实测结果，网络状况、服务器负载和客户端行为都会影响最终体验，不构成长期速度保证或服务等级承诺。

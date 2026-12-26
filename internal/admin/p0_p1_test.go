@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"embybond/internal/passwall"
+	"embybond/internal/version"
 )
 
 func writeTestConfig(t *testing.T, path string, port int) {
@@ -459,8 +460,8 @@ func TestAdminBackupAndRestoreFileErrors(t *testing.T) {
 }
 
 func TestAdminVersionMatchesUnifiedVersion(t *testing.T) {
-	if Version != "0.3.2-dev" && !strings.HasPrefix(Version, "0.3.2") {
-		t.Fatalf("unexpected admin version %q", Version)
+	if Version != version.Version {
+		t.Fatalf("admin version %q does not match unified version %q", Version, version.Version)
 	}
 }
 
