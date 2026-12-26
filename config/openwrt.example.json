@@ -1,0 +1,21 @@
+{
+  "listen": "0.0.0.0:8098",
+  "origin": "https://emby.example.com",
+  "api_exit": "127.0.0.1:10901",
+  "exits": [
+    {"name": "A", "socks": "127.0.0.1:10901"},
+    {"name": "B", "socks": "127.0.0.1:10902"}
+  ],
+  "media_hosts": ["media.example.com"],
+  "media_redirect_hosts": [],
+  "aggregate": true,
+  "chunk_size_kb": 512,
+  "window_mb": 8,
+  "exit_concurrency": 4,
+  "hedge_delay_ms": 2000,
+  "chunk_timeout_sec": 30,
+  "probe_timeout_sec": 25,
+  "mapping_ttl_sec": 10800,
+  "max_mappings": 512,
+  "log_level": "warn"
+}

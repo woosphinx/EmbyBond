@@ -1,0 +1,13 @@
+# Private configuration and local secrets
+.env
+.env.*
+config/*.json
+!config/openwrt.example.json
+*.log
+*.bak
+*.new
+
+# Local build outputs
+dist/
+embybond-linux-arm64
+embybond.exe
