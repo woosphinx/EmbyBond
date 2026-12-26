@@ -1,0 +1,33 @@
+name: Apply v0.3.1 files
+
+on:
+  push:
+    paths:
+      - .github/workflows/apply-v031.yml
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download, verify and extract v0.3.1 files
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 2 "https://aka.doubaocdn.com/s/y3YRYRURLl" -o /tmp/embybond-v031.tar.gz
+          echo "08e7f155ae73a27babc13bb57915439a9aa054659ed653ae0ca8a7d38dca9b4e  /tmp/embybond-v031.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/embybond-v031.tar.gz -C .
+      - name: Commit and push release files
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git rm .github/workflows/apply-v031.yml
+          git add -A
+          git status --short
+          git commit -m "Release v0.3.1: P0/P1 fixes, sampled entity validation, docs"
+          git push origin HEAD:main
