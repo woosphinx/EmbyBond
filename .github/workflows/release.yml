@@ -1,0 +1,82 @@
+name: Build OpenWrt release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test
+        run: go test ./... -count=1
+
+      - name: Build multi-architecture OpenWrt bundles
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          build_arch() {
+            name="$1"; goarch="$2"; goarm="${3:-}"; gomips="${4:-}"
+            echo "=== building $name (GOARCH=$goarch GOARM=$goarm GOMIPS=$gomips) ==="
+            export GOOS=linux GOARCH="$goarch" CGO_ENABLED=0
+            if [ -n "$goarm" ]; then export GOARM="$goarm"; else unset GOARM || true; fi
+            if [ -n "$gomips" ]; then export GOMIPS="$gomips"; else unset GOMIPS || true; fi
+
+            bin="embybond-linux-$name"
+            go build -trimpath -ldflags="-s -w" -o "$bin" ./cmd/embybond
+
+            stage="dist/embybond-openwrt-$name"
+            rm -rf "$stage"
+            mkdir -p "$stage"
+            cp "$bin" "$stage/embybond"
+            cp config/openwrt.example.json "$stage/config.json"
+            cp openwrt/embybond.init "$stage/embybond.init"
+            cp openwrt/embybond-xray.init "$stage/embybond-xray.init"
+            cp openwrt/embybond-exits.init "$stage/embybond-exits.init"
+            cp openwrt/embybond-admin.init "$stage/embybond-admin.init"
+            cp scripts/gen-xray-split.sh "$stage/gen-xray-split.sh"
+            cp scripts/install-openwrt.sh "$stage/install.sh"
+            cp scripts/uninstall-openwrt.sh "$stage/uninstall.sh"
+            chmod 755 "$stage/embybond" "$stage"/*.sh "$stage"/*.init
+
+            tar -C dist -czf "dist/embybond-openwrt-$name.tar.gz" "embybond-openwrt-$name"
+            (cd dist && sha256sum "embybond-openwrt-$name.tar.gz" > "embybond-openwrt-$name.tar.gz.sha256")
+            rm -rf "$stage"
+          }
+          build_arch arm64 arm64
+          build_arch amd64 amd64
+          build_arch armv7 arm 7
+          build_arch mipsle mipsle "" softfloat
+          ls -lh dist
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(sed -n 's/^const Version = "\(.*\)"/\1/p' internal/admin/admin.go | head -n1)"
+          [ -n "$VERSION" ] || { echo "could not read version"; exit 1; }
+          TAG="v$VERSION"
+          echo "Publishing $TAG"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "EmbyBond $TAG" \
+              --notes "OpenWrt builds for aarch64 (arm64, tested), x86_64 (amd64), armv7 and mipsel_24kc (mipsle). Install from SSH or ttyd with scripts/install-oneclick.sh."
+          fi
+          gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber
