@@ -18,8 +18,8 @@ jobs:
       - name: Download, verify and extract v0.3.1 files
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 --retry-delay 2 "https://aka.doubaocdn.com/s/y3YRYRURLl" -o /tmp/embybond-v031.tar.gz
-          echo "08e7f155ae73a27babc13bb57915439a9aa054659ed653ae0ca8a7d38dca9b4e  /tmp/embybond-v031.tar.gz" | sha256sum -c -
+          curl -fsSL --retry 3 --retry-delay 2 "https://aka.doubaocdn.com/s/jK3L7k35CG" -o /tmp/embybond-v031.tar.gz
+          echo "48c88b8e25323b3fc0957da8696b6ffca2e1a5d7cad22c250e18cd3fc99483f8  /tmp/embybond-v031.tar.gz" | sha256sum -c -
           tar -xzf /tmp/embybond-v031.tar.gz -C .
       - name: Commit and push release files
         run: |
