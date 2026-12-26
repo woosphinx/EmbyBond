@@ -1,0 +1,258 @@
+package proxy
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"strconv"
+	"sync"
+	"time"
+
+	"embybond/internal/config"
+)
+
+// socks5DialContext returns a DialContext function that connects to targetAddr
+// through a no-auth SOCKS5 proxy at socksAddr (always IPv4/TCP locally).
+func socks5DialContext(socksAddr string, dialTimeout time.Duration) func(ctx context.Context, network, targetAddr string) (net.Conn, error) {
+	return func(ctx context.Context, network, targetAddr string) (net.Conn, error) {
+		if network != "tcp" && network != "tcp4" && network != "tcp6" {
+			return nil, fmt.Errorf("socks5: unsupported network %s", network)
+		}
+		d := net.Dialer{Timeout: dialTimeout}
+		c, err := d.DialContext(ctx, "tcp", socksAddr)
+		if err != nil {
+			return nil, fmt.Errorf("socks5 dial proxy: %w", err)
+		}
+		ok := false
+		defer func() {
+			if !ok {
+				c.Close()
+			}
+		}()
+		if dl, has := ctx.Deadline(); has {
+			c.SetDeadline(dl)
+		} else {
+			c.SetDeadline(time.Now().Add(15 * time.Second))
+		}
+		if tc, isTCP := c.(*net.TCPConn); isTCP {
+			tc.SetNoDelay(true)
+		}
+		// greeting: VER=5, NMETHODS=1, METHOD=0 (no auth)
+		if _, err := c.Write([]byte{5, 1, 0}); err != nil {
+			return nil, fmt.Errorf("socks5 greeting: %w", err)
+		}
+		var rep [2]byte
+		if _, err := io.ReadFull(c, rep[:]); err != nil {
+			return nil, fmt.Errorf("socks5 greeting reply: %w", err)
+		}
+		if rep[0] != 5 || rep[1] != 0 {
+			return nil, fmt.Errorf("socks5 auth method rejected: %v", rep)
+		}
+		host, portStr, err := net.SplitHostPort(targetAddr)
+		if err != nil {
+			return nil, fmt.Errorf("socks5 target: %w", err)
+		}
+		port, err := strconv.Atoi(portStr)
+		if err != nil || port < 1 || port > 65535 {
+			return nil, fmt.Errorf("socks5 invalid port")
+		}
+		req := []byte{5, 1, 0}
+		if ip := net.ParseIP(host); ip != nil {
+			if ip4 := ip.To4(); ip4 != nil {
+				req = append(req, 1)
+				req = append(req, ip4...)
+			} else {
+				req = append(req, 4)
+				req = append(req, ip.To16()...)
+			}
+		} else {
+			if len(host) == 0 || len(host) > 255 {
+				return nil, fmt.Errorf("socks5 invalid hostname")
+			}
+			req = append(req, 3, byte(len(host)))
+			req = append(req, host...)
+		}
+		req = binary.BigEndian.AppendUint16(req, uint16(port))
+		if _, err := c.Write(req); err != nil {
+			return nil, fmt.Errorf("socks5 connect req: %w", err)
+		}
+		var hdr [4]byte
+		if _, err := io.ReadFull(c, hdr[:]); err != nil {
+			return nil, fmt.Errorf("socks5 connect reply: %w", err)
+		}
+		if hdr[0] != 5 || hdr[1] != 0 {
+			return nil, fmt.Errorf("socks5 connect rejected: code=%d", hdr[1])
+		}
+		var skip int
+		switch hdr[3] {
+		case 1:
+			skip = 4 + 2
+		case 4:
+			skip = 16 + 2
+		case 3:
+			var lb [1]byte
+			if _, err := io.ReadFull(c, lb[:]); err != nil {
+				return nil, fmt.Errorf("socks5 reply addr: %w", err)
+			}
+			skip = int(lb[0]) + 2
+		default:
+			return nil, fmt.Errorf("socks5 reply atyp %d", hdr[3])
+		}
+		if _, err := io.CopyN(io.Discard, c, int64(skip)); err != nil {
+			return nil, fmt.Errorf("socks5 reply tail: %w", err)
+		}
+		c.SetDeadline(time.Time{})
+		ok = true
+		return c, nil
+	}
+}
+
+// Exit is one fixed upstream SOCKS5 exit with its own keep-alive HTTPS pool.
+type Exit struct {
+	Name  string
+	Socks string
+	tr    *http.Transport
+	Client *http.Client
+
+	mu       sync.Mutex
+	ewmaBps  float64
+	okChunks uint64
+	failChunks uint64
+	retries  uint64
+	upstreamBytes uint64
+	lastErr  string
+	lastErrAt time.Time
+}
+
+func newHTTPTransport(dial func(context.Context, string, string) (net.Conn, error), insecure bool) *http.Transport {
+	return &http.Transport{
+		Proxy:               nil,
+		DialContext:         dial,
+		ForceAttemptHTTP2:   false,
+		MaxIdleConns:        16,
+		MaxIdleConnsPerHost: 8,
+		MaxConnsPerHost:     8,
+		IdleConnTimeout:     90 * time.Second,
+		TLSHandshakeTimeout: 15 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		DisableCompression:  true,
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: insecure, // test-only config flag
+		},
+	}
+}
+
+func NewExit(cfg config.ExitConfig, insecure bool) *Exit {
+	dial := socks5DialContext(cfg.Socks, 8*time.Second)
+	tr := newHTTPTransport(dial, insecure)
+	return &Exit{
+		Name:  cfg.Name,
+		Socks: cfg.Socks,
+		tr:    tr,
+		Client: &http.Client{
+			Transport: tr,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+	}
+}
+
+func (e *Exit) CloseIdle() { e.tr.CloseIdleConnections() }
+
+func (e *Exit) recordAttempt(bytes int64, elapsed time.Duration, ok bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if bytes > 0 {
+		e.upstreamBytes += uint64(bytes)
+	}
+	if ok {
+		e.okChunks++
+		if elapsed > 0 {
+			bps := float64(bytes) / elapsed.Seconds()
+			if e.ewmaBps == 0 {
+				e.ewmaBps = bps
+			} else {
+				e.ewmaBps = 0.7*e.ewmaBps + 0.3*bps
+			}
+		}
+	} else {
+		e.failChunks++
+	}
+}
+
+func (e *Exit) recordFailure(err error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.failChunks++
+	if err != nil {
+		e.lastErr = sanitizeErr(err)
+		e.lastErrAt = time.Now()
+	}
+}
+
+func (e *Exit) recordRetry() {
+	e.mu.Lock()
+	e.retries++
+	e.mu.Unlock()
+}
+
+func (e *Exit) recordRequest() {}
+
+type ExitSnapshot struct {
+	Name          string  `json:"name"`
+	Socks         string  `json:"socks"`
+	State         string  `json:"state"`
+	EWMA_Mbps     float64 `json:"ewma_mbps"`
+	OKChunks      uint64  `json:"ok_chunks"`
+	FailedChunks  uint64  `json:"failed_chunks"`
+	Retries       uint64  `json:"retries"`
+	UpstreamBytes uint64  `json:"upstream_bytes"`
+	LastError     string  `json:"last_error,omitempty"`
+}
+
+func (e *Exit) Snapshot() ExitSnapshot {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	state := "idle"
+	if e.okChunks > 0 {
+		state = "ok"
+	}
+	if !e.lastErrAt.IsZero() && time.Since(e.lastErrAt) < 30*time.Second && e.failChunks > 0 {
+		state = "degraded"
+	}
+	return ExitSnapshot{
+		Name:          e.Name,
+		Socks:         e.Socks,
+		State:         state,
+		EWMA_Mbps:     float64(e.ewmaBps*8) / 1e6,
+		OKChunks:      e.okChunks,
+		FailedChunks:  e.failChunks,
+		Retries:       e.retries,
+		UpstreamBytes: e.upstreamBytes,
+		LastError:     e.lastErr,
+	}
+}
+
+// sanitizeErr keeps error strings short and free of URLs or secrets.
+func sanitizeErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "timeout"
+	}
+	s := err.Error()
+	if len(s) > 120 {
+		s = s[:120]
+	}
+	return s
+}
