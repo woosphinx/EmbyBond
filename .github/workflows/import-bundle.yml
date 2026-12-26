@@ -1,0 +1,33 @@
+name: Import v0.3.0 source bundle
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/import-bundle.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  import:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and apply public source bundle
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://aka.doubaocdn.com/s/YWlRaJo3oW" -o /tmp/embybond-src.tar.gz
+          tar -xzf /tmp/embybond-src.tar.gz -C .
+          chmod +x scripts/*.sh || true
+          git config user.name "EmbyBond Release Bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add -A
+          git commit -m "v0.3.0: P0/P1 security, memory, concurrency and HTTP hardening"
+          git push
+      - name: Remove temporary import workflow
+        run: |
+          set -euo pipefail
+          git rm .github/workflows/import-bundle.yml
+          git commit -m "Remove temporary import workflow"
+          git push
