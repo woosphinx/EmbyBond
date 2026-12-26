@@ -1,0 +1,481 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EmbyBond 管理面板</title>
+<style>
+:root{
+  --bg:#0b1220; --panel:#111b2e; --panel2:#0f1728; --line:#24324c;
+  --text:#e8eefc; --muted:#93a4c4; --good:#39d98a; --bad:#ff6b6b; --warn:#ffb84d;
+  --accent:#5b9dff; --accent2:#7c6cff; --shadow:0 18px 50px rgba(0,0,0,.35);
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:radial-gradient(1200px 600px at 10% -10%,#17264a 0,transparent 55%),var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.55}
+.wrap{max-width:1100px;margin:0 auto;padding:28px 18px 70px}
+header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;margin-bottom:22px}
+h1{font-size:26px;margin:0 0 4px;letter-spacing:.2px}
+.sub{color:var(--muted);font-size:13px}
+.pill{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:rgba(255,255,255,.03);padding:6px 10px;border-radius:999px;font-size:12px;color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.dot.ok{background:var(--good);box-shadow:0 0 10px rgba(57,217,138,.6)}
+.dot.bad{background:var(--bad)}
+.grid{display:grid;grid-template-columns:1.1fr .9fr;gap:18px}
+@media(max-width:860px){.grid{grid-template-columns:1fr}}
+.card{background:linear-gradient(180deg,rgba(255,255,255,.025),transparent),var(--panel);border:1px solid var(--line);border-radius:18px;padding:20px;box-shadow:var(--shadow);margin-bottom:18px}
+.card h2{font-size:16px;margin:0 0 14px;display:flex;align-items:center;gap:8px}
+.card h2 .num{display:inline-flex;width:24px;height:24px;align-items:center;justify-content:center;border-radius:8px;background:linear-gradient(135deg,var(--accent),var(--accent2));color:white;font-size:12px}
+.hint{color:var(--muted);font-size:12.5px;margin:4px 0 0}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+.row3{display:grid;grid-template-columns:1.4fr .7fr 1fr;gap:12px}
+@media(max-width:640px){.row,.row3{grid-template-columns:1fr}}
+label{display:block;font-size:12.5px;color:var(--muted);margin:0 0 6px}
+input[type=text],input[type=number],input[type=password],select,textarea{width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:11px;padding:11px 12px;font-size:14px;outline:none;transition:.15s}
+input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(91,157,255,.14)}
+textarea{min-height:78px;resize:vertical;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:13px}
+select option{background:#152136;color:var(--text)}
+.field{margin-bottom:14px}
+.nodebox{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:8px;font-size:12.5px;color:var(--muted);min-height:40px}
+.nodebox b{color:var(--text);font-weight:600}
+.btns{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:8px}
+button{border:0;border-radius:11px;padding:11px 16px;font-size:14px;font-weight:600;cursor:pointer;color:white;background:linear-gradient(135deg,var(--accent),var(--accent2));transition:.15s;box-shadow:0 8px 20px rgba(91,157,255,.18)}
+button:hover{filter:brightness(1.08);transform:translateY(-1px)}
+button:disabled{opacity:.5;cursor:not-allowed;transform:none;filter:none}
+button.ghost{background:rgba(255,255,255,.05);border:1px solid var(--line);color:var(--text);box-shadow:none}
+button.small{padding:7px 11px;font-size:12.5px;border-radius:9px}
+.current{background:linear-gradient(135deg,rgba(91,157,255,.14),rgba(124,108,255,.10));border:1px solid rgba(91,157,255,.35);border-radius:14px;padding:15px;margin-bottom:14px}
+.url{font-size:19px;font-weight:700;word-break:break-all;letter-spacing:.2px}
+.kv{display:grid;grid-template-columns:110px 1fr;gap:6px 12px;font-size:13px;margin-top:12px}
+.kv .k{color:var(--muted)}
+.ok{color:var(--good)} .bad{color:var(--bad)} .warn{color:var(--warn)}
+.steps{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.step{display:flex;gap:10px;align-items:flex-start;background:var(--panel2);border:1px solid var(--line);border-radius:11px;padding:10px 12px;font-size:13px}
+.step .mark{width:20px;height:20px;border-radius:50%;flex:0 0 20px;display:flex;align-items:center;justify-content:center;font-size:12px;font-weight:800;margin-top:1px}
+.step.ok .mark{background:rgba(57,217,138,.16);color:var(--good)}
+.step.bad .mark{background:rgba(255,107,107,.16);color:var(--bad)}
+.step .t{font-weight:600;margin-bottom:2px}
+.step .d{color:var(--muted);font-size:12.5px;word-break:break-word}
+.alert{border-radius:11px;padding:11px 13px;font-size:13px;margin-top:12px;border:1px solid var(--line);background:var(--panel2)}
+.alert.ok{border-color:rgba(57,217,138,.35);background:rgba(57,217,138,.08)}
+.alert.bad{border-color:rgba(255,107,107,.35);background:rgba(255,107,107,.08)}
+.alert.warn{border-color:rgba(255,184,77,.35);background:rgba(255,184,77,.08)}
+.note{font-size:12px;color:var(--muted);background:rgba(255,255,255,.025);border:1px dashed var(--line);border-radius:11px;padding:10px 12px;margin-top:12px}
+.sessions{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:8px}
+.sessions td,.sessions th{padding:7px 4px;border-bottom:1px solid var(--line);text-align:left}
+.sessions th{color:var(--muted);font-weight:500}
+.spinner{width:14px;height:14px;border:2px solid rgba(255,255,255,.35);border-top-color:white;border-radius:50%;display:inline-block;vertical-align:-2px;margin-right:6px;animation:spin .8s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+footer{color:var(--muted);font-size:12px;text-align:center;margin-top:8px}
+code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-size:12px}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>EmbyBond 管理面板</h1>
+      <div class="sub">选择两条 PassWall 线路，为本地 Emby 视频流做双线路聚合。页面仅用于家庭局域网管理。</div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+      <span class="pill"><span id="dotProxy" class="dot"></span><span id="txtProxy">主服务</span></span>
+      <span class="pill"><span id="dotExits" class="dot"></span><span id="txtExits">专用线路</span></span>
+    </div>
+  </header>
+
+  <div class="grid">
+    <div>
+      <div class="card" id="curCard">
+        <h2><span class="num">▶</span> 当前服务</h2>
+        <div class="current">
+          <div class="sub" style="margin-bottom:4px">本地 Emby 客户端填写这个地址</div>
+          <div class="url" id="embyUrl">加载中…</div>
+          <div class="btns" style="margin-top:10px">
+            <button class="ghost small" id="copyBtn">复制地址</button>
+            <a id="statusLink" href="#" target="_blank" rel="noopener" style="color:var(--accent);font-size:12.5px;align-self:center">打开状态页</a>
+          </div>
+        </div>
+        <div class="kv">
+          <div class="k">线路 A</div><div id="curA">—</div>
+          <div class="k">线路 B</div><div id="curB">—</div>
+          <div class="k">Emby 服务器</div><div id="curOrigin">—</div>
+          <div class="k">媒体域名</div><div id="curHosts">—</div>
+          <div class="k">专用引擎</div><div id="curEngine">—</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2><span class="num">1</span> 选择两条 PassWall 线路</h2>
+        <div class="row">
+          <div>
+            <label for="nodeA">线路 A（主线路 / 控制面）</label>
+            <select id="nodeA"></select>
+            <div class="nodebox" id="infoA">等待选择</div>
+          </div>
+          <div>
+            <label for="nodeB">线路 B（并行下载）</label>
+            <select id="nodeB"></select>
+            <div class="nodebox" id="infoB">等待选择</div>
+          </div>
+        </div>
+        <p class="hint" id="nodeHint">正在读取 PassWall 节点…</p>
+      </div>
+
+      <div class="card">
+        <h2><span class="num">2</span> Emby 服务器与本地端口</h2>
+        <div class="field">
+          <label for="serverHost">Emby 服务器地址（主机名或完整 https 地址）</label>
+          <input id="serverHost" type="text" placeholder="例如 emby.example.com 或 https://emby.example.com/emby" autocomplete="off">
+        </div>
+        <div class="row3">
+          <div class="field">
+            <label for="serverPort">服务器端口</label>
+            <input id="serverPort" type="number" min="1" max="65535" value="443">
+          </div>
+          <div class="field">
+            <label for="serverPath">服务器路径</label>
+            <input id="serverPath" type="text" placeholder="可留空，例如 /emby" value="">
+          </div>
+          <div class="field">
+            <label for="listenPort">本地聚合端口</label>
+            <input id="listenPort" type="number" min="1024" max="65535" placeholder="8098">
+          </div>
+        </div>
+        <div class="btns" style="margin-top:-2px">
+          <button class="ghost small" id="suggestBtn" type="button">使用推荐空闲端口</button>
+          <button class="ghost small" id="checkBtn" type="button">检测端口</button>
+          <span class="hint" id="portMsg"></span>
+        </div>
+        <div class="field" style="margin-top:14px">
+          <label for="mediaHosts">媒体域名白名单（每行一个；测试成功后会自动填入）</label>
+          <textarea id="mediaHosts" placeholder="strm.example.com"></textarea>
+        </div>
+        <label class="hint" style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="aggregate" checked style="width:auto"> 启用双线路聚合（取消后仅单线路普通转发）
+        </label>
+      </div>
+
+      <div class="card">
+        <h2><span class="num">3</span> 先测试服务器是否支持聚合</h2>
+        <p class="hint">测试会在路由器临时启动一套独立线路（不会打断当前播放），登录你的 Emby 账号，找到一个视频并验证两条线路能否并行、正确地读取同一段数据。账号密码只用于本次测试，不会保存，也不会写入日志。</p>
+        <div class="row" style="margin-top:14px">
+          <div class="field">
+            <label for="testUser">Emby 用户名</label>
+            <input id="testUser" type="text" autocomplete="username" placeholder="仅测试使用">
+          </div>
+          <div class="field">
+            <label for="testPass">Emby 密码</label>
+            <input id="testPass" type="password" autocomplete="current-password" placeholder="仅测试使用，不会保存">
+          </div>
+        </div>
+        <div class="btns">
+          <button id="testBtn" type="button">测试线路与 Emby 聚合支持</button>
+          <span class="hint" id="testHint"></span>
+        </div>
+        <div id="testResult"></div>
+      </div>
+
+      <div class="card">
+        <h2><span class="num">4</span> 保存并应用</h2>
+        <div class="btns">
+          <button id="applyBtn" type="button">保存并应用配置</button>
+          <span class="hint" id="applyHint">应用时只会重启 EmbyBond 自己的服务，不会改动 PassWall 节点或规则。</span>
+        </div>
+        <div id="applyResult"></div>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2><span class="num">i</span> 使用步骤</h2>
+        <p class="hint" style="font-size:13px;line-height:1.8">
+          1. 选择两条 PassWall 节点（支持 VLESS Reality、Hysteria2、TUIC）。<br>
+          2. 填写 Emby 服务器地址、端口和路径，确认本地聚合端口。<br>
+          3. 输入 Emby 用户名和密码，点击“测试”，确认出现“支持双线路聚合”。<br>
+          4. 点击“保存并应用”，然后把本地 Emby 客户端的服务器地址改成上方显示的地址，继续用原来的账号密码登录。
+        </p>
+        <div class="note">提示：管理页面没有登录密码，请只在家庭局域网内访问；不要把 8099 和聚合端口映射到公网。测试时填写的 Emby 密码不会保存到任何配置文件。</div>
+      </div>
+
+      <div class="card">
+        <h2><span class="num">◎</span> 最近一次播放会话</h2>
+        <div id="sessionBox"><span class="hint">暂无会话记录。正常播放后这里会显示两条线路各自承担的数据量。</span></div>
+        <p class="hint">判断加速是否生效：模式应为 <code>aggregate</code>，线路 A 和 B 都应有明显的数据量，且存在并行重叠时间。只显示“能播放”不等于带宽叠加成功。</p>
+      </div>
+
+      <div class="card">
+        <h2><span class="num">?</span> 常见问题</h2>
+        <p class="hint" style="line-height:1.8">
+          <b>测试提示“未返回外部重定向”</b>：说明这个 Emby 服务器直接在本域返回视频，当前版本只对跳转到媒体域名的视频做聚合。<br><br>
+          <b>测试提示某条线路失败</b>：先在 PassWall 里确认该节点可用，或换一条同协议的节点。Hysteria2 / TUIC 节点会由路由器上的 sing-box 独立运行，不会修改 PassWall 的节点配置。<br><br>
+          <b>更换端口后旧地址失效</b>：在本地 Emby 客户端里改成新显示的地址即可。
+        </p>
+      </div>
+    </div>
+  </div>
+
+  <footer>EmbyBond Admin · <span id="ver">—</span> · 配置和日志只保存在路由器本地</footer>
+</div>
+
+<script>
+(function(){
+  const $ = id => document.getElementById(id);
+  let state = null;
+  let lastTest = null;
+  let formInitialized = false;
+
+  function setText(el, v){ el.textContent = v == null || v === '' ? '—' : String(v); }
+  function fmtBytes(n){
+    if(!n) return '0 B';
+    const u = ['B','KiB','MiB','GiB']; let i = 0, x = n;
+    while(x >= 1024 && i < u.length-1){ x /= 1024; i++; }
+    return x.toFixed(i ? 1 : 0) + ' ' + u[i];
+  }
+  function esc(s){ const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
+
+  function parseOrigin(origin){
+    try{
+      const u = new URL(origin);
+      return { host: u.hostname, port: u.port ? parseInt(u.port,10) : 443, path: u.pathname === '/' ? '' : u.pathname };
+    }catch(e){ return {host:'', port:443, path:''}; }
+  }
+
+  function updateStatus(){
+    if(!state) return;
+    setText($('embyUrl'), state.proxy && state.proxy.emby_url);
+    const p = state.proxy || {};
+    setText($('curOrigin'), p.origin);
+    setText($('curHosts'), (p.media_hosts || []).join('、'));
+    setText($('curEngine'), state.exits && state.exits.engine);
+    setText($('curA'), state.exits && state.exits.node_a ? (state.exits.name_a || state.exits.node_a) + ' · ' + state.exits.node_a : '未设置');
+    setText($('curB'), state.exits && state.exits.node_b ? (state.exits.name_b || state.exits.node_b) + ' · ' + state.exits.node_b : '未设置');
+    const link = $('statusLink');
+    if(p.emby_url){ link.href = p.emby_url + '/__embybond/status'; link.style.display = 'inline'; } else { link.style.display='none'; }
+    setText($('ver'), 'v' + (state.version || ''));
+    $('dotProxy').className = 'dot ' + (state.services && state.services.proxy ? 'ok' : 'bad');
+    setText($('txtProxy'), '主服务 ' + (state.services && state.services.proxy ? '运行中' : '未运行'));
+    $('dotExits').className = 'dot ' + (state.services && state.services.exits ? 'ok' : 'bad');
+    setText($('txtExits'), '专用线路 ' + (state.services && state.services.exits ? '运行中' : '未运行'));
+    renderSession();
+  }
+
+  function renderSession(){
+    const box = $('sessionBox');
+    const s = state && state.latest_session;
+    if(!s){ box.innerHTML = '<span class="hint">暂无会话记录。正常播放后这里会显示两条线路各自承担的数据量。</span>'; return; }
+    const ok = s.mode === 'aggregate' && s.exit_a_bytes > 0 && s.exit_b_bytes > 0;
+    box.innerHTML = `
+      <table class="sessions">
+        <tr><th>模式</th><td>${esc(s.mode || '—')}</td><th>状态</th><td>${esc(s.status || '—')}</td></tr>
+        <tr><th>平均速度</th><td>${s.delivered_mbps ? s.delivered_mbps.toFixed(1)+' Mbps' : '—'}</td><th>交付总量</th><td>${fmtBytes(s.delivered_bytes)}</td></tr>
+        <tr><th>线路 A</th><td>${fmtBytes(s.exit_a_bytes)}</td><th>线路 B</th><td>${fmtBytes(s.exit_b_bytes)}</td></tr>
+        <tr><th>数据块</th><td>${s.chunks_ok || 0} 成功 / ${s.chunks_failed || 0} 失败</td><th>并行重叠</th><td>${s.overlap_ms || 0} ms</td></tr>
+      </table>
+      <div class="alert ${ok ? 'ok' : 'warn'}" style="margin-top:10px">${ok ? '两条线路都参与了下载，本次会话确实使用了双线路聚合。' : '当前会话还没有看到两条线路同时贡献数据，可能回落到了单线路。'}</div>
+    `;
+  }
+
+  function populateForm(){
+    const p = state.proxy || {};
+    const origin = parseOrigin(p.origin || 'https://');
+    $('serverHost').value = origin.host;
+    $('serverPort').value = origin.port;
+    $('serverPath').value = origin.path;
+    $('mediaHosts').value = (p.media_hosts || []).join('\n');
+    $('aggregate').checked = p.aggregate !== false;
+    if(!$('listenPort').value){
+      $('listenPort').value = p.port || state.suggested_port || 8098;
+    }
+    // nodes
+    const nodes = state.nodes || [];
+    const groups = {};
+    nodes.forEach(n => { (groups[n.family] = groups[n.family] || []).push(n); });
+    [['nodeA', state.exits && state.exits.node_a], ['nodeB', state.exits && state.exits.node_b]].forEach(([id, current])=>{
+      const sel = $(id); sel.innerHTML = '';
+      if(!nodes.length){
+        sel.appendChild(new Option('没有可用的 PassWall 节点', ''));
+      } else {
+        Object.keys(groups).forEach(fam=>{
+          const og = document.createElement('optgroup'); og.label = fam;
+          groups[fam].forEach(n=>{ og.appendChild(new Option(n.name + ' · ' + fam, n.id)); });
+          sel.appendChild(og);
+        });
+        if(current && nodes.some(n=>n.id === current)) sel.value = current;
+        else if(id === 'nodeB' && sel.value === $('nodeA').value && nodes.length > 1) sel.selectedIndex = 1;
+      }
+    });
+    if(!state.exits || !state.exits.node_a || !state.exits.node_b){
+      const nodes2 = state.nodes || [];
+      if(nodes2.length >= 2 && $('nodeA').value === $('nodeB').value){
+        // choose a different family/neighbor for B when possible
+        const alt = nodes2.find(n => n.id !== $('nodeA').value);
+        if(alt) $('nodeB').value = alt.id;
+      }
+    }
+    updateNodeInfo();
+    $('nodeHint').textContent = `已读取 ${nodes.length} 个可用节点` + (state.unsupported_nodes ? `，另有 ${state.unsupported_nodes} 个暂不支持协议的节点已隐藏` : '') + '。节点凭据不会显示在页面中。';
+    if(state.suggested_port) $('suggestBtn').textContent = `使用推荐空闲端口 ${state.suggested_port}`;
+    formInitialized = true;
+  }
+
+  function updateNodeInfo(){
+    const nodes = state && state.nodes || [];
+    const pick = id => nodes.find(n => n.id === $(id).value);
+    const a = pick('nodeA'), b = pick('nodeB');
+    $('infoA').innerHTML = a ? `<b>${esc(a.name)}</b><br>${esc(a.family)} · 内部 ID ${esc(a.id)}` : '等待选择';
+    $('infoB').innerHTML = b ? `<b>${esc(b.name)}</b><br>${esc(b.family)} · 内部 ID ${esc(b.id)}` : '等待选择';
+    if(a && b && a.id === b.id){
+      $('infoB').innerHTML += ' <span class="bad">（不能与线路 A 相同）</span>';
+    }
+  }
+
+  async function api(path, opts){
+    const res = await fetch(path, Object.assign({headers:{'Content-Type':'application/json'}}, opts || {}));
+    let data;
+    try { data = await res.json(); } catch(e){ throw new Error('服务返回了无法解析的内容'); }
+    if(!res.ok && data && data.error === undefined) data.error = '请求失败（HTTP ' + res.status + '）';
+    return data;
+  }
+
+  async function loadState(updateForm){
+    try{
+      const s = await api('/api/state');
+      state = s;
+      if(updateForm || !formInitialized) populateForm();
+      updateStatus();
+      if(s.errors && s.errors.length && !formInitialized){
+        $('nodeHint').textContent = s.errors.join('；');
+      }
+    }catch(e){
+      $('nodeHint').textContent = '读取状态失败：' + e.message;
+    }
+  }
+
+  function originPayload(){
+    const host = $('serverHost').value.trim();
+    const port = parseInt($('serverPort').value || '443', 10);
+    const path = $('serverPath').value.trim();
+    return {server_host: host, server_port: port, server_path: path};
+  }
+
+  function renderSteps(steps, containerId){
+    const box = $(containerId);
+    box.innerHTML = '';
+    const wrap = document.createElement('div'); wrap.className = 'steps';
+    (steps || []).forEach(s=>{
+      const el = document.createElement('div');
+      el.className = 'step ' + (s.ok ? 'ok' : 'bad');
+      const mark = document.createElement('div'); mark.className = 'mark'; mark.textContent = s.ok ? '✓' : '!';
+      const body = document.createElement('div');
+      const t = document.createElement('div'); t.className = 't'; t.textContent = s.title || s.key;
+      const d = document.createElement('div'); d.className = 'd'; d.textContent = s.detail || '';
+      body.appendChild(t); body.appendChild(d); el.appendChild(mark); el.appendChild(body); wrap.appendChild(el);
+    });
+    box.appendChild(wrap);
+    return box;
+  }
+
+  async function checkPort(){
+    const port = parseInt($('listenPort').value || '0', 10);
+    if(!port){ $('portMsg').textContent = '请输入端口'; return false; }
+    try{
+      const r = await api('/api/check-port', {method:'POST', body:JSON.stringify({port})});
+      $('portMsg').className = 'hint ' + (r.available ? 'ok' : 'bad');
+      $('portMsg').textContent = r.message || '';
+      return !!r.available;
+    }catch(e){ $('portMsg').className = 'hint bad'; $('portMsg').textContent = e.message; return false; }
+  }
+
+  $('suggestBtn').addEventListener('click', async ()=>{
+    if(state && state.suggested_port){ $('listenPort').value = state.suggested_port; await checkPort(); }
+    else { await loadState(false); if(state && state.suggested_port){ $('listenPort').value = state.suggested_port; await checkPort(); } }
+  });
+  $('checkBtn').addEventListener('click', checkPort);
+  $('listenPort').addEventListener('blur', checkPort);
+  $('nodeA').addEventListener('change', updateNodeInfo);
+  $('nodeB').addEventListener('change', updateNodeInfo);
+  $('copyBtn').addEventListener('click', async ()=>{
+    const text = $('embyUrl').textContent;
+    try { await navigator.clipboard.writeText(text); $('copyBtn').textContent = '已复制'; setTimeout(()=>$('copyBtn').textContent='复制地址',1500); }
+    catch(e){ $('copyBtn').textContent = '请手动复制'; }
+  });
+
+  $('testBtn').addEventListener('click', async ()=>{
+    const btn = $('testBtn');
+    const out = $('testResult');
+    const a = $('nodeA').value, b = $('nodeB').value;
+    if(!a || !b){ out.innerHTML = '<div class="alert bad">请先选择两条线路。</div>'; return; }
+    if(a === b){ out.innerHTML = '<div class="alert bad">线路 A 和线路 B 不能选择同一个节点。</div>'; return; }
+    const payload = Object.assign({node_a:a, node_b:b, username:$('testUser').value.trim(), password:$('testPass').value}, originPayload());
+    btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>正在测试…';
+    out.innerHTML = '<div class="alert">正在临时启动两条线路并测试，通常需要 5–20 秒，请不要关闭页面…</div>';
+    try{
+      const r = await api('/api/test', {method:'POST', body:JSON.stringify(payload)});
+      lastTest = r;
+      let html = '';
+      if(r.supported === true){
+        html += `<div class="alert ok"><b>支持双线路聚合。</b> 已检测到媒体域名：${esc((r.media_hosts||[]).join('、'))}，并已自动填入下方白名单。</div>`;
+        $('mediaHosts').value = (r.media_hosts || []).join('\n');
+      } else if(r.supported === false){
+        html += `<div class="alert bad"><b>暂不支持或测试未通过：</b>${esc(r.error || '请查看下方步骤')}</div>`;
+      } else if(r.needs_credentials){
+        html += `<div class="alert warn">两条线路都能访问该 Emby 服务器。请填写 Emby 用户名和密码后重新测试，才能验证视频流是否支持双线路聚合。</div>`;
+      }
+      out.innerHTML = html;
+      const stepsBox = document.createElement('div'); out.appendChild(stepsBox);
+      renderSteps(r.steps, 'testResult');
+      if(html){ const again = document.createElement('div'); again.innerHTML = html; out.prepend(again); }
+      if(r.supported === true){
+        // refresh suggested port display but keep form inputs
+        if(state && state.suggested_port) $('suggestBtn').textContent = `使用推荐空闲端口 ${state.suggested_port}`;
+      }
+    }catch(e){
+      out.innerHTML = '<div class="alert bad">测试请求失败：' + esc(e.message) + '</div>';
+    }finally{
+      btn.disabled = false; btn.textContent = '测试线路与 Emby 聚合支持';
+    }
+  });
+
+  $('applyBtn').addEventListener('click', async ()=>{
+    const btn = $('applyBtn');
+    const out = $('applyResult');
+    const a = $('nodeA').value, b = $('nodeB').value;
+    if(!a || !b){ out.innerHTML = '<div class="alert bad">请先选择两条线路。</div>'; return; }
+    if(a === b){ out.innerHTML = '<div class="alert bad">线路 A 和线路 B 不能选择同一个节点。</div>'; return; }
+    const port = parseInt($('listenPort').value || '0', 10);
+    if(!port){ out.innerHTML = '<div class="alert bad">请填写本地聚合端口。</div>'; return; }
+    const hosts = $('mediaHosts').value.split(/[\n,，]+/).map(x=>x.trim()).filter(Boolean);
+    if(!hosts.length){ out.innerHTML = '<div class="alert bad">请先点击“测试”自动检测媒体域名，或手动填写媒体域名白名单。</div>'; return; }
+    const payload = Object.assign({
+      listen_port: port, node_a:a, node_b:b,
+      media_hosts: hosts, aggregate: $('aggregate').checked
+    }, originPayload());
+    btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>正在保存并重启服务…';
+    out.innerHTML = '<div class="alert">正在写入配置并重启 EmbyBond 与专用线路服务，请稍候…</div>';
+    try{
+      const r = await api('/api/apply', {method:'POST', body:JSON.stringify(payload)});
+      if(r.ok){
+        state = r.state || state;
+        populateForm(); updateStatus();
+        const newUrl = state.proxy && state.proxy.emby_url || '';
+        out.innerHTML = `<div class="alert ok"><b>已保存并生效。</b><br>现在把本地 Emby 客户端的服务器地址改成：<b>${esc(newUrl)}</b>，继续使用原来的账号和密码登录。` +
+          `<br><span class="hint">建议先播放一个视频，然后查看“最近一次播放会话”确认 A、B 都有数据。</span></div>`;
+        $('testPass').value = '';
+      } else {
+        let html = `<div class="alert bad"><b>应用失败：</b>${esc(r.error || '未知错误')}</div>`;
+        if(r.steps && r.steps.length) html += '<div class="steps">' + r.steps.map(s=>`<div class="step ok"><div class="mark">✓</div><div><div class="d">${esc(s)}</div></div></div>`).join('') + '</div>';
+        out.innerHTML = html;
+      }
+    }catch(e){
+      out.innerHTML = '<div class="alert bad">应用请求失败：' + esc(e.message) + '</div>';
+    }finally{
+      btn.disabled = false; btn.textContent = '保存并应用配置';
+    }
+  });
+
+  // initial load + periodic status refresh (does not overwrite form fields)
+  loadState(true);
+  setInterval(()=>{ loadState(false); }, 6000);
+})();
+</script>
+</body>
+</html>
