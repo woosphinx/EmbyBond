@@ -501,9 +501,9 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     setAuthBusy(true);
     try{
       const r = await api('/api/setup', {method:'POST', body:JSON.stringify({password, question, answer})});
-      if(r.ok){ await enterPanel(r.csrf); }
+      if(r.ok){ recoveryAvailable = true; await enterPanel(r.csrf); }
       else if(r.error === '管理员密码已设置'){
-        showAuth(true);
+        await checkSession();
         $('authMsg').textContent = '管理员密码已设置，请直接登录';
       } else {
         $('authMsg').textContent = r.error || '设置失败';
