@@ -15,9 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Fetch and apply public source bundle
+        shell: bash
         run: |
-          set -euo pipefail
-          curl -fsSL "https://aka.doubaocdn.com/s/YWlRaJo3oW" -o /tmp/embybond-src.tar.gz
+          set -euxo pipefail
+          echo "downloading bundle"
+          curl -v --retry 3 --retry-delay 2 -fsSL "https://aka.doubaocdn.com/s/YWlRaJo3oW" -o /tmp/embybond-src.tar.gz
+          ls -l /tmp/embybond-src.tar.gz
+          file /tmp/embybond-src.tar.gz
+          tar -tzf /tmp/embybond-src.tar.gz | head -5
           tar -xzf /tmp/embybond-src.tar.gz -C .
           chmod +x scripts/*.sh || true
           git config user.name "EmbyBond Release Bot"
@@ -26,8 +31,9 @@ jobs:
           git commit -m "v0.3.0: P0/P1 security, memory, concurrency and HTTP hardening"
           git push
       - name: Remove temporary import workflow
+        shell: bash
         run: |
-          set -euo pipefail
+          set -euxo pipefail
           git rm .github/workflows/import-bundle.yml
           git commit -m "Remove temporary import workflow"
           git push
