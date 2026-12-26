@@ -4,7 +4,7 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 
 你只需要在原来的 Emby 客户端里，把服务器地址改成一个局域网地址，然后继续使用原来的账号和密码即可。
 
-> 当前版本：v0.2.0，适用于 ARM64（aarch64）OpenWrt 路由器。  
+> 当前版本：v0.2.0，运行在 **OpenWrt 路由器**上。已实机验证 ARM64（aarch64）设备；另提供 x86_64、ARMv7、MIPSel 构建。  
 > 在家庭网络实测中，两条线路合并后的单视频流速度约为单条较快线路的 **1.7–2.2 倍**；实际效果取决于你的宽带、上游 Emby 服务器和线路质量，不承诺固定倍数。
 
 ## 它能做什么
@@ -67,16 +67,111 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 
 **不适合的场景**：DRM 加密内容、HLS/转码切片、需要绕过 Emby 服务器授权或限流的内容，以及把 EmbyBond 当作通用 VPN/代理使用。
 
-## 安装前准备
+## 适用平台
 
-1. 一台 ARM64（aarch64）架构、运行 OpenWrt 23.05 或更高版本的路由器，建议至少 256 MB 内存，并预留约 20 MB 可用存储空间。
-2. 路由器上已有可用的 Xray 和 sing-box，以及两条可以正常访问同一个 Emby 服务器的 PassWall 线路（支持 VLESS Reality、Hysteria2、TUIC 及混合组合）。
-3. 当前安装脚本会从 PassWall 已配置的节点生成 EmbyBond 专用线路配置，不会修改现有 PassWall 规则；也可以在网页管理面板中直接选择节点，不需要手工编辑配置。
-4. 你的 Emby 服务器 HTTPS 地址，以及播放时实际重定向到的媒体域名。
+EmbyBond 运行在 OpenWrt 路由器上，通过 procd 服务常驻；**它不是 OpenWrt 的 ipk 插件，也不需要编译进固件**。主程序是纯 Go 静态二进制（`CGO_ENABLED=0`），不依赖路由器上的 glibc、Go 运行时或 Python。
 
-## 快速开始
+### 支持的架构
 
-### 1. 构建
+| 架构 | 常见 OpenWrt `DISTRIB_ARCH` | 状态 | 说明 |
+| --- | --- | --- | --- |
+| ARM64 / aarch64 | `aarch64_cortex-a53`、`aarch64_generic` | **已实机验证，推荐** | 已在 256 MB 内存的 MT7622 路由器上完成原生客户端播放与多协议聚合验证 |
+| x86_64 / amd64 | `x86_64` | 已提供构建，未实机验证 | 适合 x86 软路由；内存同样建议 ≥256 MB |
+| ARMv7 / armhf | `arm_cortex-a7`、`arm_cortex-a9`、`arm_cortex-a15` | 已提供构建，未实机验证 | 32 位 ARM；建议 ≥256 MB 内存 |
+| MIPSel / mipsel | `mipsel_24kc`（小端） | 已提供构建，未实机验证 | 仅适合内存 ≥256 MB 且能运行 Xray / sing-box 的设备；低内存设备不建议 |
+
+查看路由器架构：
+
+```sh
+uname -m
+grep DISTRIB_ARCH /etc/openwrt_release
+```
+
+其他架构（例如大端 MIPS、RISC-V）当前没有官方构建，可使用 Go 1.23+ 自行交叉编译：`GOOS=linux GOARCH=<arch> CGO_ENABLED=0 go build ./cmd/embybond`。
+
+### 依赖清单
+
+| 依赖 | 要求 | 用途 |
+| --- | --- | --- |
+| OpenWrt | 23.05 及以上（已实测 23.05；需要 `uci` 和 `procd`） | 系统与服务管理 |
+| PassWall | 已安装并配置至少两条可用节点；读取 `uci show passwall`，**暂不支持 PassWall2** | 为管理面板提供节点配置 |
+| Xray | `/usr/bin/xray`（`xray-core` 包） | 两条线路均为 VLESS Reality 时的双出口引擎 |
+| sing-box | `/usr/bin/sing-box`（1.11+ 已测试） | 包含 Hysteria2、TUIC 或混合组合时的双出口引擎 |
+| HTTPS 下载 | `ca-bundle`，以及 `wget` / `curl` / `uclient-fetch` 之一 | 一键脚本下载 GitHub Release 安装包 |
+| 解包工具 | `tar`、`gzip`（OpenWrt 默认自带） | 解压安装包 |
+| 存储 | `/overlay` 至少留 8 MB（主程序约 6.2 MB；旧程序升级备份放 `/tmp`，不占 overlay） | 安装主程序与配置 |
+| 内存 | 建议整机 256 MB 及以上；安装时 `/tmp` 至少 12 MB 可用；单路播放约需 45–56 MB 常驻内存 | 双线路聚合播放；内存不足会 OOM |
+
+安装依赖（OpenWrt 23.05 使用 `opkg`；如果系统只带 `apk`，把命令换成 `apk update && apk add ...`）：
+
+```sh
+opkg update
+opkg install passwall xray-core sing-box ca-bundle curl
+```
+
+说明：
+
+- 管理面板不会修改 PassWall 的节点和规则，只读取 UCI 中的节点参数，生成 EmbyBond 自己的独立出口配置。
+- `xray` 与 `sing-box` 至少要有一个；两个都装好后才能使用全部协议组合：VLESS Reality + Reality（Xray）、Hysteria2 + TUIC、TUIC + TUIC、Hysteria2 + Reality、TUIC + Reality。
+- 节点必须位于 PassWall 的 `passwall` 配置中；其他插件（例如 PassWall2）的节点暂时无法读取。
+- 还需要一个可用的 Emby HTTPS 地址，以及播放时实际重定向到的媒体域名（管理面板的“测试”会自动探测）。
+
+## 一键安装（SSH / ttyd 通用）
+
+SSH 和 OpenWrt 的 ttyd 网页终端本质上都是路由器的 shell，下面的命令在两者中完全相同。
+
+### 在线一键安装（推荐）
+
+在路由器上执行：
+
+```sh
+wget -O /tmp/embybond-install.sh https://raw.githubusercontent.com/woosphinx/EmbyBond/main/scripts/install-oneclick.sh
+sh /tmp/embybond-install.sh
+```
+
+或者执行一行命令：
+
+```sh
+wget -qO- https://raw.githubusercontent.com/woosphinx/EmbyBond/main/scripts/install-oneclick.sh | sh
+```
+
+脚本会自动完成：
+
+1. 检查是否 OpenWrt、是否 root、CPU 架构（`aarch64` / `x86_64` / `armv7l` / `mipsel`），并选择对应安装包；
+2. 检查 PassWall 节点数量、`/usr/bin/xray`、`/usr/bin/sing-box`、overlay 与 `/tmp` 剩余空间；
+3. 从 GitHub Release 下载 `embybond-openwrt-<arch>.tar.gz` 和 `.sha256`，校验 SHA-256；
+4. 调用安装脚本；升级时保留已有 `/etc/embybond` 配置，旧程序备份到 `/tmp/embybond.bin.bak`；
+5. 安装并启动 `embybond`、`embybond-exits`、`embybond-admin` 三个服务，并打印管理页地址。
+
+只检查、不安装：
+
+```sh
+sh /tmp/embybond-install.sh --check
+```
+
+离线安装（先在电脑下载对应架构的 `embybond-openwrt-<arch>.tar.gz` 并上传到路由器 `/tmp`）：
+
+```sh
+sh /tmp/embybond-install.sh --bundle /tmp/embybond-openwrt-arm64.tar.gz
+```
+
+指定版本（默认 `latest`）：
+
+```sh
+sh /tmp/embybond-install.sh --version v0.2.0
+```
+
+安装完成后打开管理页：
+
+```text
+http://<路由器局域网IP>:8099/
+```
+
+> 一键脚本只安装 EmbyBond，不会安装或修改 PassWall、Xray、sing-box；缺少依赖时会给出对应的 `opkg` / `apk` 安装命令。
+> 如果路由器访问 GitHub 较慢或被拦截，请使用 `--bundle` 离线安装。
+> 全新安装时也可以通过环境变量 `EMBYBOND_NODE_A` / `EMBYBOND_NODE_B` 传入两个 PassWall 节点 section ID，直接生成两条 VLESS Reality 线路；通常推荐留空，安装后在网页管理面板里选择节点。
+
+### 手动构建与安装（高级）
 
 需要 Go 1.23 或更高版本。
 
@@ -86,6 +181,7 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 git clone https://github.com/woosphinx/EmbyBond.git EmbyBond
 cd EmbyBond
 pwsh -File scripts/build-openwrt.ps1
+# 默认生成全部四个架构；只构建单个架构：-Arch arm64
 ```
 
 在 Linux / macOS 上：
@@ -97,29 +193,19 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
   go build -trimpath -ldflags="-s -w" -o embybond-linux-arm64 ./cmd/embybond
 ```
 
-Windows 脚本会在 `dist/` 下生成 `embybond-openwrt-arm64.tar.gz` 安装包；也可以按脚本中的打包步骤把二进制、配置和 `scripts/`、`openwrt/` 中的脚本放到路由器上。
-
-运行自动化测试：
+Windows 脚本会在 `dist/` 下生成 `embybond-openwrt-<arch>.tar.gz` 及 `.sha256` 安装包。运行自动化测试：
 
 ```sh
 go test ./... -count=1
 ```
 
-### 2. 安装到路由器
-
-先确认 PassWall 中两条 Reality 节点的 UCI section 名称（只使用匿名标签，不要把节点 UUID、私钥或公钥写进命令历史或公开仓库）：
-
-```sh
-uci show passwall | grep -E '=nodes|address|tls_serverName' | head -30
-```
-
-把 `embybond-openwrt-arm64.tar.gz` 上传到路由器的 `/tmp`：
+手动安装（以 arm64 为例）：把安装包上传到路由器 `/tmp` 后执行：
 
 ```sh
 mkdir -p /tmp/embybond && cd /tmp/embybond
 tar -xzf /tmp/embybond-openwrt-arm64.tar.gz
 cd embybond-openwrt-arm64
-sh install.sh <节点A的section名> <节点B的section名>
+sh install.sh
 ```
 
 安装脚本会：
@@ -128,7 +214,19 @@ sh install.sh <节点A的section名> <节点B的section名>
 - 生成 `/etc/embybond/config.json` 与线路配置（仅 root 可读）；
 - 安装并启用 `embybond`、`embybond-exits`、`embybond-admin` 三个 OpenWrt 服务。
 
-### 3. 网页管理面板（推荐）
+如果不想使用网页管理面板，也可以在手动安装时传入两个 PassWall 节点（仅限两条 VLESS Reality）：
+
+```sh
+sh install.sh <节点A的section名> <节点B的section名>
+```
+
+先确认 PassWall 中两条 Reality 节点的 UCI section 名称（不要把节点 UUID、私钥或公钥写进命令历史或公开仓库）：
+
+```sh
+uci show passwall | grep -E '=nodes|address|tls_serverName' | head -30
+```
+
+## 网页管理面板
 
 安装完成后，在浏览器打开：
 
@@ -169,7 +267,7 @@ http://<你的路由器局域网IP>:8099/
 
 > 如果只想让局域网设备访问，可以把 `listen` 改成路由器的局域网 IP（例如 `192.168.1.1:8098`），并确认路由器防火墙没有把 8098 端口开放到公网。
 
-### 4. 在客户端中使用
+## 在客户端中使用
 
 打开你常用的 Emby 客户端，把服务器地址改成：
 
@@ -260,11 +358,11 @@ sh /tmp/embybond/embybond-openwrt-arm64/uninstall.sh
 /etc/init.d/embybond-admin stop
 ```
 
-停止后把客户端里的服务器地址改回原来的 Emby 地址即可恢复。卸载脚本不会修改 PassWall 的节点配置和原有网络设置。升级时如果保留 `/etc/embybond/config.json`，原有配置会继续使用；旧版本程序会备份为 `/usr/bin/embybond.bak`。
+停止后把客户端里的服务器地址改回原来的 Emby 地址即可恢复。卸载脚本不会修改 PassWall 的节点配置和原有网络设置。升级时如果保留 `/etc/embybond/config.json`，原有配置会继续使用；旧版本程序会备份到 `/tmp/embybond.bin.bak`（内存盘，不占 overlay 空间）。
 
 ## 性能与资源建议
 
-- **单个播放会话**：在 256 MB 内存的路由器上可以稳定运行；测速时 EmbyBond 常驻内存约 23–33 MB，加上专用线路进程合计约 45–56 MB。
+- **内存要求**：建议整机内存 256 MB 及以上。在 244 MB 实机上，单路聚合播放时 EmbyBond 常驻内存约 23–33 MB，加上专用线路进程合计约 45–56 MB，系统仍有约 38 MB 可用内存；64–128 MB 的路由器不建议运行。
 - **CPU 占用较轻**：测速时两个相关进程合计平均约占整机 CPU 的 11%，峰值约 17.7%，温度仅小幅上升。
 - **多个视频同时播放**：内存是主要限制。256 MB 路由器建议同时只让一个视频走聚合加速；如果经常有多人同时播放，建议使用 512 MB 或以上内存的路由器，并降低 `window_mb` 或 `exit_concurrency`。
 - **播放器会预读**：部分客户端会提前缓存后续内容，实际消耗流量可能高于视频本身大小；如果使用有流量限制的网络，请留意客户端预读设置。
