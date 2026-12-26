@@ -30,12 +30,14 @@ if (-not (Test-Path $Config)) { throw "No config/openwrt.json or config/openwrt.
 Copy-Item $Config (Join-Path $Stage "config.json") -Force
 Copy-Item (Join-Path $Root "openwrt\embybond.init") (Join-Path $Stage "embybond.init") -Force
 Copy-Item (Join-Path $Root "openwrt\embybond-xray.init") (Join-Path $Stage "embybond-xray.init") -Force
+Copy-Item (Join-Path $Root "openwrt\embybond-exits.init") (Join-Path $Stage "embybond-exits.init") -Force
+Copy-Item (Join-Path $Root "openwrt\embybond-admin.init") (Join-Path $Stage "embybond-admin.init") -Force
 Copy-Item (Join-Path $Root "scripts\gen-xray-split.sh") (Join-Path $Stage "gen-xray-split.sh") -Force
 Copy-Item (Join-Path $Root "scripts\install-openwrt.sh") (Join-Path $Stage "install.sh") -Force
 Copy-Item (Join-Path $Root "scripts\uninstall-openwrt.sh") (Join-Path $Stage "uninstall.sh") -Force
 # Normalize shell scripts to LF for the router.
 Get-ChildItem $Stage -Filter "*.sh" | ForEach-Object { (Get-Content $_.FullName -Raw) -replace "`r`n", "`n" | Set-Content -NoNewline -Encoding ascii $_.FullName }
-foreach ($f in @("embybond.init", "embybond-xray.init")) {
+foreach ($f in @("embybond.init", "embybond-xray.init", "embybond-exits.init", "embybond-admin.init")) {
     $p = Join-Path $Stage $f
     (Get-Content $p -Raw) -replace "`r`n", "`n" | Set-Content -NoNewline -Encoding ascii $p
 }

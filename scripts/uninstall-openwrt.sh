@@ -6,11 +6,11 @@ set -eu
 export PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 [ "$(id -u)" = "0" ] || { echo "must run as root" >&2; exit 1; }
-[ -x /etc/init.d/embybond ] && /etc/init.d/embybond stop || true
-[ -x /etc/init.d/embybond-xray ] && /etc/init.d/embybond-xray stop || true
-[ -x /etc/init.d/embybond ] && /etc/init.d/embybond disable || true
-[ -x /etc/init.d/embybond-xray ] && /etc/init.d/embybond-xray disable || true
-rm -f /etc/init.d/embybond /etc/init.d/embybond-xray
+for svc in embybond embybond-admin embybond-exits embybond-xray embybond-singbox; do
+	[ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" stop || true
+	[ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" disable || true
+	rm -f "/etc/init.d/$svc"
+done
 rm -f /usr/bin/embybond /usr/bin/embybond.bak /usr/bin/embybond.new
 if [ "${KEEP_CONFIG:-0}" != "1" ]; then
 	rm -rf /etc/embybond

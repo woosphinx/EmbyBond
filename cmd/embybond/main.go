@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"embybond/internal/admin"
 	"embybond/internal/config"
 	"embybond/internal/proxy"
 )
@@ -24,10 +25,34 @@ func main() {
 		aggregate  = flag.Bool("aggregate", true, "enable dual-exit range aggregation")
 		checkOnly  = flag.Bool("check", false, "validate config and exit")
 		version    = flag.Bool("version", false, "print version")
+		adminMode  = flag.Bool("admin", false, "run the local web management server")
+		adminListen = flag.String("admin-listen", "", "admin listen address (default 127.0.0.1:8099)")
 	)
 	flag.Parse()
 	if *version {
 		fmt.Println("embybond", proxy.Version)
+		return
+	}
+	if *adminMode {
+		deps := admin.DefaultDeps()
+		if *adminListen != "" {
+			deps.AdminListen = *adminListen
+		}
+		ad := admin.New(deps)
+		hs := &http.Server{
+			Addr: deps.AdminListen, Handler: ad.Handler(),
+			ReadHeaderTimeout: 15 * time.Second, IdleTimeout: 120 * time.Second,
+		}
+		go func() {
+			log.Printf("embybond-admin %s listening on %s", admin.Version, deps.AdminListen)
+			if err := hs.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Fatalf("embybond-admin: %v", err)
+			}
+		}()
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		<-sig
+		_ = hs.Close()
 		return
 	}
 	cfgPath := *configPath

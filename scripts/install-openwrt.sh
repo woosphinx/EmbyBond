@@ -1,9 +1,9 @@
 #!/bin/sh
 # Install / upgrade EmbyBond on an OpenWrt router (run as root from the unpacked bundle).
-# Usage: sh install.sh <passwall-node-id-A> <passwall-node-id-B>
-#    or: NODE_A=... NODE_B=... sh install.sh
-# Existing /etc/embybond/config.json and xray-split.json are preserved on upgrade
-# unless node IDs are supplied (xray config is regenerated from PassWall UCI).
+# Usage: sh install.sh [passwall-node-id-A passwall-node-id-B]
+# Existing /etc/embybond/config.json and exit configs are preserved on upgrade.
+# The recommended way to choose Hysteria2 / TUIC / VLESS Reality pairs is the
+# local web panel started by this script.
 set -eu
 
 DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -11,24 +11,28 @@ export PATH="/usr/sbin:/usr/bin:/sbin:/bin:$PATH"
 
 [ "$(id -u)" = "0" ] || { echo "must run as root" >&2; exit 1; }
 command -v uci >/dev/null 2>&1 || { echo "uci not found; is this OpenWrt?" >&2; exit 1; }
-[ -x /usr/bin/xray ] || { echo "/usr/bin/xray not found; install/enable PassWall Xray first" >&2; exit 1; }
 [ -f "$DIR/embybond" ] || { echo "bundle binary missing" >&2; exit 1; }
 
 NODE_A="${NODE_A:-${1:-}}"
 NODE_B="${NODE_B:-${2:-}}"
 CONF=/etc/embybond/config.json
 XCONF=/etc/embybond/xray-split.json
+SBOXCONF=/etc/embybond/singbox-split.json
+ENGINE=/etc/embybond/exit-engine
 
 # 1. Stop existing EmbyBond services (never touches PassWall).
-[ -x /etc/init.d/embybond ] && /etc/init.d/embybond stop || true
-[ -x /etc/init.d/embybond-xray ] && /etc/init.d/embybond-xray stop || true
+for svc in embybond embybond-admin embybond-exits embybond-xray embybond-singbox; do
+	[ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" stop || true
+done
 sleep 1
 
-# 2. Install binary (keep a one-generation backup for rollback).
+# 2. Install binary. Keep the rollback copy on tmpfs (/tmp) instead of the small
+#    overlay filesystem, avoiding a peak of two large binaries on overlay.
 mkdir -p /etc/embybond
 chmod 700 /etc/embybond
 if [ -f /usr/bin/embybond ]; then
-	cp -p /usr/bin/embybond /usr/bin/embybond.bak
+	cp -p /usr/bin/embybond /tmp/embybond.bin.bak
+	rm -f /usr/bin/embybond.bak
 fi
 cp "$DIR/embybond" /usr/bin/embybond.new
 chmod 755 /usr/bin/embybond.new
@@ -38,39 +42,67 @@ mv /usr/bin/embybond.new /usr/bin/embybond
 if [ ! -f "$CONF" ]; then
 	cp "$DIR/config.json" "$CONF"
 	chmod 600 "$CONF"
-	echo "installed $CONF (review origin/media_hosts before production use)"
+	echo "installed $CONF (configure it in the web panel or edit it before production use)"
 else
 	echo "kept existing $CONF"
 fi
 
-# 4. Generate dedicated Xray Reality split config from PassWall UCI nodes.
+# 4. Optional CLI generation for VLESS Reality pairs. Other protocols are
+#    configured from the web panel, which reads PassWall UCI directly.
 if [ -n "$NODE_A" ] && [ -n "$NODE_B" ]; then
-	tmp="$XCONF.test.json"
-	sh "$DIR/gen-xray-split.sh" "$NODE_A" "$NODE_B" > "$tmp"
-	chmod 600 "$tmp"
-	if ! /usr/bin/xray run -test -c "$tmp" >/dev/null 2>&1; then
-		rm -f "$tmp"
-		echo "xray config validation failed" >&2
-		exit 1
+	if [ -x /usr/bin/xray ]; then
+		tmp="$XCONF.test.json"
+		if sh "$DIR/gen-xray-split.sh" "$NODE_A" "$NODE_B" > "$tmp" 2>/dev/null && /usr/bin/xray run -test -c "$tmp" >/dev/null 2>&1; then
+			chmod 600 "$tmp"
+			mv "$tmp" "$XCONF"
+			echo xray > "$ENGINE"
+			echo "generated $XCONF from PassWall nodes"
+		else
+			rm -f "$tmp"
+			echo "CLI generation skipped (use the web panel for Hysteria2/TUIC or check node IDs)" >&2
+		fi
 	fi
-	mv "$tmp" "$XCONF"
-	echo "generated $XCONF from PassWall nodes"
-elif [ ! -s "$XCONF" ]; then
-	echo "no $XCONF and no node IDs supplied" >&2
-	exit 1
 fi
+if [ ! -s "$ENGINE" ]; then
+	if [ -s "$XCONF" ]; then
+		echo xray > "$ENGINE"
+	elif [ ! -s "$SBOXCONF" ]; then
+		echo "no exit config yet; open the web panel to choose two lines" >&2
+	fi
+fi
+chmod 600 "$ENGINE" 2>/dev/null || true
+chmod 600 "$XCONF" "$SBOXCONF" 2>/dev/null || true
 
-# 5. Install procd services and enable at boot.
-cp "$DIR/embybond-xray.init" /etc/init.d/embybond-xray
+# 5. Install procd services and enable at boot. The old embybond-xray service is
+#    retired in favour of the protocol-aware embybond-exits service.
+cp "$DIR/embybond-exits.init" /etc/init.d/embybond-exits
+cp "$DIR/embybond-admin.init" /etc/init.d/embybond-admin
 cp "$DIR/embybond.init" /etc/init.d/embybond
-chmod 755 /etc/init.d/embybond-xray /etc/init.d/embybond
-/etc/init.d/embybond-xray enable
+chmod 755 /etc/init.d/embybond-exits /etc/init.d/embybond-admin /etc/init.d/embybond
+if [ -x /etc/init.d/embybond-xray ]; then
+	/etc/init.d/embybond-xray disable 2>/dev/null || true
+fi
+if [ -x /etc/init.d/embybond-singbox ]; then
+	/etc/init.d/embybond-singbox disable 2>/dev/null || true
+fi
+/etc/init.d/embybond-exits enable
+/etc/init.d/embybond-admin enable
 /etc/init.d/embybond enable
-/etc/init.d/embybond-xray start
+/etc/init.d/embybond-exits start
 sleep 1
 /etc/init.d/embybond start
 sleep 2
+/etc/init.d/embybond-admin start
+sleep 1
 
+LAN_IP="$(uci -q get network.lan.ipaddr 2>/dev/null | cut -d/ -f1)"
+[ -n "$LAN_IP" ] || LAN_IP='<router-LAN-IP>'
 ps w | grep -q '[e]mbybond --config /etc/embybond/config.json' && echo "embybond: running" || echo "embybond: NOT running (check logread -e embybond)"
-ps w | grep -q '[x]ray run -c /etc/embybond/xray-split.json' && echo "embybond-xray: running" || echo "embybond-xray: NOT running (check logread -e embybond-xray)"
-echo "done. LAN URL: http://<router-LAN-IP>:8098 (check listen in $CONF)"
+if ps w | grep -Eq '[x]ray run -c /etc/embybond/xray-split.json|[s]ing-box run -c /etc/embybond/singbox-split.json'; then
+	echo "embybond-exits: running"
+else
+	echo "embybond-exits: NOT running (check logread -e embybond-exits)"
+fi
+ps w | grep -q '[e]mbybond --admin' && echo "embybond-admin: running" || echo "embybond-admin: NOT running (check logread -e embybond-admin)"
+echo "LAN Emby URL: http://$LAN_IP:<listen-port> (check $CONF)"
+echo "Admin panel:  http://$LAN_IP:8099/"
