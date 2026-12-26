@@ -1,0 +1,53 @@
+name: Apply v0.3.4 update
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/apply-v0.3.4.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Apply update tarball
+        run: |
+          set -euo pipefail
+          curl -fsSL -o /tmp/update.tar.gz "https://aka.doubaocdn.com/s/6rrL8dQGMa"
+          tmpdir="$(mktemp -d)"
+          tar -xzf /tmp/update.tar.gz -C "$tmpdir"
+          files=(
+            internal/admin/auth.go
+            internal/admin/admin.go
+            internal/admin/server.go
+            internal/admin/web/index.html
+            cmd/embybond/main.go
+            internal/admin/p0_p1_test.go
+            internal/version/version.go
+            scripts/install-openwrt.sh
+            scripts/install-oneclick.sh
+            README.md
+            TEST_REPORT.md
+            RELEASE_NOTES_v0.3.4.md
+          )
+          for f in "${files[@]}"; do
+            mkdir -p "$(dirname "$f")"
+            cp "$tmpdir/$f" "$f"
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "${files[@]}"
+          if git diff --cached --quiet; then
+            echo "no changes"
+            exit 0
+          fi
+          git commit -m "Release v0.3.4: browser admin setup with recovery question and CLI reset"
+          git push origin HEAD:main
