@@ -26,8 +26,8 @@ jobs:
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git rm .github/workflows/apply-v031.yml
           git add -A
           git status --short
+          git diff --cached --stat
           git commit -m "Release v0.3.1: P0/P1 fixes, sampled entity validation, docs"
           git push origin HEAD:main
