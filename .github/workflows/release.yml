@@ -128,3 +128,4 @@ jobs:
             gh release create "$TAG" --title "EmbyBond $TAG" "${NOTES_ARGS[@]}"
           fi
           gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber
+# retry marker
