@@ -1,6 +1,8 @@
 name: sync-v057
 on:
-  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/sync-v057.yml'
 permissions:
   contents: write
 jobs:
