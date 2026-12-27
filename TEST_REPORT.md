@@ -330,3 +330,51 @@ http://<你的路由器局域网IP>:8098/__embybond/status
 - 源站无强 ETag 时依赖 `sampled` 首/中/尾采样一致性，仍无法发现播放期间源文件被原位替换；追求强一致性应使用提供强 ETag/Last-Modified 的源站与 `strict`。
 - overlay 仅剩约 5.8 MB，后续继续增加大体积文件需先清理旧基线；`/root/embybond-rollback-v0.3.3` 与更早的 `/root/embybond-rollback` 未删除，待确认 v0.4.0 长期稳定后再决定是否清理。
 > 本文所有数据均为特定测试环境下的实测结果，网络状况、服务器负载和客户端行为都会影响最终体验，不构成长期速度保证或服务等级承诺。
+
+## 十四、v0.5.0 Demand-Aware Bonding 验证（2026-12-27）
+
+### 14.1 根因确认与修复
+
+- 生产环境 Emby `PlaybackInfo` 与 `GET /Users/{uid}/Items/{itemId}` 返回 `Content-Encoding: gzip`。v0.4.0 直接对压缩字节执行 JSON 解析失败，导致媒体码率一直为 `unknown`，智能模式使用固定兜底目标 60 Mbps；该媒体 API 的 `Bitrate=null`、`Size=0`，只有 `RunTimeTicks=27690000000`（2769 秒）。固定 60 Mbps 与实际码率严重不符，导致 P1 单独可满足时仍长时间开启多路。
+- v0.5.0 增加 gzip/deflate 解码与安全限制，捕获 PlaybackInfo（POST/GET）与单片详情；当 API 无码率/大小时，用真实媒体 `Content-Range` 完整长度 3,407,920,107 字节 + Emby 时长 2769 秒计算得到 **9.85 Mbps**（`http-range-duration`，high 可信度），balanced×1.5 动态目标 **14.77 Mbps**。
+- 测试环境：Redmi AX6S（MT7622 双核 Cortex-A53，ARM64，244,280 kB 可识别内存，OpenWrt 23.05 分支），生产 4 路真实节点配置；先在 192.168.3.1:18098 启动 v0.5.0 临时验证实例，再替换生产 `/usr/bin/embybond` 并重启 `embybond` 与 `embybond-admin`。测试使用真实线路与真实 Emby 媒体请求，未修改节点或 PassWall 配置。
+
+### 14.2 真实播放实测（v0.5.0）
+
+1. **生产根因媒体（API 无码率/无大小，MP4，2769 秒）**
+   - 诊断：PlaybackInfo 原始 592 B → gzip 解码 976 B，解析 1 个媒体源，含时长但无码率/大小；映射 `profile-matched`；媒体 Range 响应 206，`Content-Range: bytes 0-1048575/3407920107`。
+   - 临时验证实例（36 秒读取，未限速）：读取 143,196,160 字节，客户端平均 **31.72 Mbps**；全程 `bitrate_source=http-range-duration`、`bitrate_mbps=9.85`、`target_mbps=14.77`、`target_mandatory=true`；自约 6.4 秒起 `target_met=true`，P1 有效吞吐约 32–36 Mbps，**P2/P3/P4 始终 `standby`、0 字节交付**。起播 4.2 秒内曾短暂 `supply_state=shortage/upgrade_state=waiting`，未达到等待窗口即恢复，未错误升档。
+   - 正式升级到生产端口后（18 秒回归）：读取 63,504,384 字节（60.6 MiB），客户端平均 **27.58 Mbps**；目标 14.77 Mbps，P1 有效约 28–37.7 Mbps，P2～P4 待命；`version=0.5.0`，健康检查 `ok`。
+   - 对比 v0.4.0 基线：同一媒体 v0.4.0 为 `bitrate_source=unknown`、`target=60 Mbps（config-fallback）`、P1～P4 全部 `working`、`in_flight=4`；v0.5.0 将目标修正为 14.77 Mbps 且仅 P1 工作。这是相同真实媒体、相同 4 路节点池、同类探测读取下的调度行为对比。
+
+2. **客户端限速反压（真实 6.16 Mbps 读取，慢于媒体 9.85 Mbps）**
+   - 25 秒读取 19,202,048 字节，客户端平均 **6.16 Mbps**；
+   - 约 6.3 秒起稳定识别 `demand_state=backpressure`、`backpressure_ratio=1`、`supply_state=no_demand`、`target_met=true`；
+   - 全程 P1 为唯一工作线路，P2～P4 `standby` 且交付 0 字节，验证反压/停读不乱开线路。
+
+3. **API 自带码率媒体（API 码率 7,329,406 bps）**
+   - 32 秒读取 122,748,928 字节，客户端平均 **29.86 Mbps**；`bitrate_source=emby-api`、`bitrate_mbps=7.33`、`target_mbps=10.99`；仅 P1 工作，P2～P4 待命。
+
+### 14.3 资源占用与回滚
+
+- 升级后刚启动：主进程 RSS 7,228 kB，管理进程 6,476 kB，系统 `MemFree` 约 65 MB。
+- 18 秒生产会话结束后：主进程 RSS 24,480 kB（`rss_kb=24604`），管理进程 7,340 kB，线程 8/7，goroutine 14，系统可用内存约 50 MB，无 OOM、服务健康。
+- 临时验证实例（含 36 秒与 25 秒会话）结束后 RSS 约 29.9 MB；清理临时实例后系统可用内存恢复约 63 MB。
+- 升级前已在路由器保存 v0.4.0 基线：`/root/embybond-rollback-v0.4.0/embybond`（SHA-256 `9985011ee9a645ddc0d011a845f78c62e4c0a0f948e7313d8fc17f5d0dfdfe6a`，与升级前 `/usr/bin/embybond` 一致）、`etc-embybond.tar.gz` 与 `rollback.sh`。未实际执行回滚，以免破坏已验证的 v0.5.0 生产状态。
+
+### 14.4 自动化与 UI 验证
+
+- `gofmt -l internal cmd` 无输出；`go vet ./...` 无输出。
+- `go test ./... -count=1` 全部通过：`internal/admin`、`internal/config`、`internal/passwall`、`internal/proxy`（proxy 约 42.8 秒）。
+- 关键测试重复 3 轮通过：`TestAdaptive|TestGzipPlaybackInfo|TestConsumptionEstimator`（proxy 约 17.6 秒）。
+- 新增/加强测试：`TestDecodeJSONBodyGzipAndLimits`、`TestItemDetailIDPreservesCaseAndExcludesCollections`、`TestConsumptionEstimatorRateSeekPauseAndBufferGuard`、`TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff`、`TestAdaptiveUnknownReferenceGrowsGateWhenStillShort`、`TestAdaptiveDrainProbeFailureRestoresLowPriority`、`TestAdaptiveNonDemandReleasesLowerPriorityAfterGrace`、`TestGzipPlaybackInfoCaptureRangeTargetEndToEnd`、`TestGzipPlaybackInfoGetCaptureAndProfileLifecycle`。
+- 管理页使用无头 Chrome 实际加载：先验证首次设置页无运行时异常；再用模拟多会话状态验证“会话 1/2 与 2/2”、媒体码率来源/可信度、动态目标/初始参考、三类速率口径、活动线路、验证/退线状态、媒体识别诊断卡片与待命线路均正常渲染，无 JS 异常（仅 favicon 404）；未知码率反压场景不再显示“目标未达成”告警。
+- 升级后生产管理面板 `http://192.168.3.1:8099/` 返回 200（57,262 字节），`/api/session` 返回 `configured=true, authenticated=false, recovery_available=true`，原有管理员密码/密保未重置。
+
+### 14.5 本轮未执行项
+
+- 未在 VisInk 电视端人工执行暂停/恢复、倍速、拖动、自动跳过片头片尾操作；这些行为由消耗学习与调度自动化测试覆盖，真实路由器验证使用播放探测客户端。
+- 未知码率（`bitrate_source=unknown` 且无 Range 总长）真实播放路径未在路由器实机单独复现；由单元/端到端自动化测试覆盖。
+- 未做 4 小时以上长时间播放与多会话同时播放实机长测；未在 amd64/armv7/mipsle 硬件实机运行。
+- 未实际执行路由器 v0.4.0 回滚脚本（快照哈希已验证）。
+> 本文所有数据均为特定测试环境下的实测结果，网络状况、服务器负载和客户端行为都会影响最终体验，不构成长期速度保证或服务等级承诺。

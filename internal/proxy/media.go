@@ -154,7 +154,20 @@ func (s *Server) acquireBuffer(ctx context.Context, n int64, sess *sessionRun) (
 	if s.bufLimit < n {
 		s.bufLimit = n
 	}
-	for !s.takeBudgetLocked(n) {
+	for {
+		// Check both the global budget and this session's window cap atomically
+		// under bufMu. Waiting workers therefore never hold an upstream exit slot
+		// or an in-flight counter while the client is backpressured.
+		if s.bufUsed+n <= s.bufLimit && (sess == nil || sess.tryAddBuffered(n)) {
+			s.bufUsed += n
+			if s.bufUsed > s.bufPeak {
+				s.bufPeak = s.bufUsed
+			}
+			s.bufMu.Unlock()
+			ptr := s.getBuf(n)
+			mb := &mediaBuffer{ptr: ptr, data: (*ptr)[:n], size: n, srv: s, sess: sess}
+			return mb, nil
+		}
 		wake := s.bufWake
 		s.bufMu.Unlock()
 		select {
@@ -164,32 +177,26 @@ func (s *Server) acquireBuffer(ctx context.Context, n int64, sess *sessionRun) (
 		}
 		s.bufMu.Lock()
 	}
-	s.bufMu.Unlock()
-	ptr := s.getBuf(n)
-	mb := &mediaBuffer{ptr: ptr, data: (*ptr)[:n], size: n, srv: s, sess: sess}
-	if sess != nil {
-		sess.addBuffered(n)
-	}
-	return mb, nil
 }
 
 // tryAcquireBuffer is the non-blocking variant used to decide whether a hedged
-// request fits inside the remaining budget.
+// request fits inside both budgets.
 func (s *Server) tryAcquireBuffer(n int64, sess *sessionRun) *mediaBuffer {
 	if n <= 0 {
 		n = 1
 	}
 	s.bufMu.Lock()
-	if !s.takeBudgetLocked(n) {
+	if s.bufUsed+n > s.bufLimit || (sess != nil && !sess.tryAddBuffered(n)) {
 		s.bufMu.Unlock()
 		return nil
+	}
+	s.bufUsed += n
+	if s.bufUsed > s.bufPeak {
+		s.bufPeak = s.bufUsed
 	}
 	s.bufMu.Unlock()
 	ptr := s.getBuf(n)
 	mb := &mediaBuffer{ptr: ptr, data: (*ptr)[:n], size: n, srv: s, sess: sess}
-	if sess != nil {
-		sess.addBuffered(n)
-	}
 	return mb
 }
 
@@ -770,7 +777,7 @@ func (s *Server) recordDiscarded(tr *chunkTry, sess *sessionRun, cStart, cEnd in
 // canceled and its buffer released. Losing/canceled upstream bytes are still
 // accounted as redundant traffic, not as an upstream failure.
 func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMeta, active []*Exit, owner *Exit,
-	cStart, cEnd int64, expected int, clientHdr http.Header, sess *sessionRun, delay time.Duration) (winner *chunkTry, failed []*chunkTry, discarded []*chunkTry) {
+	cStart, cEnd int64, expected int, clientHdr http.Header, sess *sessionRun, delay time.Duration, primaryBuf *mediaBuffer) (winner *chunkTry, failed []*chunkTry, discarded []*chunkTry) {
 
 	raceCtx, raceCancel := context.WithCancel(ctx)
 	defer raceCancel()
@@ -792,7 +799,11 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 
 	primCh := make(chan *chunkTry, 1)
 	go func() {
-		mb, err := s.acquireBuffer(raceCtx, int64(expected), sess)
+		mb := primaryBuf
+		var err error
+		if mb == nil {
+			mb, err = s.acquireBuffer(raceCtx, int64(expected), sess)
+		}
 		launch(owner, mb, err, primCh)
 	}()
 
@@ -929,14 +940,18 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 // on the other healthy exit when the preferred one fails. Ownership of the
 // returned buffer transfers to the caller via chunkResult.buf.
 func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sched *adaptiveScheduler, owner *Exit,
-	idx int64, cStart, cEnd int64, expected int, sess *sessionRun, clientHdr http.Header, sid string) *chunkResult {
+	idx int64, cStart, cEnd int64, expected int, sess *sessionRun, clientHdr http.Header, sid string, initialBuf *mediaBuffer) *chunkResult {
 
 	res := &chunkResult{idx: idx, start: cStart, end: cEnd, owner: owner.Name, firstStarted: time.Now()}
 	const maxAttempts = 4
 	hedgeDelay := s.cfg.HedgeDelay()
 	current := owner
+	pendingBuf := initialBuf
 	for attempt := 1; attempt <= maxAttempts; {
 		if ctx.Err() != nil {
+			if pendingBuf != nil {
+				pendingBuf.release()
+			}
 			res.err = ctx.Err()
 			return res
 		}
@@ -948,13 +963,19 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sc
 			activeNow = []*Exit{current}
 		}
 		if attempt == 1 && hedgeDelay > 0 && len(activeNow) >= 2 {
-			tr, extraFailed, extraDiscarded = s.raceFirstAttempt(ctx, m, meta, activeNow, current, cStart, cEnd, expected, clientHdr, sess, hedgeDelay)
+			tr, extraFailed, extraDiscarded = s.raceFirstAttempt(ctx, m, meta, activeNow, current, cStart, cEnd, expected, clientHdr, sess, hedgeDelay, pendingBuf)
+			pendingBuf = nil
 			tries += len(extraFailed) + len(extraDiscarded)
 		} else {
-			mb, aerr := s.acquireBuffer(ctx, int64(expected), sess)
-			if aerr != nil {
-				res.err = aerr
-				return res
+			mb := pendingBuf
+			pendingBuf = nil
+			if mb == nil {
+				var aerr error
+				mb, aerr = s.acquireBuffer(ctx, int64(expected), sess)
+				if aerr != nil {
+					res.err = aerr
+					return res
+				}
 			}
 			tr = s.tryChunk(ctx, m, meta, current, cStart, cEnd, expected, clientHdr, mb)
 		}
@@ -1084,9 +1105,11 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	sess := newSessionRun(sid, "aggregate", compactRange(rangeHdr), started, exitNames(active), chunkSize, true)
 	sess.setMeta(meta.total, totalLen)
 	sess.setTotalChunks(int(totalChunks))
+	sess.setBufferCap(s.cfg.WindowBytes())
 	sess.onDelivered = s.noteTraffic
 	s.registerSession(sess)
 	sched := newScheduler(s, sess, m, active, hint, remoteIP(r.RemoteAddr))
+	sched.setRangeTotal(meta.total)
 	finished := false
 	stopAll := func() {
 		sched.stop()
@@ -1124,12 +1147,22 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 					cEnd = rangeEnd
 				}
 				expected := int(cEnd - cStart + 1)
-				owner, cerr := sched.chooseExit(ctx, expected)
-				if cerr != nil {
+				// Reserve buffered memory BEFORE choosing an exit. While the
+				// window is full because the client is not consuming, workers
+				// wait here without occupying an exit concurrency slot or
+				// inflating in_flight counters.
+				mb, berr := s.acquireBuffer(ctx, int64(expected), sess)
+				if berr != nil {
 					<-slots
 					return
 				}
-				res := s.fetchChunk(ctx, m, meta, sched, owner, idx, cStart, cEnd, expected, sess, clientHdr, sid)
+				owner, cerr := sched.chooseExit(ctx, expected)
+				if cerr != nil {
+					mb.release()
+					<-slots
+					return
+				}
+				res := s.fetchChunk(ctx, m, meta, sched, owner, idx, cStart, cEnd, expected, sess, clientHdr, sid, mb)
 				sched.doneExit(owner)
 				slotChs[idx%int64(maxSlots)] <- res
 			}
@@ -1158,10 +1191,16 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	defer tick.Stop()
 	for ; nextWrite < totalChunks; nextWrite++ {
 		var res *chunkResult
+		// Record the in-progress ordered wait from the very first chunk too:
+		// two upstream responses can arrive out of order and leave the head
+		// chunk pending before response headers are sent. The scheduler's start
+		// window still prevents premature upgrades on a normal fast startup.
+		sess.beginHeadWait()
 		for res == nil {
 			select {
 			case res = <-slotChs[nextWrite%int64(maxSlots)]:
 				<-slots
+				sess.endHeadWait(40 * time.Millisecond)
 			case <-tick.C:
 				sched.evaluate(time.Now())
 			case <-ctx.Done():

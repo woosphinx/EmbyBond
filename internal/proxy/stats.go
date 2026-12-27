@@ -96,18 +96,23 @@ type exitTrace struct {
 
 // SessionSummary is the public, sanitized snapshot of one media request.
 type SessionSummary struct {
-	ID                  string                `json:"id"`
-	StartedAt           string                `json:"started_at"`
-	DurationMS          int64                 `json:"duration_ms"`
-	Active              bool                  `json:"active,omitempty"`
-	Status              string                `json:"status,omitempty"`
-	Mode                string                `json:"mode"`
-	Range               string                `json:"range"`
-	DeliveredRange      string                `json:"delivered_range,omitempty"`
-	Total               int64                 `json:"total,omitempty"`
-	RequestedBytes      int64                 `json:"requested_bytes,omitempty"`
-	DeliveredBytes      int64                 `json:"delivered_bytes"`
-	DeliveredMbps       float64               `json:"delivered_mbps"`
+	ID             string `json:"id"`
+	StartedAt      string `json:"started_at"`
+	DurationMS     int64  `json:"duration_ms"`
+	Active         bool   `json:"active,omitempty"`
+	Status         string `json:"status,omitempty"`
+	Mode           string `json:"mode"`
+	Range          string `json:"range"`
+	DeliveredRange string `json:"delivered_range,omitempty"`
+	Total          int64  `json:"total,omitempty"`
+	RequestedBytes int64  `json:"requested_bytes,omitempty"`
+	DeliveredBytes int64  `json:"delivered_bytes"`
+	// DeliveredMbps is a legacy cumulative average (delivered bytes / session
+	// wall duration). It is NOT used for adaptive decisions.
+	DeliveredMbps float64 `json:"delivered_mbps"`
+	// DeliveredRecentMbps is the actual ordered client delivery rate over the
+	// recent 5-second window (includes client backpressure pauses).
+	DeliveredRecentMbps float64               `json:"delivered_recent_mbps"`
 	UpstreamBytes       int64                 `json:"upstream_bytes,omitempty"`
 	RedundantBytes      int64                 `json:"redundant_bytes,omitempty"`
 	HedgeBytes          int64                 `json:"hedge_bytes,omitempty"`
@@ -147,38 +152,51 @@ type ChunkRecord struct {
 type sessionRun struct {
 	mu sync.Mutex
 
-	id             string
-	started        time.Time
-	status         string
-	mode           string
-	rangeHdr       string
-	deliveredRange string
-	total          int64
-	requested      int64
-	delivered      int64
-	ttfb           time.Duration
-	firstByteAt    time.Time
-	exits          map[string]*exitTrace
-	exitNames      []string
-	chunksTotal    int
-	chunksOK       int
-	chunksFailed   int
-	retries        int
-	chunkSize      int64
-	peakBuffered   int64
-	buffered       int64
-	errorBytes     int64
-	upstreamExtra  int64
-	chunkLog       []ChunkRecord
-	recordChunks   bool
-	adaptive       *AdaptiveReport
-	onDelivered    func(exitName string, n int64)
+	id               string
+	started          time.Time
+	status           string
+	mode             string
+	rangeHdr         string
+	deliveredRange   string
+	total            int64
+	requested        int64
+	delivered        int64
+	ttfb             time.Duration
+	firstByteAt      time.Time
+	exits            map[string]*exitTrace
+	exitNames        []string
+	chunksTotal      int
+	chunksOK         int
+	chunksFailed     int
+	retries          int
+	chunkSize        int64
+	peakBuffered     int64
+	buffered         int64
+	errorBytes       int64
+	upstreamExtra    int64
+	chunkLog         []ChunkRecord
+	recordChunks     bool
+	adaptive         *AdaptiveReport
+	onDelivered      func(exitName string, n int64)
+	deliveredSamples []deliveredSample
+	// bufferCap bounds this session's buffered bytes to window_mb when >0.
+	bufferCap int64
 
 	// writerBusyNano is non-zero while the downstream ResponseWriter.Write is
 	// blocked/in progress; a long duration is client backpressure, not upstream
 	// bandwidth shortage.
 	writerBusyNano      atomic.Int64
 	writeBusyTotalNanos atomic.Int64
+	// headWaitNanos accumulates ordered-delivery wait for the next chunk after
+	// response headers/first chunk were sent (excludes startup).
+	headWaitNanos atomic.Int64
+	// headWaitStart is the UnixNano timestamp of an in-progress ordered wait.
+	headWaitStart atomic.Int64
+}
+
+type deliveredSample struct {
+	at    time.Time
+	bytes int64
 }
 
 func newSessionRun(id, mode, rangeHdr string, started time.Time, exits []string, chunkSize int64, recordChunks bool) *sessionRun {
@@ -286,7 +304,13 @@ func overlapMS(ivs [][]interval) int64 {
 	if total < 0 {
 		return 0
 	}
-	return total.Milliseconds()
+	ms := total.Milliseconds()
+	if total > 0 && ms == 0 {
+		// Preserve the fact that two exits overlapped even when their interval
+		// is shorter than one millisecond on localhost.
+		ms = 1
+	}
+	return ms
 }
 
 func (s *sessionRun) snapshot() SessionSummary {
@@ -316,6 +340,7 @@ func (s *sessionRun) snapshotLocked() SessionSummary {
 	}
 	if s.delivered > 0 && dur > 0 {
 		ss.DeliveredMbps = float64(s.delivered*8) / dur.Seconds() / 1e6
+		ss.DeliveredRecentMbps = round1(s.recentDeliveredMbpsLocked(end, deliveredWindow))
 	}
 	exits := map[string]*exitTrace{}
 	var lists [][]interval

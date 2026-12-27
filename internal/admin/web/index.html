@@ -255,8 +255,9 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
             <input id="safetyFactor" type="number" min="1" max="3" step="0.05" placeholder="1.5">
           </div>
           <div class="field">
-            <label for="fallbackBitrate">未知码率兜底（Mbps）</label>
+            <label for="fallbackBitrate">未知码率初始参考（Mbps）</label>
             <input id="fallbackBitrate" type="number" min="1" max="500" step="1" placeholder="80">
+            <span class="hint">仅用于未知码率时的初始估算；不会强制拉满，也不等于真实码率。</span>
           </div>
           <div class="field">
             <label for="maxTarget">目标上限（Mbps，0=不限）</label>
@@ -283,7 +284,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
             <div class="field"><label for="recoveryObserve">高优先级恢复观察</label><input id="recoveryObserve" type="number" min="10000" max="120000" step="500" placeholder="18000"></div>
             <div class="field"><label for="cooldown">失败线路冷却</label><input id="cooldown" type="number" min="1000" max="120000" step="1000" placeholder="20000"></div>
           </div>
-          <span class="hint">P1 满足目标时不会启用 P2；只有缺口持续超过“升级等待”才逐级启用下一路；P1 恢复并稳定超过“恢复观察”后，低优先级线路退出并进入“失败线路冷却”同等冷却观察期后仍可按优先级回归。</span>
+          <span class="hint">P1 满足目标时不会启用 P2；缺口持续超过“升级等待”才逐级启用并验证收益；高优先级恢复并满足目标后，低优先级线路经过“高优先级恢复观察”退线观察后退出（不再进入失败冷却）。</span>
         </details>
       </div>
 
@@ -331,8 +332,14 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
 
       <div class="card">
         <h2><span class="num">◎</span> 当前 / 最近播放会话</h2>
-        <div id="sessionBox"><span class="hint">暂无会话记录。正常播放后这里会显示目标码率、需求状态和各线路实际贡献。</span></div>
-        <p class="hint" style="margin-top:10px">判断聚合是否生效：智能模式下看“实际码率 / 目标带宽 / 达成”，以及各线路状态（working 表示正在工作）与实际有效带宽；只有目标未满足时低优先级线路才会加入。不要仅以“能播放”判断带宽叠加成功。</p>
+        <div id="sessionBox"><span class="hint">暂无会话记录。正常播放后这里会显示媒体码率与来源、动态目标、实际有序交付、各线路上游速率和调度原因。</span></div>
+        <p class="hint" style="margin-top:10px">判断聚合是否生效：看“媒体码率/来源”“动态目标”“实际有序交付（近 3 秒）”与“上游线路合计”；线路标记“工作中/验证中”才表示参与拉流。只有确实出现带宽缺口且加入后验证有收益，低优先级线路才会保留；不要仅以“能播放”判断带宽叠加成功。</p>
+      </div>
+
+      <div class="card">
+        <h2><span class="num">⌕</span> 媒体码率识别诊断</h2>
+        <div id="mediaDiagBox"><span class="hint">暂无媒体 API 捕获记录。</span></div>
+        <p class="hint" style="margin-top:8px">PlaybackInfo 与单片详情响应即使经过 gzip 压缩也会被解码用于识别；此处只保留计数和最近一次捕获概况，不记录账号、令牌或媒体 URL。</p>
       </div>
 
       <div class="card">
@@ -412,18 +419,34 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
   function targetLabel(t){
     return ({moderate:'稳健', balanced:'均衡', fast:'极速', custom:'自定义'})[t] || t || '—';
   }
-  function stateLabel(s){
-    return ({working:'工作中', standby:'待命', disabled:'已停用', cooldown:'冷却中'})[s] || s || '—';
-  }
   function demandLabel(d){
-    return ({demand:'正常有下载需求', backpressure:'客户端反压（缓存充足）', paused:'播放已暂停', local_resource:'路由器本地资源受限'})[d] || d || '—';
+    return ({demand:'正常有下载需求', backpressure:'客户端反压（缓存充足）', paused:'播放已暂停', cached:'缓存充足 / 播放器暂不下载', local_resource:'路由器本地资源受限', startup:'起播观察窗口内'})[d] || d || '—';
+  }
+  function supplyLabel(s){
+    return ({sufficient:'供给充足', shortage:'带宽不足', observing:'观察中', no_demand:'暂无下载需求', local_limited:'本地资源受限'})[s] || s || '—';
+  }
+  function stateLabel(s){
+    return ({working:'工作中', standby:'待命', disabled:'已停用', cooldown:'冷却中', validating:'验证中', draining:'退线观察中', failed:'失败'})[s] || s || '—';
+  }
+  function bitrateSourceLabel(s){
+    return ({'emby-api':'Emby API 码率', 'file-size-duration':'文件大小/时长估算', 'http-range-duration':'HTTP Range 总长/时长估算', 'media-metadata':'媒体轨道元数据', 'observed-consumption':'实际播放消耗估算', 'unknown':'未知'})[s] || s || '—';
+  }
+  function targetSourceLabel(s){
+    return ({'bitrate-aware':'码率感知目标', 'adaptive-reference':'未知码率初始参考（非强制）', 'adaptive-learned':'已学习消耗目标', 'fixed':'固定目标', 'legacy':'传统模式'})[s] || s || '—';
+  }
+  function confidenceLabel(level){
+    return ({low:'低可信', medium:'中可信', high:'高可信'})[level] || level || '—';
+  }
+  function upgradeLabel(u){
+    return ({validating:'新增线路收益验证中', waiting:'等待缺口持续', 'validate-pass':'验证通过', 'validate-fail':'无收益已回退', drain_probe:'低优先级退线观察中', cooldown:'无收益升级冷却中', idle:'按需'})[u] || u || '—';
   }
   function stateBadge(s){
     let cls = 'warn';
-    if(s === 'working') cls = 'ok';
-    else if(s === 'cooldown') cls = 'bad';
+    if(s === 'working' || s === 'validating') cls = 'ok';
+    else if(s === 'cooldown' || s === 'failed') cls = 'bad';
     return `<span class="badge ${cls}">${esc(stateLabel(s))}</span>`;
   }
+  function pct(v){ return v == null || isNaN(v) ? '—' : (Number(v)*100).toFixed(0) + '%'; }
 
   function updateStatus(){
     if(!state) return;
@@ -448,6 +471,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     $('dotExits').className = 'dot ' + (state.services && state.services.exits ? 'ok' : 'bad');
     setText($('txtExits'), '专用线路 ' + (state.services && state.services.exits ? '运行中' : '未运行'));
     renderSession();
+    renderMediaDiagnostics();
     renderTraffic();
   }
 
@@ -460,9 +484,10 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
       let rows = ad.exits.map(e=>{
         const key = e.id || e.name || '';
         const bytes = delivered[key] != null ? delivered[key] : (delivered[e.name] != null ? delivered[e.name] : 0);
-        return `<tr><td>P${e.priority} ${esc(e.name || e.id || '')}</td><td>${stateBadge(e.state)}${e.active ? '<span class="badge ok">active</span>' : ''}</td><td>${e.gate_mbps ? fmtMbps(e.gate_mbps) : '不限'}</td><td>${fmtMbps(e.effective_mbps)}</td><td>${fmtBytes(bytes)}</td><td>${e.in_flight || 0}</td><td>${esc(e.reason || '')}</td></tr>`;
+        const st = e.active ? (ad.upgrade_state === 'validating' && e.name === ad.validation_exit ? 'validating' : 'working') : (e.state || 'standby');
+        return `<tr><td>P${e.priority} ${esc(e.name || e.id || '')}</td><td>${stateBadge(st)}</td><td>${e.gate_mbps ? fmtMbps(e.gate_mbps) : '不限'}</td><td>${fmtMbps(e.effective_mbps)}</td><td>${fmtBytes(bytes)}</td><td>${e.in_flight || 0}</td><td>${esc(e.reason || '')}</td></tr>`;
       }).join('');
-      return `<table class="sessions"><tr><th>线路</th><th>状态</th><th>配额门限</th><th>有效速率</th><th>本会话交付</th><th>在途</th><th>说明</th></tr>${rows}</table>`;
+      return `<table class="sessions"><tr><th>线路</th><th>状态</th><th>配额门限</th><th>上游实测速率</th><th>本会话交付</th><th>在途</th><th>调度说明</th></tr>${rows}</table>`;
     }
     const entries = Object.keys(delivered);
     if(entries.length){
@@ -472,29 +497,83 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     return '';
   }
 
-  function renderSession(){
-    const box = $('sessionBox');
-    const s = state && state.latest_session;
-    if(!s){ box.innerHTML = '<span class="hint">暂无会话记录。正常播放后这里会显示目标码率、需求状态和各线路实际贡献。</span>'; return; }
+  function renderOneSession(s, idx, activeCount){
     const ad = s.adaptive;
+    const title = activeCount > 1 ? `会话 ${idx + 1} / ${activeCount}` : '最近会话';
     let top = `<table class="sessions">
-      <tr><th>会话</th><td>${s.active ? '<span class="badge ok">进行中</span>' : esc(s.status || '—')}</td><th>模式</th><td>${esc(modeLabel(s.mode || ''))}</td></tr>
-      <tr><th>有效吞吐（交付客户端）</th><td>${fmtMbps(s.delivered_mbps)}</td><th>交付数据量</th><td>${fmtBytes(s.delivered_bytes)}</td></tr>
+      <tr><th>${activeCount > 1 ? title : '会话'}</th><td>${s.active ? '<span class="badge ok">进行中</span>' : esc(s.status || '—')}</td><th>模式</th><td>${esc(modeLabel(s.mode || ''))}</td></tr>
+      <tr><th>客户端有序交付（近 3 秒）</th><td>${fmtMbps(ad && ad.delivered_window_sec ? ad.delivered_mbps : s.delivered_recent_mbps)}</td><th>累计平均交付</th><td>${fmtMbps(s.delivered_mbps)} <span class="hint">含起播/等待/反压，仅供参考</span></td></tr>
+      <tr><th>交付数据量</th><td>${fmtBytes(s.delivered_bytes)}</td><th>上游拉取总量</th><td>${fmtBytes(s.upstream_bytes)}</td></tr>
       <tr><th>数据块</th><td>${s.chunks_ok || 0} 成功 / ${s.chunks_failed || 0} 失败</td><th>重试</th><td>${s.retries || 0}</td></tr>
     </table>`;
     let adaptiveHtml = '';
     if(ad){
-      const verdictCls = ad.target_met ? 'ok' : 'warn';
-      let verdict = ad.target_met ? '目标带宽已达成。' : '目标带宽尚未达成：' + (ad.reason || '等待调度评估');
+      const mandatory = ad.target_mandatory;
+      const noDemand = ['backpressure', 'paused', 'cached', 'startup', 'local_resource'].includes(ad.demand_state);
+      let verdict, verdictCls;
+      if (ad.target_met) {
+        verdict = '目标带宽已达成。'; verdictCls = 'ok';
+      } else if (mandatory) {
+        verdict = '目标带宽尚未达成：' + (ad.reason || '等待调度评估'); verdictCls = 'warn';
+      } else if (noDemand || ad.supply_state === 'sufficient') {
+        verdict = '未知码率自适应调度：' + (noDemand ? '当前没有持续下载需求，不据此增加线路。' : '当前供给充足，不据此增加线路。') + (ad.reason ? ' ' + ad.reason : '');
+        verdictCls = 'ok';
+      } else {
+        verdict = '未知码率自适应调度（参考目标非强制）：' + (ad.reason || '观察真实下载需求与持续供给缺口'); verdictCls = 'warn';
+      }
+      const conf = ad.bitrate_mbps ? `${confidenceLabel(ad.bitrate_confidence_level)}${ad.bitrate_confidence ? ' (' + (ad.bitrate_confidence*100).toFixed(0) + '%)' : ''}` : '—';
+      const activeLines = (ad.exits || []).filter(e=>e.active).length;
       adaptiveHtml = `<div class="alert ${verdictCls}" style="margin-top:10px"><b>${esc(demandLabel(ad.demand_state))}</b> · ${esc(verdict)}</div>
       <table class="sessions">
-        <tr><th>实际媒体码率</th><td>${fmtMbps(ad.bitrate_mbps)} <span class="hint">来源：${esc(ad.bitrate_source || '—')}${ad.media_source_kind ? ' · ' + esc(ad.media_source_kind) : ''}</span></td><th>目标带宽</th><td>${fmtMbps(ad.target_mbps)} <span class="hint">来源：${esc(ad.target_source || '—')}${ad.mode === 'smart' ? ' · ' + esc(targetLabel(state.proxy && state.proxy.target_mode)) : ''}</span></td></tr>
-        <tr><th>调度模式</th><td>${esc(modeLabel(ad.mode))}</td><th>达成状态</th><td>${ad.target_met ? '<span class="ok">已达成</span>' : '<span class="warn">未达成</span>'}</td></tr>
-        <tr><th>聚合有效速率</th><td>${fmtMbps(ad.effective_mbps)}</td><th>实际交付速率</th><td>${fmtMbps(ad.delivered_mbps)}</td></tr>
-        <tr><th>需求判定</th><td>${esc(demandLabel(ad.demand_state))}</td><th>本地资源受限</th><td>${ad.local_resource_limited ? '<span class="warn">是</span>' : '否'}</td></tr>
+        <tr><th>实际媒体码率</th><td>${ad.bitrate_mbps ? fmtMbps(ad.bitrate_mbps) : '未知'} <span class="hint">来源：${esc(bitrateSourceLabel(ad.bitrate_source))} · 可信度：${esc(conf)}</span></td><th>${mandatory ? '动态目标带宽' : '初始参考带宽'}</th><td>${fmtMbps(ad.target_mbps)} <span class="hint">来源：${esc(targetSourceLabel(ad.target_source))}${ad.playback_rate && ad.playback_rate !== 1 ? ' · 播放倍速 ' + esc(ad.playback_rate) + 'x' : ''}</span></td></tr>
+        <tr><th>客户端有序交付（近 3 秒）</th><td>${fmtMbps(ad.delivered_mbps)}</td><th>上游线路合计速率</th><td>${fmtMbps(ad.effective_mbps)} <span class="hint">各线路上游实测之和，不等于客户端实际交付</span></td></tr>
+        <tr><th>供给判定</th><td>${esc(supplyLabel(ad.supply_state))}</td><th>达成 / 需求判定</th><td>${ad.target_met ? '<span class="ok">已达成</span>' : (mandatory ? '<span class="warn">未达成</span>' : '<span class="hint">非强制参考</span>')} · ${esc(demandLabel(ad.demand_state))}</td></tr>
+        <tr><th>活动线路</th><td>${activeLines} / ${(ad.exits || []).length || '—'}</td><th>调度状态</th><td>${esc(upgradeLabel(ad.upgrade_state))}${ad.validation_exit ? ' · 验证线路 ' + esc(ad.validation_exit) : ''}</td></tr>
+        <tr><th>等队占比（队头等待）</th><td>${pct(ad.head_wait_ratio)}</td><th>反压占比 / 缓冲</th><td>${pct(ad.backpressure_ratio)} · ${fmtBytes(ad.buffered_bytes || 0)}</td></tr>
+        <tr><th>播放进度状态</th><td>${esc(ad.progress_state || '—')}</td><th>学习样本</th><td>${ad.learning_samples || 0} 个 · ${ad.learning_window_sec ? ad.learning_window_sec.toFixed(0) + ' 秒窗口' : '—'} ${ad.learning_note ? '<span class="hint">' + esc(ad.learning_note) + '</span>' : ''}</td></tr>
+        ${ad.range_total_bytes ? `<tr><th>媒体总长度</th><td>${fmtBytes(ad.range_total_bytes)}</td><th>本地资源受限</th><td>${ad.local_resource_limited ? '<span class="warn">是</span>' : '否'}</td></tr>` : `<tr><th>本地资源受限</th><td>${ad.local_resource_limited ? '<span class="warn">是</span>' : '否'}</td><th>模式</th><td>${esc(modeLabel(ad.mode))}</td></tr>`}
       </table>`;
     }
-    box.innerHTML = top + adaptiveHtml + exitDeliveredTable(s);
+    return top + adaptiveHtml + exitDeliveredTable(s);
+  }
+
+  function renderSession(){
+    const box = $('sessionBox');
+    const active = (state && state.active_sessions) || [];
+    if(active.length){
+      box.innerHTML = active.map((s,i)=>`<div style="margin-bottom:14px;padding-bottom:10px;${i < active.length-1 ? 'border-bottom:1px solid var(--line)' : ''}">${renderOneSession(s,i,active.length)}</div>`).join('');
+      return;
+    }
+    const s = state && state.latest_session;
+    if(!s){ box.innerHTML = '<span class="hint">暂无会话记录。正常播放后这里会显示媒体码率与来源、动态目标、实际有序交付、各线路上游速率和调度原因。</span>'; return; }
+    box.innerHTML = renderOneSession(s, 0, 0);
+  }
+
+  function renderMediaDiagnostics(){
+    const box = $('mediaDiagBox');
+    const d = state && state.media_diagnostics;
+    if(!d){ box.innerHTML = '<span class="hint">暂无媒体 API 捕获记录。</span>'; return; }
+    const cap = l => {
+      if(!l) return '—';
+      const bits = [];
+      if(l.encoding) bits.push(l.encoding);
+      if(l.status) bits.push('HTTP ' + l.status);
+      if(l.raw_bytes) bits.push('原始 ' + fmtBytes(l.raw_bytes));
+      if(l.decoded_bytes) bits.push('解码 ' + fmtBytes(l.decoded_bytes));
+      if(l.parsed_sources != null) bits.push('解析 ' + l.parsed_sources + ' 源');
+      if(l.had_bitrate) bits.push('含码率');
+      if(l.had_size) bits.push('含大小');
+      if(l.had_duration) bits.push('含时长');
+      if(l.error) bits.push('错误：' + l.error);
+      return bits.join(' · ') || '—';
+    };
+    box.innerHTML = `<table class="sessions">
+      <tr><th>PlaybackInfo</th><td>请求 ${d.playback_info_seen || 0} · 成功 ${d.playback_info_ok || 0} · gzip ${d.playback_info_gzip || 0} · 已解析 ${d.playback_info_parsed || 0} · 取消 ${d.playback_info_canceled || 0} · 错误 ${d.playback_info_error || 0}</td></tr>
+      <tr><th>最近 PlaybackInfo</th><td>${esc(cap(d.last_playback_info))}</td></tr>
+      <tr><th>单片详情（Items）</th><td>请求 ${d.item_info_seen || 0} · 成功 ${d.item_info_ok || 0} · gzip ${d.item_info_gzip || 0} · 已解析 ${d.item_info_parsed || 0} · 错误 ${d.item_info_error || 0}</td></tr>
+      <tr><th>最近单片详情</th><td>${esc(cap(d.last_item_info))}</td></tr>
+      <tr><th>缓存与关联</th><td>媒体资料 ${d.stored_profiles || 0} · 播放进度状态 ${d.stored_playback_states || 0} · 最近查找：${esc(d.last_lookup || '—')}</td></tr>
+    </table>`;
   }
 
   function renderTraffic(){

@@ -128,6 +128,8 @@ type Server struct {
 	sessSem  chan struct{}
 
 	profiles  *mediaProfileStore
+	diagMu    sync.Mutex
+	diag      mediaDiagState
 	traffic   *trafficStore
 	statsStop chan struct{}
 	closeOnce sync.Once
@@ -172,7 +174,7 @@ func NewServer(cfg *config.Config) (*Server, error) {
 				return true
 			}
 			switch ev.Kind {
-			case "probe", "media-route", "media-abort", "media-complete", "media-passthrough", "media-guard":
+			case "probe", "media-route", "media-abort", "media-complete", "media-passthrough", "media-guard", "profile-capture":
 				return true
 			}
 			return false
@@ -263,24 +265,34 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 			if rerr == nil {
 				out.Body = io.NopCloser(bytes.NewReader(raw))
 				out.ContentLength = int64(len(raw))
-				if strings.Contains(lp, "playbackinfo") {
-					var pr struct {
-						MediaSourceID string `json:"MediaSourceId"`
-						PlaySessionID string `json:"PlaySessionId"`
+				if strings.Contains(lp, "playbackinfo") && out.Body != nil && out.Body != http.NoBody {
+					if raw, rerr := io.ReadAll(io.LimitReader(out.Body, 1<<20)); rerr == nil {
+						out.Body = io.NopCloser(bytes.NewReader(raw))
+						out.ContentLength = int64(len(raw))
+						var pr struct {
+							MediaSourceID string `json:"MediaSourceId"`
+							PlaySessionID string `json:"PlaySessionId"`
+						}
+						if json.Unmarshal(raw, &pr) == nil {
+							info.mediaSourceReq = pr.MediaSourceID
+							info.playSessionReq = pr.PlaySessionID
+						}
 					}
-					if json.Unmarshal(raw, &pr) == nil {
-						info.mediaSourceReq = pr.MediaSourceID
-						info.playSessionReq = pr.PlaySessionID
+				}
+				if strings.Contains(lp, "/sessions/playing") {
+					raw, _ := io.ReadAll(io.LimitReader(out.Body, 1<<20))
+					if raw != nil {
+						out.Body = io.NopCloser(bytes.NewReader(raw))
+						out.ContentLength = int64(len(raw))
 					}
-				} else {
-					item, msid, psid, paused := parseProgressBody(raw)
-					if paused == nil && strings.Contains(lp, "stopped") {
+					u := parseProgressBody(raw)
+					if u.Paused == nil && strings.Contains(lp, "stopped") {
 						t := true
-						paused = &t
+						u.Paused = &t
 					}
-					s.profiles.updateProgress(info.clientIP, item, msid, psid, paused)
-					if psid != "" {
-						s.profiles.setPlaySession(info.clientIP, psid, msid, item)
+					s.profiles.updateProgress(info.clientIP, u)
+					if u.PlaySessionID != "" {
+						s.profiles.setPlaySession(info.clientIP, u.PlaySessionID, u.MediaSourceID, u.ItemID)
 					}
 				}
 			}
@@ -333,17 +345,23 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 		if info.rangeReq != "" {
 			ev.Range = compactRange(info.rangeReq)
 		}
-		if category(info.path) == "playback-info" && resp.StatusCode == http.StatusOK && resp.Body != nil {
-			body, replacement := replaceResponseBody(resp.Body, 2<<20)
+		if category(info.path) == "playback-info" && (strings.EqualFold(info.method, http.MethodPost) || strings.EqualFold(info.method, http.MethodGet)) {
+			if resp.StatusCode == http.StatusOK && resp.Body != nil {
+				body, replacement := replaceResponseBody(resp.Body, 2<<20)
+				resp.Body = replacement
+				if body != nil {
+					s.capturePlaybackInfoResponse(resp, info, body)
+				}
+			} else {
+				s.diagPI(resp.StatusCode, 0, "", 0, 0, fmt.Sprintf("http %d", resp.StatusCode), false, false, false)
+			}
+		}
+		if itemID := itemDetailID(info.path); itemID != "" && resp.StatusCode == http.StatusOK &&
+			(info.method == http.MethodGet || info.method == http.MethodHead) && resp.Body != nil {
+			body, replacement := replaceResponseBody(resp.Body, 4<<20)
 			resp.Body = replacement
 			if body != nil {
-				profs := parsePlaybackInfoResponse(info.clientIP, info.itemID, body)
-				for i, p := range profs {
-					if i == 0 && info.playSessionReq != "" {
-						p.PlaySessionID = info.playSessionReq
-					}
-					s.profiles.putProfile(p)
-				}
+				s.captureItemDetailResponse(resp, info, itemID, body)
 			}
 		}
 		if loc := resp.Header.Get("Location"); loc != "" {
@@ -368,6 +386,15 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 						hint.PlaySessionID = info.playSessionReq
 					}
 					hint.Profile = s.profiles.lookup(info.clientIP, hint.ItemID, hint.MediaSourceID, hint.PlaySessionID)
+					if hint.Profile != nil {
+						s.diagLookup("profile-matched")
+					} else if hint.MediaSourceID != "" {
+						s.diagLookup("no-exact-media-source")
+					} else if hint.ItemID != "" {
+						s.diagLookup("no-profile-for-item")
+					} else {
+						s.diagLookup("no-item-id")
+					}
 					id := s.createMapping(lu, info.clientIP, hint)
 					resp.Header.Set("Location", localBase+"/__embybond/media/"+id)
 					ev.RedirectMode = "local-media"
@@ -384,6 +411,9 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 		ev := Event{Kind: "api", Method: info.method, Category: category(info.path), Status: 502, Error: sanitizeErr(err), MS: time.Since(info.start).Milliseconds()}
 		if r.Context().Err() != nil {
 			ev.Error = "client canceled"
+			if category(info.path) == "playback-info" {
+				s.diagPICanceled()
+			}
 		}
 		s.events.add(ev)
 		if r.Context().Err() == nil {
@@ -691,6 +721,7 @@ type StatusResponse struct {
 	RecentSessions    []SessionSummary `json:"recent_sessions"`
 	RecentEvents      []Event          `json:"recent_events"`
 	Runtime           RuntimeStats     `json:"runtime"`
+	MediaDiagnostics  MediaDiagnostics `json:"media_diagnostics"`
 	Errors            []string         `json:"errors,omitempty"`
 }
 
@@ -740,7 +771,8 @@ func (s *Server) Status() StatusResponse {
 		Traffic:           s.traffic.snapshot(),
 		ActiveSessions:    []SessionSummary{},
 		RecentSessions:    []SessionSummary{}, RecentEvents: s.events.recent(),
-		Runtime: readRuntimeStats(s.started),
+		Runtime:          readRuntimeStats(s.started),
+		MediaDiagnostics: s.mediaDiagnostics(),
 	}
 	for _, e := range s.exits {
 		st.Exits = append(st.Exits, e.Snapshot())

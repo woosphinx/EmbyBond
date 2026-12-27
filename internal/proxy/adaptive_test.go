@@ -65,6 +65,23 @@ func newAdaptiveTestScheduler(t *testing.T, n int, tweak func(*config.Config)) (
 	return sc, srv, sess
 }
 
+// setOrdered injects an ordered-delivery rate for the synthetic evaluation
+// clock. recentDeliveredMbps uses a 3s window, so N bytes at the sample time
+// represent N/3 bytes per second.
+func setOrdered(sess *sessionRun, mbps float64, now time.Time) {
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	bytes := int64(mbps * 1e6 / 8 * 3)
+	sess.firstByteAt = now.Add(-3 * time.Second)
+	sess.deliveredSamples = []deliveredSample{{at: now, bytes: bytes}}
+}
+
+func setProfile(sc *adaptiveScheduler, prof *MediaProfile) {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	sc.m.hint.Profile = prof
+}
+
 func setEffective(sc *adaptiveScheduler, name string, mbps float64, now time.Time) {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
@@ -142,24 +159,39 @@ func TestAdaptiveTargetResolution(t *testing.T) {
 		wantTgt  string
 		wantMbps float64
 	}{
-		{"api bitrate", MediaHint{Profile: &MediaProfile{BitrateBps: 20_000_000}}, "api", "smart", 30},
-		{"api capped", MediaHint{Profile: &MediaProfile{BitrateBps: 200_000_000}}, "api", "smart", 100},
-		{"size/runtime estimate", MediaHint{Profile: &MediaProfile{SizeBytes: 9_000_000_000, RunTimeTicks: 3600 * 10_000_000}}, "estimated", "smart", 30},
-		{"streams estimate", MediaHint{Profile: &MediaProfile{StreamsBitrate: 8_000_000}}, "estimated", "smart", 12},
-		{"strm without api bitrate cannot estimate", MediaHint{Profile: &MediaProfile{IsStrm: true, SizeBytes: 9_000_000_000, RunTimeTicks: 3600 * 10_000_000}}, "unknown", "config-fallback", 80},
-		{"missing profile fallback", MediaHint{}, "unknown", "config-fallback", 80},
+		{"api bitrate", MediaHint{Profile: &MediaProfile{BitrateBps: 20_000_000}}, "emby-api", "bitrate-aware", 30},
+		{"api capped", MediaHint{Profile: &MediaProfile{BitrateBps: 200_000_000}}, "emby-api", "bitrate-aware", 100},
+		{"size/runtime estimate", MediaHint{Profile: &MediaProfile{SizeBytes: 9_000_000_000, RunTimeTicks: 3600 * 10_000_000}}, "file-size-duration", "bitrate-aware", 30},
+		{"streams estimate", MediaHint{Profile: &MediaProfile{StreamsBitrate: 8_000_000}}, "media-metadata", "bitrate-aware", 12},
+		{"strm cannot estimate from size/range", MediaHint{Profile: &MediaProfile{IsStrm: true, SizeBytes: 9_000_000_000, RunTimeTicks: 3600 * 10_000_000}}, "unknown", "adaptive-reference", 80},
+		{"missing profile non-mandatory reference", MediaHint{}, "unknown", "adaptive-reference", 80},
 	}
 	for _, tc := range cases {
 		in := srv.resolveTarget("192.0.2.1", tc.hint)
 		if in.BitrateSource != tc.wantBit || in.TargetSource != tc.wantTgt || !almost(in.TargetMbps, tc.wantMbps, 0.2) {
 			t.Errorf("%s: got bitrate=%s target=%s %.2f Mbps; want %s/%s %.2f", tc.name, in.BitrateSource, in.TargetSource, in.TargetMbps, tc.wantBit, tc.wantTgt, tc.wantMbps)
 		}
+		if tc.wantTgt == "adaptive-reference" && in.Mandatory {
+			t.Errorf("%s: fallback reference must not be mandatory", tc.name)
+		}
+	}
+	// HTTP Content-Range total length + Emby duration is a valid estimate when
+	// API bitrate/size are absent (and takes precedence over track metadata).
+	httpHint := MediaHint{Profile: &MediaProfile{SizeBytes: 0, BitrateBps: 0, RunTimeTicks: 1000 * 10_000_000, StreamsBitrate: 5_000_000}}
+	inRange := srv.resolveTargetWithTotal("192.0.2.1", httpHint, 2_500_000_000, 1)
+	if inRange.BitrateSource != "http-range-duration" || !almost(inRange.BitrateMbps, 20, 0.1) || inRange.TargetSource != "bitrate-aware" {
+		t.Errorf("http range estimate = %+v", inRange)
+	}
+	// Playback rate multiplies real bandwidth demand for authoritative bitrate.
+	inRate := srv.resolveTargetWithTotal("192.0.2.1", MediaHint{Profile: &MediaProfile{BitrateBps: 20_000_000}}, 0, 2)
+	if !almost(inRate.TargetMbps, 60, 0.1) || inRate.TargetSource != "bitrate-aware" {
+		t.Errorf("2x playback target = %+v", inRate)
 	}
 	// fixed mode ignores the safety factor and uses FixedTargetMbps, still capped.
 	cfg.Mode = "fixed"
 	cfg.FixedTargetMbps = 120
 	in := srv.resolveTarget("192.0.2.1", MediaHint{Profile: &MediaProfile{BitrateBps: 20_000_000}})
-	if in.TargetSource != "fixed" || in.TargetMbps != 100 || in.BitrateSource != "api" {
+	if in.TargetSource != "fixed" || in.TargetMbps != 100 || in.BitrateSource != "emby-api" {
 		t.Errorf("fixed target = %+v", in)
 	}
 	// legacy reports no adaptive target.
@@ -211,7 +243,7 @@ func TestPlaybackProfileStoreSelectsExactVersionAndPause(t *testing.T) {
 		t.Fatalf("client isolation violated: %+v", p)
 	}
 	pause := true
-	st.updateProgress("1.2.3.4", "item9", "ms1", "ps-top", &pause)
+	st.updateProgress("1.2.3.4", ProgressUpdate{ItemID: "item9", MediaSourceID: "ms1", PlaySessionID: "ps-top", Paused: &pause})
 	if !st.isPaused("1.2.3.4", "ps-top", "ms1") {
 		t.Fatal("paused state not detected by psid")
 	}
@@ -219,124 +251,161 @@ func TestPlaybackProfileStoreSelectsExactVersionAndPause(t *testing.T) {
 		t.Fatal("paused state leaked to another session/client")
 	}
 	pause = false
-	st.updateProgress("1.2.3.4", "item9", "ms1", "ps-top", &pause)
+	st.updateProgress("1.2.3.4", ProgressUpdate{ItemID: "item9", MediaSourceID: "ms1", PlaySessionID: "ps-top", Paused: &pause})
 	if st.isPaused("1.2.3.4", "ps-top", "ms1") {
 		t.Fatal("resume not cleared")
 	}
 }
 
 func TestAdaptivePriorityStrictOrderGapAndRecovery(t *testing.T) {
-	sc, _, _ := newAdaptiveTestScheduler(t, 4, nil)
+	sc, _, sess := newAdaptiveTestScheduler(t, 4, func(c *config.Config) {
+		c.RecoveryObserveMS = 10000
+		c.CooldownMS = 5000
+	})
+	setProfile(sc, &MediaProfile{BitrateBps: 80_000_000, MediaSourceID: "ms1", ItemID: "item1"})
 	base := sc.started
-	if !exitActive(sc.report, "A") || exitActive(sc.report, "B") || exitActive(sc.report, "C") || exitActive(sc.report, "D") {
-		t.Fatalf("start should only activate P1: %+v", sc.report.Exits)
+	rep := sc.evaluate(base)
+	if !exitActive(rep, "A") || exitActive(rep, "B") || exitActive(rep, "C") || exitActive(rep, "D") {
+		t.Fatalf("start should only activate P1: %+v", rep.Exits)
 	}
 	// Start window must pass before P2 is considered even with a shortage.
 	setEffective(sc, "A", 35, base.Add(500*time.Millisecond))
-	rep := sc.evaluate(base.Add(500 * time.Millisecond))
+	setOrdered(sess, 35, base.Add(500*time.Millisecond))
+	rep = sc.evaluate(base.Add(500 * time.Millisecond))
 	if exitActive(rep, "B") {
 		t.Fatal("P2 activated before start window elapsed")
 	}
-	// P1 35 Mbps alone is below 80 Mbps target; after UpgradeWait P2 joins.
+	// P1 35 Mbps alone is below the mandatory 80 Mbps target; after
+	// UpgradeWait P2 joins in validation state.
 	setEffective(sc, "A", 35, base.Add(1100*time.Millisecond))
+	setOrdered(sess, 35, base.Add(1100*time.Millisecond))
 	rep = sc.evaluate(base.Add(1100 * time.Millisecond))
 	if exitActive(rep, "B") {
-		t.Fatalf("P2 activated before shortage persisted: %+v", rep)
+		t.Fatalf("P2 activated before shortage persisted: %+v", rep.Exits)
 	}
 	setEffective(sc, "A", 35, base.Add(2200*time.Millisecond))
+	setOrdered(sess, 35, base.Add(2200*time.Millisecond))
 	rep = sc.evaluate(base.Add(2200 * time.Millisecond))
 	if !exitActive(rep, "B") || exitActive(rep, "C") {
 		t.Fatalf("expected P2 only after shortage wait; got %+v", rep.Exits)
 	}
+	if rep.UpgradeState != "validating" {
+		t.Fatalf("upgrade state = %q want validating", rep.UpgradeState)
+	}
 	// Next evaluation sizes P2's token bucket to the remaining 45 Mbps gap.
 	setEffective(sc, "A", 35, base.Add(2500*time.Millisecond))
 	setEffective(sc, "B", 0, base.Add(2500*time.Millisecond))
+	setOrdered(sess, 63, base.Add(2500*time.Millisecond))
 	rep = sc.evaluate(base.Add(2500 * time.Millisecond))
 	p2 := schedExitByName(sc, "B")
 	if p2 == nil || p2.gate == nil {
 		t.Fatal("P2 gate missing")
 	}
 	if got := p2.gate.currentRateMbps(); !almost(got, 45, 0.5) {
-		t.Fatalf("P2 gate = %.2f Mbps, want 45 (80-35): %+v", got, rep)
+		t.Fatalf("P2 gate = %.2f Mbps, want 45 (80-35): %+v", got, rep.Exits)
 	}
-	// P2 delivers 30; still short (65/80), so P3 is enabled after wait.
+	// P2 delivers 30 Mbps upstream and ordered rises to 63; validation window
+	// (2s) has not finished yet, so P3 must wait.
 	setEffective(sc, "A", 35, base.Add(3100*time.Millisecond))
 	setEffective(sc, "B", 30, base.Add(3100*time.Millisecond))
+	setOrdered(sess, 63, base.Add(3100*time.Millisecond))
 	rep = sc.evaluate(base.Add(3100 * time.Millisecond))
 	if !exitActive(rep, "B") || exitActive(rep, "C") {
-		t.Fatalf("C should stay standby during first shortage window: %+v", rep.Exits)
+		t.Fatalf("C should stay standby during validation: %+v", rep.Exits)
 	}
+	// At +4200ms P2's validation finishes (beneficial: 35 -> 63 ordered).
+	// A new full UpgradeWait starts before considering P3.
 	setEffective(sc, "A", 35, base.Add(4200*time.Millisecond))
 	setEffective(sc, "B", 30, base.Add(4200*time.Millisecond))
+	setOrdered(sess, 63, base.Add(4200*time.Millisecond))
 	rep = sc.evaluate(base.Add(4200 * time.Millisecond))
+	if !exitActive(rep, "B") || exitActive(rep, "C") {
+		t.Fatalf("P3 must not join immediately after validation: %+v", rep.Exits)
+	}
+	setEffective(sc, "A", 35, base.Add(4600*time.Millisecond))
+	setEffective(sc, "B", 30, base.Add(4600*time.Millisecond))
+	setOrdered(sess, 63, base.Add(4600*time.Millisecond))
+	rep = sc.evaluate(base.Add(4600 * time.Millisecond))
+	if exitActive(rep, "C") {
+		t.Fatalf("P3 activated before post-validation shortage wait: %+v", rep.Exits)
+	}
+	setEffective(sc, "A", 35, base.Add(5300*time.Millisecond))
+	setEffective(sc, "B", 30, base.Add(5300*time.Millisecond))
+	setOrdered(sess, 63, base.Add(5300*time.Millisecond))
+	rep = sc.evaluate(base.Add(5300 * time.Millisecond))
 	if !exitActive(rep, "C") || exitActive(rep, "D") {
 		t.Fatalf("expected P3 after P1+P2 gap persisted, P4 still standby: %+v", rep.Exits)
 	}
 	// P3's quota is exactly the remaining 15 Mbps.
-	setEffective(sc, "A", 35, base.Add(4500*time.Millisecond))
-	setEffective(sc, "B", 30, base.Add(4500*time.Millisecond))
-	setEffective(sc, "C", 0, base.Add(4500*time.Millisecond))
-	rep = sc.evaluate(base.Add(4500 * time.Millisecond))
+	setEffective(sc, "A", 35, base.Add(5600*time.Millisecond))
+	setEffective(sc, "B", 30, base.Add(5600*time.Millisecond))
+	setEffective(sc, "C", 0, base.Add(5600*time.Millisecond))
+	setOrdered(sess, 100, base.Add(5600*time.Millisecond))
+	rep = sc.evaluate(base.Add(5600 * time.Millisecond))
 	p3 := schedExitByName(sc, "C")
 	if p3 == nil || p3.gate == nil {
 		t.Fatal("P3 gate missing")
 	}
 	if got := p3.gate.currentRateMbps(); !almost(got, 15, 0.5) {
-		t.Fatalf("P3 gate = %.2f Mbps, want 15 (80-35-30): %+v", got, rep)
+		t.Fatalf("P3 gate = %.2f Mbps, want 15 (80-35-30): %+v", got, rep.Exits)
 	}
-	// Even if the low-priority line is very fast, it must not pull in P4 when
-	// the target is already met.
-	setEffective(sc, "A", 35, base.Add(5000*time.Millisecond))
-	setEffective(sc, "B", 30, base.Add(5000*time.Millisecond))
-	setEffective(sc, "C", 100, base.Add(5000*time.Millisecond))
-	rep = sc.evaluate(base.Add(5000 * time.Millisecond))
-	if exitActive(rep, "D") || !rep.TargetMet {
-		t.Fatalf("fast P3 must not activate P4 when target met: %+v", rep)
-	}
-	for i := 1; i <= 3; i++ {
-		tt := base.Add(5000*time.Millisecond + time.Duration(i)*1500*time.Millisecond)
+	// Even if the low-priority line is very fast, P4 must not join when the
+	// target is already met.
+	for _, off := range []time.Duration{6500 * time.Millisecond, 7400 * time.Millisecond, 8000 * time.Millisecond} {
+		tt := base.Add(off)
 		setEffective(sc, "A", 35, tt)
 		setEffective(sc, "B", 30, tt)
 		setEffective(sc, "C", 100, tt)
+		setOrdered(sess, 100, tt)
 		rep = sc.evaluate(tt)
-		if exitActive(rep, "D") {
-			t.Fatalf("P4 activated without shortage: %+v", rep.Exits)
+		if exitActive(rep, "D") || !rep.TargetMet {
+			t.Fatalf("fast P3 must not activate P4 when target met at %v: %+v", off, rep.Exits)
 		}
 	}
-
-	// P1 recovers to 85 Mbps alone; P3 then P2 must leave in order after the
-	// recovery observation window, and each enters cooldown.
-	recStart := base.Add(10 * time.Second)
-	recT := recStart
-	for i := 0; i <= 12; i++ {
-		recT = recStart.Add(time.Duration(i) * time.Second)
-		setEffective(sc, "A", 85, recT)
-		setEffective(sc, "B", 30, recT)
-		setEffective(sc, "C", 10, recT)
-		rep = sc.evaluate(recT)
+	// P1 recovers to 85 Mbps alone; highest-priority lines now satisfy the
+	// target. A drain probe lowers P3's allowance to zero; after the recovery
+	// observe window P3 exits without entering cooldown.
+	recStart := base.Add(9 * time.Second)
+	rep = sc.evaluate(recStart)
+	for _, off := range []time.Duration{2500 * time.Millisecond, 5000 * time.Millisecond, 9000 * time.Millisecond, 12500 * time.Millisecond, 13500 * time.Millisecond} {
+		tt := recStart.Add(off)
+		setEffective(sc, "A", 85, tt)
+		setEffective(sc, "B", 30, tt)
+		setEffective(sc, "C", 10, tt)
+		setOrdered(sess, 100, tt)
+		rep = sc.evaluate(tt)
+	}
+	// Drain started on the first evaluation at recStart; after 2s (at +2s)
+	// P3 is released.
+	for _, off := range []time.Duration{14000 * time.Millisecond, 14500 * time.Millisecond} {
+		tt := recStart.Add(off)
+		setEffective(sc, "A", 85, tt)
+		setEffective(sc, "B", 30, tt)
+		setEffective(sc, "C", 0, tt)
+		setOrdered(sess, 100, tt)
+		rep = sc.evaluate(tt)
 	}
 	if exitActive(rep, "C") || !exitActive(rep, "A") || !exitActive(rep, "B") {
-		t.Fatalf("P3 should leave after observation, P1/P2 remain: %+v", rep.Exits)
+		t.Fatalf("P3 should leave after drain observation, P1/P2 remain: %+v", rep.Exits)
 	}
-	if st := exitState(rep, "C"); st != "cooldown" {
-		t.Fatalf("P3 state after downgrade = %q want cooldown: %+v", st, rep.Exits)
+	if st := exitState(rep, "C"); st != "standby" {
+		t.Fatalf("P3 state after downgrade = %q want standby (no cooldown): %+v", st, rep.Exits)
 	}
-	// Keep P1 sufficient; P2 should now leave as well.
-	rec2 := recT
-	for i := 1; i <= 13; i++ {
-		rec2 = recT.Add(time.Duration(i) * time.Second)
-		setEffective(sc, "A", 85, rec2)
-		setEffective(sc, "B", 30, rec2)
-		setEffective(sc, "C", 0, rec2)
-		rep = sc.evaluate(rec2)
+	// Next drain probe targets P2 and releases it after another observation.
+	probeB := recStart.Add(15 * time.Second)
+	for _, off := range []time.Duration{0, 5000 * time.Millisecond, 10000 * time.Millisecond, 10500 * time.Millisecond} {
+		tt := probeB.Add(off)
+		setEffective(sc, "A", 85, tt)
+		setEffective(sc, "B", 0, tt)
+		setOrdered(sess, 100, tt)
+		rep = sc.evaluate(tt)
 	}
 	if exitActive(rep, "B") || exitActive(rep, "C") || !exitActive(rep, "A") {
 		t.Fatalf("only P1 should remain after recovery drain: %+v", rep.Exits)
 	}
-	if st := exitState(rep, "B"); st != "cooldown" {
-		t.Fatalf("P2 state after downgrade = %q want cooldown: %+v", st, rep.Exits)
+	if st := exitState(rep, "B"); st != "standby" {
+		t.Fatalf("P2 state after downgrade = %q want standby: %+v", st, rep.Exits)
 	}
-	// Verify schedule event kinds were emitted only on state transitions.
 	evs := sc.s.events.recent()
 	kinds := map[string]int{}
 	for _, ev := range evs {
@@ -345,15 +414,20 @@ func TestAdaptivePriorityStrictOrderGapAndRecovery(t *testing.T) {
 	if kinds["schedule-upgrade"] != 2 || kinds["schedule-downgrade"] != 2 {
 		t.Fatalf("schedule event counts = %+v, want 2 upgrades and 2 downgrades", kinds)
 	}
+	if kinds["schedule-validate-pass"] != 2 {
+		t.Fatalf("expected 2 validation passes, events = %+v", kinds)
+	}
 }
 
 func TestAdaptiveDemandStatesDoNotUpgrade(t *testing.T) {
 	sc, srv, sess := newAdaptiveTestScheduler(t, 3, nil)
+	setProfile(sc, &MediaProfile{BitrateBps: 80_000_000, MediaSourceID: "ms1", ItemID: "item1"})
 	base := sc.started
 	// 1. Client backpressure: writer blocked >900ms while P1 is short.
 	for i := 0; i < 4; i++ {
 		tt := base.Add(1500*time.Millisecond + time.Duration(i)*1200*time.Millisecond)
 		setEffective(sc, "A", 35, tt)
+		setOrdered(sess, 35, tt)
 		sess.writerBusyNano.Store(time.Now().Add(-1200 * time.Millisecond).UnixNano())
 		rep := sc.evaluate(tt)
 		if rep.DemandState != "backpressure" || rep.Backpressure != true {
@@ -367,11 +441,11 @@ func TestAdaptiveDemandStatesDoNotUpgrade(t *testing.T) {
 
 	// 2. Paused playback must not trigger upgrades.
 	paused := true
-	srv.profiles.updateProgress("192.0.2.10", "item1", "ms1", "ps1", &paused)
+	srv.profiles.updateProgress("192.0.2.10", ProgressUpdate{ItemID: "item1", MediaSourceID: "ms1", PlaySessionID: "ps1", Paused: &paused})
 	for i := 0; i < 4; i++ {
 		tt := base.Add(8*time.Second + time.Duration(i)*1200*time.Millisecond)
-		// Progress entries expire after 30s from real time; this stays fresh.
 		setEffective(sc, "A", 35, tt)
+		setOrdered(sess, 35, tt)
 		rep := sc.evaluate(tt)
 		if rep.DemandState != "paused" {
 			t.Fatalf("expected paused demand state, got %s", rep.DemandState)
@@ -381,7 +455,7 @@ func TestAdaptiveDemandStatesDoNotUpgrade(t *testing.T) {
 		}
 	}
 	paused = false
-	srv.profiles.updateProgress("192.0.2.10", "item1", "ms1", "ps1", &paused)
+	srv.profiles.updateProgress("192.0.2.10", ProgressUpdate{ItemID: "item1", MediaSourceID: "ms1", PlaySessionID: "ps1", Paused: &paused})
 
 	// 3. Router-local buffer pressure must not be mistaken for network shortage.
 	srv.bufMu.Lock()
@@ -390,6 +464,7 @@ func TestAdaptiveDemandStatesDoNotUpgrade(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		tt := base.Add(14*time.Second + time.Duration(i)*1200*time.Millisecond)
 		setEffective(sc, "A", 35, tt)
+		setOrdered(sess, 35, tt)
 		rep := sc.evaluate(tt)
 		if rep.DemandState != "local_resource" || !rep.LocalResourceLimited {
 			t.Fatalf("expected local_resource, got %s / %+v", rep.DemandState, rep)
@@ -404,12 +479,14 @@ func TestAdaptiveDemandStatesDoNotUpgrade(t *testing.T) {
 	srv.bufMu.Unlock()
 	t1 := base.Add(20 * time.Second)
 	setEffective(sc, "A", 35, t1)
+	setOrdered(sess, 35, t1)
 	rep := sc.evaluate(t1)
 	if rep.DemandState != "demand" {
 		t.Fatalf("expected demand after clearing pressure, got %s", rep.DemandState)
 	}
 	t2 := t1.Add(1100 * time.Millisecond)
 	setEffective(sc, "A", 35, t2)
+	setOrdered(sess, 35, t2)
 	rep = sc.evaluate(t2)
 	if !exitActive(rep, "B") {
 		t.Fatalf("P2 should activate once genuine shortage persists: %+v", rep.Exits)
@@ -609,8 +686,8 @@ func TestAdaptiveEndToEndSmartGapFill(t *testing.T) {
 	if last.Adaptive == nil || last.Adaptive.Mode != "smart" {
 		t.Fatalf("adaptive report missing/wrong mode: %+v", last.Adaptive)
 	}
-	if last.Adaptive.TargetSource != "config-fallback" || !almost(last.Adaptive.TargetMbps, 500, 0.1) {
-		t.Fatalf("target = %.2f source=%s", last.Adaptive.TargetMbps, last.Adaptive.TargetSource)
+	if last.Adaptive.TargetSource != "adaptive-reference" || !almost(last.Adaptive.TargetMbps, 500, 0.1) || last.Adaptive.TargetMandatory {
+		t.Fatalf("target = %.2f source=%s mandatory=%v", last.Adaptive.TargetMbps, last.Adaptive.TargetSource, last.Adaptive.TargetMandatory)
 	}
 	if len(last.Adaptive.Exits) != 2 || last.Adaptive.Exits[0].Name != "A" || last.Adaptive.Exits[1].Name != "B" {
 		t.Fatalf("adaptive exits = %+v", last.Adaptive.Exits)

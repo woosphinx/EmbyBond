@@ -2,7 +2,12 @@ package proxy
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/url"
 	"strings"
@@ -10,8 +15,34 @@ import (
 	"time"
 )
 
+const (
+	// profileTTL bounds how long media metadata learned from an API response can
+	// be associated with a later media request. PlaybackInfo prefetch must never
+	// live forever or override a different active session.
+	profileTTL = 30 * time.Minute
+	// Stored entries are deliberately capped for the 256 MB router target.
+	maxStoredProfiles = 384
+	maxStoredPlayback = 256
+	// Progress updates normally arrive every few seconds; stale progress is not
+	// trusted for pause or consumption learning.
+	playbackTTL = 45 * time.Second
+	// Decompressed API JSON is bounded to avoid zip-bomb memory amplification.
+	maxDecodedAPIBytes = 4 << 20
+)
+
+// Bitrate source identifiers. Fallback values must never be reported as a real
+// media bitrate.
+const (
+	BitrateSourceAPI       = "emby-api"
+	BitrateSourceFileSize  = "file-size-duration"
+	BitrateSourceHTTPRange = "http-range-duration"
+	BitrateSourceMediaMeta = "media-metadata"
+	BitrateSourceObserved  = "observed-consumption"
+	BitrateSourceUnknown   = "unknown"
+)
+
 // MediaProfile is credential-free media metadata learned only from Emby API
-// traffic already passing through the proxy (principally PlaybackInfo).
+// traffic already passing through the proxy (PlaybackInfo or item detail).
 type MediaProfile struct {
 	ClientIP       string    `json:"-"`
 	ItemID         string    `json:"item_id,omitempty"`
@@ -38,23 +69,51 @@ type MediaHint struct {
 
 // TargetInfo is the resolved bandwidth target and where its bitrate came from.
 type TargetInfo struct {
-	BitrateMbps   float64 `json:"bitrate_mbps"`
-	BitrateSource string  `json:"bitrate_source"` // api | estimated | unknown
-	TargetMbps    float64 `json:"target_mbps"`
-	TargetSource  string  `json:"target_source"`         // smart | fixed | config-fallback | legacy
-	SourceKind    string  `json:"source_kind,omitempty"` // file | strm | dynamic
+	BitrateMbps       float64 `json:"bitrate_mbps"`
+	BitrateSource     string  `json:"bitrate_source"`
+	BitrateConfidence float64 `json:"bitrate_confidence,omitempty"`
+	TargetMbps        float64 `json:"target_mbps"`
+	// TargetSource: bitrate-aware | adaptive-reference | adaptive-learned |
+	// fixed | legacy. For smart mode with unknown bitrate the target is only a
+	// reference and Mandatory is false.
+	TargetSource    string  `json:"target_source"`
+	SourceKind      string  `json:"source_kind,omitempty"` // file | strm | dynamic
+	Mandatory       bool    `json:"mandatory,omitempty"`
+	PlaybackRate    float64 `json:"playback_rate,omitempty"`
+	RangeTotalBytes int64   `json:"range_total_bytes,omitempty"`
+}
+
+// ProgressUpdate is the parsed, credential-free subset of Emby playback
+// progress/profile updates we need for demand learning and pause handling.
+type ProgressUpdate struct {
+	ItemID          string
+	MediaSourceID   string
+	PlaySessionID   string
+	Paused          *bool
+	PositionTicks   int64
+	HasPosition     bool
+	PlaybackRate    float64
+	HasPlaybackRate bool
+	PlayMethod      string
 }
 
 type playbackState struct {
-	Paused    bool      `json:"paused"`
-	UpdatedAt time.Time `json:"-"`
+	Paused        bool
+	PositionTicks int64
+	HasPosition   bool
+	PlaybackRate  float64
+	PlayMethod    string
+	ItemID        string
+	MediaSourceID string
+	PlaySessionID string
+	UpdatedAt     time.Time
 }
 
 type mediaProfileStore struct {
 	mu       sync.Mutex
 	profiles map[string]*MediaProfile // key clientIP|itemID|mediaSourceID
 	latest   map[string]*MediaProfile // key clientIP|itemID
-	playback map[string]playbackState // key clientIP|playSessionID
+	playback map[string]playbackState // key clientIP|ps|<psid> or clientIP|ms|<msid>
 }
 
 func newMediaProfileStore() *mediaProfileStore {
@@ -76,34 +135,69 @@ func playbackKey(clientIP, psid, msid string) string {
 	return clientIP + "|ms|" + msid
 }
 
-// parsePlaybackInfoResponse extracts media source metadata. Only bounded,
-// non-streaming JSON responses are passed here.
+type playbackInfoSource struct {
+	ID           string `json:"Id"`
+	Path         string `json:"Path"`
+	Protocol     string `json:"Protocol"`
+	Bitrate      int64  `json:"Bitrate"`
+	Size         int64  `json:"Size"`
+	RunTimeTicks int64  `json:"RunTimeTicks"`
+	MediaStreams []struct {
+		Type    string `json:"Type"`
+		BitRate int64  `json:"BitRate"`
+	} `json:"MediaStreams"`
+}
+
+type playbackInfoPayload struct {
+	PlaySessionID string               `json:"PlaySessionId"`
+	Id            string               `json:"Id"`
+	Bitrate       int64                `json:"Bitrate"`
+	Size          int64                `json:"Size"`
+	RunTimeTicks  int64                `json:"RunTimeTicks"`
+	MediaSources  []playbackInfoSource `json:"MediaSources"`
+}
+
+// parsePlaybackInfoResponse extracts media source metadata. Both PlaybackInfo
+// and GET /Users/{uid}/Items/{id} share the MediaSources shape; when the
+// PlaybackInfo body lacks MediaSources the item-level fields are still usable.
 func parsePlaybackInfoResponse(clientIP, itemID string, body []byte) []*MediaProfile {
-	var data struct {
-		PlaySessionID string `json:"PlaySessionId"`
-		MediaSources  []struct {
-			ID           string `json:"Id"`
-			Path         string `json:"Path"`
-			Protocol     string `json:"Protocol"`
-			Bitrate      int64  `json:"Bitrate"`
-			Size         int64  `json:"Size"`
-			RunTimeTicks int64  `json:"RunTimeTicks"`
-			MediaStreams []struct {
-				Type    string `json:"Type"`
-				BitRate int64  `json:"BitRate"`
-			} `json:"MediaStreams"`
-		} `json:"MediaSources"`
+	out, _ := parsePlaybackInfoResponseDetailed(clientIP, itemID, body)
+	return out
+}
+
+func parsePlaybackInfoResponseDetailed(clientIP, itemID string, body []byte) ([]*MediaProfile, error) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, errors.New("empty json body")
 	}
-	if json.Unmarshal(body, &data) != nil {
-		return nil
+	var data playbackInfoPayload
+	if err := json.Unmarshal(body, &data); err != nil {
+		return nil, err
 	}
 	now := time.Now()
-	out := make([]*MediaProfile, 0, len(data.MediaSources))
-	for _, ms := range data.MediaSources {
+	makeProfile := func(ms playbackInfoSource) *MediaProfile {
+		msid := strings.TrimSpace(ms.ID)
+		if msid == "" {
+			msid = itemID
+		}
+		if itemID == "" {
+			itemID = strings.TrimSpace(data.Id)
+		}
+		rt := ms.RunTimeTicks
+		if rt <= 0 {
+			rt = data.RunTimeTicks
+		}
+		size := ms.Size
+		if size <= 0 && data.Size > 0 {
+			size = data.Size
+		}
+		br := ms.Bitrate
+		if br <= 0 && data.Bitrate > 0 && len(data.MediaSources) == 0 {
+			br = data.Bitrate
+		}
 		p := &MediaProfile{
-			ClientIP: clientIP, ItemID: itemID, MediaSourceID: ms.ID,
-			PlaySessionID: data.PlaySessionID,
-			BitrateBps:    ms.Bitrate, SizeBytes: ms.Size, RunTimeTicks: ms.RunTimeTicks,
+			ClientIP: clientIP, ItemID: itemID, MediaSourceID: msid,
+			PlaySessionID: strings.TrimSpace(data.PlaySessionID),
+			BitrateBps:    br, SizeBytes: size, RunTimeTicks: rt,
 			Path: ms.Path, UpdatedAt: now,
 		}
 		lp := strings.ToLower(strings.TrimSpace(ms.Path))
@@ -119,21 +213,126 @@ func parsePlaybackInfoResponse(clientIP, itemID string, body []byte) []*MediaPro
 				}
 			}
 		}
-		out = append(out, p)
+		return p
 	}
-	return out
+	out := make([]*MediaProfile, 0, len(data.MediaSources))
+	if len(data.MediaSources) > 0 {
+		for _, ms := range data.MediaSources {
+			out = append(out, makeProfile(ms))
+		}
+		return out, nil
+	}
+	// Item detail without MediaSources: keep RunTimeTicks/Size if present. The
+	// media request still supplies the real resource length via Content-Range.
+	if strings.TrimSpace(data.Id) != "" && data.RunTimeTicks > 0 {
+		out = append(out, makeProfile(playbackInfoSource{
+			ID: itemID, Size: data.Size, RunTimeTicks: data.RunTimeTicks,
+		}))
+	}
+	return out, nil
+}
+
+func (st *mediaProfileStore) pruneLocked(now time.Time) {
+	for k, p := range st.profiles {
+		if p == nil || now.Sub(p.UpdatedAt) > profileTTL {
+			delete(st.profiles, k)
+		}
+	}
+	for k, p := range st.latest {
+		if p == nil || now.Sub(p.UpdatedAt) > profileTTL {
+			delete(st.latest, k)
+			continue
+		}
+		if _, ok := st.profiles[profileKey(p.ClientIP, p.ItemID, p.MediaSourceID)]; !ok {
+			delete(st.latest, k)
+		}
+	}
+	for k, v := range st.playback {
+		if v.UpdatedAt.IsZero() || now.Sub(v.UpdatedAt) > playbackTTL {
+			delete(st.playback, k)
+		}
+	}
+}
+
+func (st *mediaProfileStore) trimLocked() {
+	for len(st.profiles) > maxStoredProfiles {
+		var oldestKey string
+		var oldest time.Time
+		for k, p := range st.profiles {
+			if p == nil {
+				oldestKey = k
+				break
+			}
+			if oldestKey == "" || p.UpdatedAt.Before(oldest) {
+				oldestKey, oldest = k, p.UpdatedAt
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		if p := st.profiles[oldestKey]; p != nil {
+			lk := p.ClientIP + "|" + p.ItemID
+			if st.latest[lk] == p {
+				delete(st.latest, lk)
+			}
+		}
+		delete(st.profiles, oldestKey)
+	}
+	for len(st.playback) > maxStoredPlayback {
+		var oldestKey string
+		var oldest time.Time
+		for k, v := range st.playback {
+			if oldestKey == "" || v.UpdatedAt.Before(oldest) {
+				oldestKey, oldest = k, v.UpdatedAt
+			}
+		}
+		delete(st.playback, oldestKey)
+	}
 }
 
 func (st *mediaProfileStore) putProfile(p *MediaProfile) {
 	if p == nil || p.ItemID == "" {
 		return
 	}
+	if p.UpdatedAt.IsZero() {
+		p.UpdatedAt = time.Now()
+	}
 	st.mu.Lock()
 	defer st.mu.Unlock()
-	st.profiles[profileKey(p.ClientIP, p.ItemID, p.MediaSourceID)] = p
-	// Keep latest per item; only used when a stream request carries no
-	// MediaSourceId at all. Explicit different versions are never mixed.
+	now := p.UpdatedAt
+	st.pruneLocked(now)
+	// Do not let a later item-detail response with fewer fields erase a rich
+	// PlaybackInfo profile for the same client/item/source.
+	key := profileKey(p.ClientIP, p.ItemID, p.MediaSourceID)
+	if old := st.profiles[key]; old != nil && old.ItemID == p.ItemID && old.MediaSourceID == p.MediaSourceID {
+		merged := *old
+		if p.BitrateBps > 0 {
+			merged.BitrateBps = p.BitrateBps
+		}
+		if p.SizeBytes > 0 {
+			merged.SizeBytes = p.SizeBytes
+		}
+		if p.RunTimeTicks > 0 {
+			merged.RunTimeTicks = p.RunTimeTicks
+		}
+		if p.StreamsBitrate > 0 {
+			merged.StreamsBitrate = p.StreamsBitrate
+		}
+		if p.PlaySessionID != "" {
+			merged.PlaySessionID = p.PlaySessionID
+		}
+		if p.Path != "" {
+			merged.Path = p.Path
+			merged.IsStrm = p.IsStrm
+		}
+		merged.UpdatedAt = now
+		p = &merged
+	}
+	st.profiles[key] = p
+	// Keep latest per item only for requests that carry no MediaSourceId; an
+	// explicit different version is never substituted.
 	st.latest[p.ClientIP+"|"+p.ItemID] = p
+	st.trimLocked()
 }
 
 // lookup returns the exact selected source profile if one exists. When the
@@ -141,6 +340,7 @@ func (st *mediaProfileStore) putProfile(p *MediaProfile) {
 func (st *mediaProfileStore) lookup(clientIP, itemID, msid, psid string) *MediaProfile {
 	st.mu.Lock()
 	defer st.mu.Unlock()
+	st.pruneLocked(time.Now())
 	cp := func(p *MediaProfile) *MediaProfile {
 		if p == nil {
 			return nil
@@ -183,64 +383,173 @@ func (st *mediaProfileStore) setPlaySession(clientIP, psid, msid, itemID string)
 	}
 }
 
-func (st *mediaProfileStore) updateProgress(clientIP string, itemID, msid, psid string, paused *bool) {
+func (st *mediaProfileStore) updateProgress(clientIP string, u ProgressUpdate) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	now := time.Now()
 	keys := []string{}
-	if psid != "" {
-		keys = append(keys, playbackKey(clientIP, psid, ""))
+	if u.PlaySessionID != "" {
+		keys = append(keys, playbackKey(clientIP, u.PlaySessionID, ""))
 	}
-	if msid != "" {
-		keys = append(keys, playbackKey(clientIP, "", msid))
+	if u.MediaSourceID != "" {
+		keys = append(keys, playbackKey(clientIP, "", u.MediaSourceID))
+	}
+	if len(keys) == 0 && u.ItemID != "" {
+		keys = append(keys, clientIP+"|it|"+u.ItemID)
+	}
+	if len(keys) == 0 {
+		return
 	}
 	for _, k := range keys {
-		cur := st.playback[k]
-		if paused != nil {
-			cur.Paused = *paused
+		cur, ok := st.playback[k]
+		if !ok {
+			cur.PlaybackRate = 1
+		}
+		if u.Paused != nil {
+			cur.Paused = *u.Paused
+		}
+		if u.HasPosition {
+			cur.PositionTicks = u.PositionTicks
+			cur.HasPosition = true
+		}
+		if u.HasPlaybackRate && u.PlaybackRate > 0 {
+			cur.PlaybackRate = u.PlaybackRate
+		}
+		if u.PlayMethod != "" {
+			cur.PlayMethod = u.PlayMethod
+		}
+		if u.ItemID != "" {
+			cur.ItemID = u.ItemID
+		}
+		if u.MediaSourceID != "" {
+			cur.MediaSourceID = u.MediaSourceID
+		}
+		if u.PlaySessionID != "" {
+			cur.PlaySessionID = u.PlaySessionID
 		}
 		cur.UpdatedAt = now
 		st.playback[k] = cur
 	}
+	st.pruneLocked(now)
+	st.trimLocked()
 }
 
-func (st *mediaProfileStore) isPaused(clientIP, psid, msid string) bool {
+func (st *mediaProfileStore) snapshotPlayback(clientIP, psid, msid string) (playbackState, bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	now := time.Now()
-	check := func(k string) (bool, bool) {
+	check := func(k string) (playbackState, bool) {
 		v, ok := st.playback[k]
-		if !ok || now.Sub(v.UpdatedAt) > 30*time.Second {
-			return false, false
+		if !ok || v.UpdatedAt.IsZero() || now.Sub(v.UpdatedAt) > playbackTTL {
+			return playbackState{}, false
 		}
-		return v.Paused, true
+		return v, true
 	}
 	if psid != "" {
 		if p, ok := check(playbackKey(clientIP, psid, "")); ok {
-			return p
+			return p, true
 		}
 	}
 	if msid != "" {
 		if p, ok := check(playbackKey(clientIP, "", msid)); ok {
-			return p
+			return p, true
 		}
 	}
-	return false
+	return playbackState{}, false
 }
 
-// parseProgressBody parses a small playback progress JSON body. It never logs
-// or retains credentials.
-func parseProgressBody(body []byte) (itemID, msid, psid string, paused *bool) {
+func (st *mediaProfileStore) isPaused(clientIP, psid, msid string) bool {
+	p, ok := st.snapshotPlayback(clientIP, psid, msid)
+	return ok && p.Paused
+}
+
+func (st *mediaProfileStore) stats() (profiles, playback int) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	st.pruneLocked(time.Now())
+	return len(st.profiles), len(st.playback)
+}
+
+// parseProgressBody parses a small playback progress/profile JSON body. It
+// never logs or retains credentials.
+func parseProgressBody(body []byte) ProgressUpdate {
 	var d struct {
-		ItemID        string `json:"ItemId"`
-		MediaSourceID string `json:"MediaSourceId"`
-		PlaySessionID string `json:"PlaySessionId"`
-		IsPaused      *bool  `json:"IsPaused"`
+		ItemID        string   `json:"ItemId"`
+		MediaSourceID string   `json:"MediaSourceId"`
+		PlaySessionID string   `json:"PlaySessionId"`
+		IsPaused      *bool    `json:"IsPaused"`
+		PositionTicks *int64   `json:"PositionTicks"`
+		PlaybackRate  *float64 `json:"PlaybackRate"`
+		PlayMethod    string   `json:"PlayMethod"`
 	}
 	if json.Unmarshal(body, &d) != nil {
-		return "", "", "", nil
+		return ProgressUpdate{}
 	}
-	return d.ItemID, d.MediaSourceID, d.PlaySessionID, d.IsPaused
+	u := ProgressUpdate{
+		ItemID: d.ItemID, MediaSourceID: d.MediaSourceID, PlaySessionID: d.PlaySessionID,
+		Paused: d.IsPaused, PlayMethod: d.PlayMethod,
+	}
+	if d.PositionTicks != nil {
+		u.PositionTicks = *d.PositionTicks
+		u.HasPosition = true
+	}
+	if d.PlaybackRate != nil && *d.PlaybackRate > 0 {
+		u.PlaybackRate = *d.PlaybackRate
+		u.HasPlaybackRate = true
+	}
+	return u
+}
+
+// decodeJSONBody returns a JSON copy for parsing while leaving the original
+// HTTP body untouched for the client. Emby/ASP.NET commonly returns gzip when
+// the TV client advertises Accept-Encoding: gzip; parsing the compressed bytes
+// directly was the v0.4.0 bitrate-recognition root cause.
+func decodeJSONBody(raw []byte, contentEncoding string) ([]byte, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty body")
+	}
+	enc := strings.ToLower(strings.TrimSpace(contentEncoding))
+	// Content-Encoding may list multiple codings (rare for Emby); handle gzip
+	// and deflate and fail safely on anything unknown.
+	if strings.Contains(enc, "gzip") || (len(trimmed) >= 2 && trimmed[0] == 0x1f && trimmed[1] == 0x8b) {
+		zr, err := gzip.NewReader(bytes.NewReader(trimmed))
+		if err != nil {
+			return nil, fmt.Errorf("gzip reader: %w", err)
+		}
+		defer zr.Close()
+		b, err := io.ReadAll(io.LimitReader(zr, maxDecodedAPIBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("gzip decode: %w", err)
+		}
+		if len(b) > maxDecodedAPIBytes {
+			return nil, errors.New("decoded json too large")
+		}
+		return b, nil
+	}
+	if strings.Contains(enc, "deflate") {
+		if zr, err := zlib.NewReader(bytes.NewReader(trimmed)); err == nil {
+			defer zr.Close()
+			b, rerr := io.ReadAll(io.LimitReader(zr, maxDecodedAPIBytes+1))
+			if rerr == nil && len(b) <= maxDecodedAPIBytes {
+				return b, nil
+			}
+		}
+		fr := flate.NewReader(bytes.NewReader(trimmed))
+		defer fr.Close()
+		b, err := io.ReadAll(io.LimitReader(fr, maxDecodedAPIBytes+1))
+		if err != nil {
+			return nil, fmt.Errorf("deflate decode: %w", err)
+		}
+		if len(b) > maxDecodedAPIBytes {
+			return nil, errors.New("decoded json too large")
+		}
+		return b, nil
+	}
+	if enc != "" && enc != "identity" {
+		return nil, fmt.Errorf("unsupported content-encoding %q", enc)
+	}
+	return trimmed, nil
 }
 
 // readBoundedBody reads and restores a response body for small JSON endpoints.
@@ -264,6 +573,34 @@ func itemIDFromPath(p string) string {
 		}
 	}
 	return ""
+}
+
+// itemDetailID reports the item ID only for a single-item detail endpoint such
+// as /Users/{uid}/Items/{id} or /Items/{id}; collection endpoints return "".
+// The ID keeps its original case (Emby IDs are opaque strings) while path
+// keywords are matched case-insensitively.
+func itemDetailID(p string) string {
+	trimmed := strings.TrimSpace(p)
+	lp := strings.ToLower(trimmed)
+	if strings.Contains(lp, "playbackinfo") || strings.Contains(lp, "/images/") ||
+		strings.Contains(lp, "/stream") || strings.Contains(lp, "/download") ||
+		strings.Contains(lp, "/similar") || strings.Contains(lp, "/children") ||
+		strings.Contains(lp, "/seasons") || strings.Contains(lp, "/episodes") ||
+		strings.Contains(lp, "/criticreviews") || strings.Contains(lp, "/theme") {
+		return ""
+	}
+	parts := strings.Split(strings.Trim(trimmed, "/"), "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	if !strings.EqualFold(parts[len(parts)-2], "items") {
+		return ""
+	}
+	id := strings.TrimSpace(parts[len(parts)-1])
+	if id == "" || strings.ContainsAny(id, "?=&/") {
+		return ""
+	}
+	return id
 }
 
 func mediaHintFromRequest(clientIP, itemID, path string, q url.Values) MediaHint {

@@ -309,6 +309,10 @@ type originState struct {
 	lastCSRF    string
 	apiTokens   []string
 	streamCalls int
+	// Optional compressed JSON API responses for media-capture tests.
+	playbackInfoGzip []byte
+	itemDetailGzip   []byte
+	playbackInfoReqs int
 }
 
 func (os *originState) setMediaURL(u string) {
@@ -335,6 +339,29 @@ func (os *originState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == "/Users/u1/Items":
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"Items":[{"Id":"item1","Name":"Test Movie","Type":"Movie"}]}`))
+	case strings.HasSuffix(r.URL.Path, "/PlaybackInfo") && (r.Method == http.MethodPost || r.Method == http.MethodGet):
+		os.mu.Lock()
+		body := append([]byte(nil), os.playbackInfoGzip...)
+		os.playbackInfoReqs++
+		os.mu.Unlock()
+		if len(body) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(body)
+	case r.URL.Path == "/Users/u1/Items/item1" && r.Method == http.MethodGet:
+		os.mu.Lock()
+		body := append([]byte(nil), os.itemDetailGzip...)
+		os.mu.Unlock()
+		if len(body) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(body)
 	case r.URL.Path == "/Videos/item1/stream":
 		os.mu.Lock()
 		os.streamCalls++

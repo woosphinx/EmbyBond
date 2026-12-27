@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"sync"
 	"time"
 
@@ -24,21 +23,47 @@ type AdaptiveExitReport struct {
 }
 
 // AdaptiveReport is the per-session, sanitized explanation of scheduling
-// decisions: target derivation, demand/backpressure state, active priority
-// tiers and the measured effective contribution of each exit.
+// decisions. It distinguishes:
+//   - DeliveredMbps: actual ordered bytes written to the client (recent 3s);
+//   - EffectiveMbps: sum of per-exit measured upstream chunk throughput in the
+//     recent window (a capacity estimate / upper bound, never proof of playback
+//     delivery);
+//   - TargetMbps: the derived target. Unknown-bitrate smart sessions carry a
+//     non-mandatory reference and learn demand from real playback signals.
 type AdaptiveReport struct {
-	Mode                 string               `json:"mode"`
-	TargetMbps           float64              `json:"target_mbps"`
-	TargetSource         string               `json:"target_source"`
-	BitrateMbps          float64              `json:"bitrate_mbps,omitempty"`
-	BitrateSource        string               `json:"bitrate_source"`
-	MediaSourceKind      string               `json:"media_source_kind,omitempty"`
-	MediaSourceID        string               `json:"media_source_id,omitempty"`
-	ItemID               string               `json:"item_id,omitempty"`
-	EffectiveMbps        float64              `json:"effective_mbps"`
+	Mode                   string  `json:"mode"`
+	TargetMbps             float64 `json:"target_mbps"`
+	TargetSource           string  `json:"target_source"`
+	TargetMandatory        bool    `json:"target_mandatory"`
+	TargetStatus           string  `json:"target_status"`
+	TargetMet              bool    `json:"target_met"`
+	BitrateMbps            float64 `json:"bitrate_mbps,omitempty"`
+	BitrateSource          string  `json:"bitrate_source"`
+	BitrateConfidence      float64 `json:"bitrate_confidence,omitempty"`
+	BitrateConfidenceLevel string  `json:"bitrate_confidence_level,omitempty"`
+	LearningSamples        int     `json:"learning_samples,omitempty"`
+	LearningWindowSec      float64 `json:"learning_window_sec,omitempty"`
+	LearningMediaSec       float64 `json:"learning_media_sec,omitempty"`
+	LearningNote           string  `json:"learning_note,omitempty"`
+	MediaSourceKind        string  `json:"media_source_kind,omitempty"`
+	MediaSourceID          string  `json:"media_source_id,omitempty"`
+	ItemID                 string  `json:"item_id,omitempty"`
+	PlaybackRate           float64 `json:"playback_rate,omitempty"`
+	RangeTotalBytes        int64   `json:"range_total_bytes,omitempty"`
+	// EffectiveMbps is the sum of measured per-exit upstream throughput samples.
+	EffectiveMbps float64 `json:"effective_mbps"`
+	// DeliveredMbps is ordered delivery to the client over the recent 3s window.
 	DeliveredMbps        float64              `json:"delivered_mbps"`
-	DemandState          string               `json:"demand_state"` // demand | backpressure | paused | idle | local_resource
-	TargetMet            bool                 `json:"target_met"`
+	DeliveredWindowSec   float64              `json:"delivered_window_sec"`
+	DeliveredAverageMbps float64              `json:"delivered_average_mbps,omitempty"`
+	HeadWaitRatio        float64              `json:"head_wait_ratio,omitempty"`
+	BackpressureRatio    float64              `json:"backpressure_ratio,omitempty"`
+	BufferedBytes        int64                `json:"buffered_bytes,omitempty"`
+	DemandState          string               `json:"demand_state"`            // startup|demand|backpressure|paused|cached|local_resource
+	SupplyState          string               `json:"supply_state"`            // sufficient|shortage|observing|no_demand|local_limited
+	ProgressState        string               `json:"progress_state"`          // ok|paused|missing
+	UpgradeState         string               `json:"upgrade_state,omitempty"` // idle|waiting|validating|drain_probe|cooldown
+	ValidationExit       string               `json:"validation_exit,omitempty"`
 	Backpressure         bool                 `json:"backpressure"`
 	LocalResourceLimited bool                 `json:"local_resource_limited"`
 	Reason               string               `json:"reason"`
@@ -70,6 +95,20 @@ func (g *rateGate) setRate(bytesPerSec float64, now time.Time) {
 	g.rate = bytesPerSec
 	if g.tokens > g.burst {
 		g.tokens = g.burst
+	}
+}
+
+// resetForGap clears stale tokens/rate when an exit becomes active again or
+// enters a drain probe.
+func (g *rateGate) resetForGap(now time.Time, unlimited bool, bytesPerSec float64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.unlimited = unlimited
+	g.rate = bytesPerSec
+	g.tokens = 0
+	g.last = now
+	if g.burst <= 0 {
+		g.burst = 1
 	}
 }
 
@@ -134,6 +173,27 @@ type schedExit struct {
 	reason    string
 }
 
+type headWaitSample struct {
+	at    time.Time
+	total int64
+}
+
+type validationState struct {
+	active          bool
+	candidate       *schedExit
+	started         time.Time
+	beforeOrdered   float64
+	beforeTotalEff  float64
+	beforeWaitRatio float64
+}
+
+type drainState struct {
+	active    bool
+	target    *schedExit
+	started   time.Time
+	failSince time.Time
+}
+
 type adaptiveScheduler struct {
 	s  *Server
 	mu sync.Mutex
@@ -147,28 +207,43 @@ type adaptiveScheduler struct {
 	psid     string
 	msid     string
 
-	order   []*schedExit
-	notify  chan struct{}
-	started time.Time
+	order         []*schedExit
+	notify        chan struct{}
+	started       time.Time
+	rangeTotal    int64
+	estimator     *consumptionEstimator
+	learning      learningEstimate
+	progressState string
+	lastPaused    bool
 
-	shortageSince time.Time
-	recoverySince time.Time
-	lastTick      time.Time
-	prevBusyNanos int64
-	prevEval      time.Time
-	lastReason    string
-	report        AdaptiveReport
-	closed        bool
+	shortageSince  time.Time
+	stableSince    time.Time
+	nonDemandSince time.Time
+	lastTick       time.Time
+	prevBusyNanos  int64
+	prevEval       time.Time
+	hwHistory      []headWaitSample
+	lastReason     string
+	report         AdaptiveReport
+	closed         bool
+
+	validation      validationState
+	drain           drainState
+	noBenefitUntil  time.Time
+	noBenefitReason string
 }
 
 func newScheduler(s *Server, sess *sessionRun, m *mapping, active []*Exit, hint MediaHint, clientIP string) *adaptiveScheduler {
 	mode := s.cfg.Mode
+	if mode == "" {
+		mode = "legacy"
+	}
 	sc := &adaptiveScheduler{
 		s: s, mode: mode, cfg: s.cfg, sess: sess, m: m,
 		clientIP: clientIP, psid: hint.PlaySessionID, msid: hint.MediaSourceID,
 		notify: make(chan struct{}), started: time.Now(),
 	}
-	sc.target = s.resolveTarget(clientIP, hint)
+	sc.estimator = newConsumptionEstimator(sess, sc.started)
 	if hint.PlaySessionID == "" && hint.Profile != nil {
 		sc.psid = hint.Profile.PlaySessionID
 	}
@@ -193,7 +268,7 @@ func newScheduler(s *Server, sess *sessionRun, m *mapping, active []*Exit, hint 
 			se.reason = "legacy static round-robin"
 		}
 	} else if len(sc.order) > 0 {
-		// Always begin with P1 (the highest-priority healthy configured exit).
+		// Always begin with the highest-priority healthy configured exit.
 		first := sc.order[0]
 		for _, se := range sc.order {
 			if se.e.healthyNow() {
@@ -209,13 +284,14 @@ func newScheduler(s *Server, sess *sessionRun, m *mapping, active []*Exit, hint 
 		first.reason = "initial highest-priority exit"
 		for _, se := range sc.order {
 			if se != first {
-				se.reason = "standby: waiting for higher-priority shortage"
+				se.reason = "standby: waiting for measured demand shortage"
 			}
 		}
 		sc.lastReason = fmt.Sprintf("起播从 P%d（%s）开始", first.e.Priority, first.e.Name)
 	}
 	sc.lastTick = sc.started
-	sc.updateReportLocked(sc.started, "demand")
+	sc.refreshTargetLocked(sc.started)
+	sc.updateReportLocked(sc.started, "startup", 0, 0, 0, 0, "observing", "observing", false)
 	sc.emit("schedule-start", sc.lastReason)
 	return sc
 }
@@ -231,14 +307,31 @@ func (sc *adaptiveScheduler) wakeLocked() {
 	sc.notify = make(chan struct{})
 }
 
+func (sc *adaptiveScheduler) setRangeTotal(total int64) {
+	sc.mu.Lock()
+	sc.rangeTotal = total
+	now := time.Now()
+	sc.refreshTargetLocked(now)
+	sc.mu.Unlock()
+}
+
 func (sc *adaptiveScheduler) activeExits() []*Exit {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
 	out := make([]*Exit, 0, len(sc.order))
 	for _, se := range sc.order {
-		if se.active && se.e.healthyNow() {
-			out = append(out, se.e)
+		if !se.active || !se.e.healthyNow() {
+			continue
 		}
+		if sc.drain.active && se == sc.drain.target {
+			continue
+		}
+		if se.limited && se.gate != nil {
+			if q := se.gate.currentRateMbps(); !se.gate.isUnlimited() && q <= 0.05 {
+				continue
+			}
+		}
+		out = append(out, se.e)
 	}
 	if len(out) == 0 {
 		for _, se := range sc.order {
@@ -265,10 +358,13 @@ func (sc *adaptiveScheduler) chooseExit(ctx context.Context, expected int) (*Exi
 			sc.mu.Unlock()
 			return nil, context.Canceled
 		}
-		// First pass: give active, gap-limited lower-priority exits their token
-		// allowance. Otherwise a high-priority pool could consume every worker.
+		// First pass: gap-limited lower-priority exits. Even if a high-priority
+		// exit is idle, a lower exit may only consume its small gap allowance.
 		for _, se := range sc.order {
 			if !se.active || !se.limited || se.gate == nil || !se.e.healthyNow() || se.inflight >= sc.cfg.ExitConcurrency {
+				continue
+			}
+			if sc.drain.active && se == sc.drain.target {
 				continue
 			}
 			ok, wait := se.gate.tryReserve(float64(expected), now)
@@ -320,8 +416,8 @@ func (sc *adaptiveScheduler) doneExit(e *Exit) {
 	sc.mu.Unlock()
 }
 
-// observe records a successful, validated chunk completion. Failed, redundant
-// and hedge-discarded bytes are excluded from effective capacity accounting.
+// observe records a successful, validated upstream chunk completion. Failed,
+// redundant and hedge-discarded bytes are excluded from effective capacity.
 func (sc *adaptiveScheduler) observe(e *Exit, upBytes int64, ended time.Time) {
 	if upBytes <= 0 {
 		return
@@ -339,22 +435,86 @@ func (sc *adaptiveScheduler) observe(e *Exit, upBytes int64, ended time.Time) {
 	sc.mu.Unlock()
 }
 
+func (sc *adaptiveScheduler) activeCountLocked() int {
+	n := 0
+	for _, se := range sc.order {
+		if se.active {
+			n++
+		}
+	}
+	return n
+}
+
+func (sc *adaptiveScheduler) highestActiveLocked() *schedExit {
+	var best *schedExit
+	for _, se := range sc.order {
+		if se.active && (best == nil || se.e.Priority < best.e.Priority) {
+			best = se
+		}
+	}
+	return best
+}
+
+func (sc *adaptiveScheduler) lowestActiveLocked() *schedExit {
+	var low *schedExit
+	for _, se := range sc.order {
+		if se.active && (low == nil || se.e.Priority > low.e.Priority) {
+			low = se
+		}
+	}
+	return low
+}
+
+func (sc *adaptiveScheduler) deactivateLocked(se *schedExit, reason string, now time.Time) {
+	if se == nil {
+		return
+	}
+	se.active = false
+	se.reason = reason
+	if se.gate != nil {
+		se.gate.resetForGap(now, false, 0)
+	}
+}
+
+func (sc *adaptiveScheduler) cancelValidationLocked(reason string, rollback bool, now time.Time) {
+	if !sc.validation.active {
+		return
+	}
+	cand := sc.validation.candidate
+	if rollback && cand != nil && cand.active {
+		sc.deactivateLocked(cand, reason, now)
+	}
+	sc.validation = validationState{}
+}
+
+func (sc *adaptiveScheduler) clearDrainLocked(now time.Time, reason string) {
+	if !sc.drain.active {
+		return
+	}
+	target := sc.drain.target
+	sc.drain = drainState{}
+	if target != nil && target.active {
+		target.reason = reason
+		if target.gate != nil {
+			target.gate.resetForGap(now, false, 0)
+		}
+	}
+}
+
 // onExitFailure places a failing exit in cooldown and immediately promotes the
-// next healthy lower-priority exit so a stall/start timeout can fail over fast.
+// next healthy lower-priority exit so a stall/start timeout fails over fast.
 func (sc *adaptiveScheduler) onExitFailure(e *Exit, permanent bool) {
 	if sc.mode == "legacy" {
 		e.markCooldown(sc.cfg.Cooldown())
 		return
 	}
+	now := time.Now()
 	sc.mu.Lock()
 	var failed *schedExit
-	activeCount := 0
 	for _, se := range sc.order {
 		if se.e == e {
 			failed = se
-		}
-		if se.active {
-			activeCount++
+			break
 		}
 	}
 	if failed == nil {
@@ -364,36 +524,74 @@ func (sc *adaptiveScheduler) onExitFailure(e *Exit, permanent bool) {
 	e.markCooldown(sc.cfg.Cooldown())
 	wasActive := failed.active
 	if wasActive {
-		failed.active = false
-		failed.reason = "fault: cooling down"
-		activeCount--
+		if sc.validation.active && sc.validation.candidate == failed {
+			sc.validation = validationState{}
+		}
+		if sc.drain.active && sc.drain.target == failed {
+			sc.drain = drainState{}
+		}
+		sc.deactivateLocked(failed, "fault: cooling down", now)
 		sc.lastReason = fmt.Sprintf("P%d（%s）故障，进入冷却并切换备用线路", e.Priority, e.Name)
 	}
-	if activeCount == 0 {
+	if sc.activeCountLocked() == 0 {
 		for _, se := range sc.order {
 			if se == failed || se.e.inCooldown() || !se.e.healthyNow() {
 				continue
 			}
 			se.active = true
-			se.enabledAt = time.Now()
+			se.enabledAt = now
 			se.reason = "failover"
 			if se.gate != nil {
-				se.gate.setUnlimited(true, time.Now())
-				se.gate.setRate(0, time.Now())
+				se.gate.resetForGap(now, true, 0)
 			}
-			activeCount++
-			sc.lastReason = fmt.Sprintf(" P%d（%s）立即补位", se.e.Priority, se.e.Name)
+			sc.lastReason += fmt.Sprintf("，P%d（%s）立即补位", se.e.Priority, se.e.Name)
 			break
 		}
 	}
 	sc.shortageSince = time.Time{}
-	sc.recoverySince = time.Time{}
+	sc.stableSince = time.Time{}
 	sc.wakeLocked()
 	reason := sc.lastReason
 	sc.mu.Unlock()
 	if wasActive {
 		sc.emit("schedule-failover", reason)
 	}
+}
+
+// recordHeadWaitLocked appends the cumulative ordered-delivery wait counter to
+// a short rolling history and returns the wait fraction over the last 3s. A
+// rolling window avoids losing a long head-of-line wait as soon as the next
+// 300ms tick arrives.
+func (sc *adaptiveScheduler) recordHeadWaitLocked(now time.Time, total int64) float64 {
+	sc.hwHistory = append(sc.hwHistory, headWaitSample{at: now, total: total})
+	cutoff := now.Add(-3 * time.Second)
+	drop := 0
+	for drop < len(sc.hwHistory) && sc.hwHistory[drop].at.Before(cutoff) {
+		drop++
+	}
+	if drop > 0 {
+		sc.hwHistory = append([]headWaitSample(nil), sc.hwHistory[drop:]...)
+	}
+	if len(sc.hwHistory) > 16 {
+		sc.hwHistory = append([]headWaitSample(nil), sc.hwHistory[len(sc.hwHistory)-16:]...)
+	}
+	if len(sc.hwHistory) < 2 {
+		return 0
+	}
+	oldest := sc.hwHistory[0]
+	span := now.Sub(oldest.at)
+	if span < 500*time.Millisecond {
+		return 0
+	}
+	delta := total - oldest.total
+	if delta <= 0 {
+		return 0
+	}
+	ratio := float64(delta) / float64(span.Nanoseconds())
+	if ratio > 1 {
+		ratio = 1
+	}
+	return ratio
 }
 
 func (sc *adaptiveScheduler) effectiveLocked(se *schedExit, now time.Time, window time.Duration) float64 {
@@ -414,11 +612,60 @@ func (sc *adaptiveScheduler) effectiveLocked(se *schedExit, now time.Time, windo
 	if denom < time.Second {
 		denom = time.Second
 	}
+	if bytes <= 0 {
+		return 0
+	}
 	return float64(bytes) * 8 / denom.Seconds() / 1e6
 }
 
-// evaluate runs every 250-500 ms from the aggregate loop. It never blocks on
-// I/O and does not create goroutines.
+// refreshTargetLocked re-resolves the dynamic target from the freshest metadata,
+// learned HTTP total length, playback rate and observed-consumption estimate.
+func (sc *adaptiveScheduler) refreshTargetLocked(now time.Time) {
+	progress, hasProg := sc.s.profiles.snapshotPlayback(sc.clientIP, sc.psid, sc.msid)
+	if hasProg && progress.ItemID != "" && sc.m.hint.ItemID != "" && progress.ItemID != sc.m.hint.ItemID {
+		hasProg = false
+	}
+	paused := hasProg && progress.Paused
+	rate := 1.0
+	if hasProg && progress.PlaybackRate > 0 {
+		rate = normalizeRate(progress.PlaybackRate)
+	}
+	sc.lastPaused = paused
+	switch {
+	case paused:
+		sc.progressState = "paused"
+	case hasProg:
+		sc.progressState = "ok"
+	default:
+		sc.progressState = "missing"
+	}
+	base := sc.s.resolveTargetWithTotal(sc.clientIP, sc.m.hint, sc.rangeTotal, rate)
+	if sc.mode == "smart" && base.TargetSource == "adaptive-reference" {
+		est := sc.estimator.observe(now, progress, hasProg, paused)
+		sc.learning = est
+		if est.Mbps > 0 && !paused {
+			t := est.Mbps * sc.cfg.SafetyFactor * rate
+			if sc.cfg.MaxTargetMbps > 0 && t > sc.cfg.MaxTargetMbps {
+				t = sc.cfg.MaxTargetMbps
+			}
+			base.BitrateMbps = est.Mbps
+			base.BitrateSource = BitrateSourceObserved
+			base.BitrateConfidence = est.Confidence
+			base.TargetMbps = t
+			base.TargetSource = "adaptive-learned"
+			base.Mandatory = false
+			base.PlaybackRate = rate
+		}
+	} else if sc.mode == "smart" {
+		sc.learning = learningEstimate{Reason: "已有可信码率来源，无需消耗估算"}
+	} else {
+		sc.learning = learningEstimate{Reason: "非智能模式"}
+	}
+	sc.target = base
+}
+
+// evaluate runs every ~300 ms from the aggregate loop. It never blocks on I/O
+// and never starts goroutines.
 func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	sc.mu.Lock()
 	if sc.closed {
@@ -428,61 +675,81 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	}
 	sc.lastTick = now
 	if sc.mode == "legacy" {
-		sc.updateReportLocked(now, "demand")
+		sc.refreshTargetLocked(now)
+		sc.updateReportLocked(now, "demand", sc.sess.recentDeliveredMbps(now, 3*time.Second), 0, 0, 0, "observing", "legacy", false)
 		rep := sc.report
 		sc.wakeLocked()
 		sc.mu.Unlock()
 		return rep
 	}
+	sc.refreshTargetLocked(now)
 
-	// Backpressure, pause and local-resource state are explicit first-class
-	// states: none of them may be misclassified as upstream bandwidth shortage.
-	// Contiguous blocked write >=900ms OR spending most of the interval blocked
-	// in ResponseWriter.Write indicates the downstream client is not consuming.
-	bp := sc.sess.writerStallDuration() >= 900*time.Millisecond
 	busyNow := sc.sess.writerBusyTotalNanos()
-	if sc.prevEval.IsZero() {
-		sc.prevEval = now
-		sc.prevBusyNanos = busyNow
-	}
-	if now.Sub(sc.prevEval) >= 300*time.Millisecond {
+	headNow := sc.sess.headWaitTotalNanos()
+	wall := now.Sub(sc.prevEval)
+	var busyRatio float64
+	if !sc.prevEval.IsZero() && wall > 0 {
 		busyDelta := busyNow - sc.prevBusyNanos
-		wall := now.Sub(sc.prevEval)
-		if busyDelta > 0 && float64(busyDelta) >= 0.65*float64(wall.Nanoseconds()) {
-			bp = true
+		if busyDelta < 0 {
+			busyDelta = 0
 		}
+		busyRatio = float64(busyDelta) / float64(wall.Nanoseconds())
+	}
+	if sc.prevEval.IsZero() || wall >= 250*time.Millisecond {
 		sc.prevEval = now
 		sc.prevBusyNanos = busyNow
 	}
-	paused := sc.s.profiles.isPaused(sc.clientIP, sc.psid, sc.msid)
+	waitRatio := sc.recordHeadWaitLocked(now, headNow)
+
+	// Explicit demand states. Backpressure/pause/local limits can never be
+	// misread as upstream shortage.
+	bp := sc.sess.writerStallDuration() >= 900*time.Millisecond ||
+		(wall >= 250*time.Millisecond && busyRatio >= 0.65)
+	clientLimited := wall >= 250*time.Millisecond && busyRatio >= 0.45
+	ownBuf := sc.sess.bufferedBytes()
+	winBytes := sc.cfg.WindowBytes()
+	bst := sc.s.bufferStats()
 	localLimited := false
-	if st := sc.s.bufferStats(); st.LimitBytes > 0 && st.UsedBytes*100 >= st.LimitBytes*95 && !bp {
-		localLimited = true
+	if bst.LimitBytes > 0 && bst.UsedBytes*100 >= bst.LimitBytes*95 {
+		// If this session itself holds most of the budget because of its window
+		// cap, that is cache-full (backpressure-ish); otherwise it is shared
+		// local resource pressure from other sessions.
+		if !(winBytes > 0 && ownBuf*100 >= winBytes*85) {
+			localLimited = true
+		}
 	}
-	demand := "demand"
-	if paused {
-		demand = "paused"
-	} else if bp {
-		demand = "backpressure"
-	} else if localLimited {
-		demand = "local_resource"
+	state := "demand"
+	switch {
+	case sc.lastPaused:
+		state = "paused"
+	case bp || clientLimited:
+		state = "backpressure"
+	case localLimited:
+		state = "local_resource"
+	case winBytes > 0 && ownBuf*100 >= winBytes*80 && waitRatio < 0.15:
+		state = "cached"
+	}
+	ready := now.Sub(sc.started) >= sc.cfg.StartWindow()
+	if state == "demand" && !ready {
+		state = "startup"
 	}
 
-	// Remove failed/expired-cooldown active lines.
-	activeCount := 0
+	// Remove failed/cooling active lines.
 	changed := false
 	for _, se := range sc.order {
 		if se.active && se.e.inCooldown() {
-			se.active = false
-			se.reason = "fault: cooling down"
+			if sc.validation.active && sc.validation.candidate == se {
+				sc.validation = validationState{}
+			}
+			if sc.drain.active && sc.drain.target == se {
+				sc.drain = drainState{}
+			}
+			sc.deactivateLocked(se, "fault: cooling down", now)
 			changed = true
 		}
-		if se.active {
-			activeCount++
-		}
 	}
-	// If nothing is active, promote the highest-priority healthy candidate.
-	if activeCount == 0 {
+	// Never leave the session with zero active lines.
+	if sc.activeCountLocked() == 0 {
 		for _, se := range sc.order {
 			if se.e.inCooldown() || !se.e.healthyNow() {
 				continue
@@ -491,15 +758,12 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			se.enabledAt = now
 			se.reason = "recovery replacement"
 			if se.gate != nil {
-				se.gate.setUnlimited(true, now)
-				se.gate.setRate(0, now)
+				se.gate.resetForGap(now, true, 0)
 			}
-			activeCount = 1
 			changed = true
 			break
 		}
 	}
-
 	// Re-admit a recovered higher-priority line above the current lowest active
 	// one in its original priority position.
 	maxActivePriority := 0
@@ -520,21 +784,74 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		se.reason = "higher-priority line recovered"
 		if se.gate != nil {
 			se.gate.setUnlimited(true, now)
-			se.gate.setRate(0, now)
 		}
-		activeCount++
+		if sc.drain.active {
+			sc.clearDrainLocked(now, "drain canceled: higher-priority line recovered")
+		}
 		changed = true
-		sc.lastReason = fmt.Sprintf("P%d（%s）恢复健康，按原优先级回归", se.e.Priority, se.e.Name)
+		sc.lastReason = fmt.Sprintf("P%d（%s）恢复健康，按原优先级回归与接管", se.e.Priority, se.e.Name)
 		sc.emit("schedule-recover", sc.lastReason)
 		sc.shortageSince = time.Time{}
-		sc.recoverySince = time.Time{}
+		sc.stableSince = time.Time{}
 		break
 	}
 
-	if demand != "demand" {
+	// Non-demand states: never upgrade; release unnecessary lower-priority lines
+	// after a short grace period so no throughput is wasted during backpressure,
+	// pause or a full cache.
+	if state != "demand" && state != "startup" {
+		if sc.validation.active {
+			// Inconclusive because demand disappeared; do not penalize the exit.
+			sc.cancelValidationLocked("validation canceled: no active demand", false, now)
+		}
+		if sc.drain.active {
+			sc.clearDrainLocked(now, "drain canceled: no active demand")
+		}
 		sc.shortageSince = time.Time{}
-		sc.recoverySince = time.Time{}
-		sc.updateReportLocked(now, demand)
+		sc.stableSince = time.Time{}
+		if sc.nonDemandSince.IsZero() {
+			sc.nonDemandSince = now
+		}
+		releaseGrace := 1500 * time.Millisecond
+		if sc.activeCountLocked() > 1 && now.Sub(sc.nonDemandSince) >= releaseGrace {
+			keep := sc.highestActiveLocked()
+			released := 0
+			for _, se := range sc.order {
+				if se.active && se != keep {
+					sc.deactivateLocked(se, "standby: released during "+state, now)
+					released++
+				}
+			}
+			if released > 0 {
+				changed = true
+				if keep != nil {
+					keep.reason = "kept during " + state
+				}
+				sc.lastReason = fmt.Sprintf("当前无额外下载需求（%s），已释放 %d 条低优先级线路，仅保留 P%d", stateZh(state), released, keepPriority(keep))
+				sc.emit("schedule-downgrade", sc.lastReason)
+				sc.nonDemandSince = now
+			}
+		}
+		supply, tstatus := stateSupplyAndStatus(state, false, false)
+		sc.updateReportLocked(now, state, sc.sess.recentDeliveredMbps(now, 3*time.Second),
+			sc.totalEffectiveLocked(now), waitRatio, busyRatio, supply, tstatus, changed)
+		sc.lastReportExtras(now, state, waitRatio, busyRatio)
+		rep := sc.report
+		if changed {
+			sc.wakeLocked()
+		}
+		sc.mu.Unlock()
+		return rep
+	}
+	sc.nonDemandSince = time.Time{}
+	if state == "startup" {
+		// Keep the first window on P1 unless failover happened; startup is
+		// explicitly not a shortage signal.
+		sc.shortageSince = time.Time{}
+		supply, tstatus := stateSupplyAndStatus(state, false, false)
+		sc.updateReportLocked(now, state, sc.sess.recentDeliveredMbps(now, 3*time.Second),
+			sc.totalEffectiveLocked(now), waitRatio, busyRatio, supply, tstatus, changed)
+		sc.lastReportExtras(now, state, waitRatio, busyRatio)
 		rep := sc.report
 		if changed {
 			sc.wakeLocked()
@@ -543,7 +860,7 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		return rep
 	}
 
-	// Compute per-exit effective capacity and total active contribution.
+	// Active demand path.
 	window := 3 * time.Second
 	eff := make(map[string]float64, len(sc.order))
 	var totalEff float64
@@ -554,19 +871,235 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			totalEff += v
 		}
 	}
-	target := sc.target.TargetMbps
-	ready := now.Sub(sc.started) >= sc.cfg.StartWindow()
+	ordered := sc.sess.recentDeliveredMbps(now, 3*time.Second)
+	holEvidence := waitRatio >= 0.20
+	target := sc.target
+	mandatory := target.Mandatory && target.TargetMbps > 0
+	learned := target.TargetSource == "adaptive-learned" && target.TargetMbps > 0
 
-	// Gap-limited token buckets: every lower-priority active line only gets the
-	// remaining target after all higher-priority active lines are counted.
+	var shortage bool
+	switch {
+	case mandatory:
+		shortage = ordered < target.TargetMbps*0.92
+	case learned:
+		shortage = holEvidence && ordered < target.TargetMbps*0.95
+	default:
+		shortage = holEvidence
+	}
+	shortage = shortage && !clientLimited && !sc.lastPaused && !localLimited
+
+	// 1) Finish an upgrade validation started by a previous evaluation.
+	if sc.validation.active {
+		valWindow := 2 * sc.cfg.UpgradeWait()
+		if valWindow < time.Second {
+			valWindow = time.Second
+		}
+		if valWindow > 8*time.Second {
+			valWindow = 8 * time.Second
+		}
+		if now.Sub(sc.validation.started) >= valWindow {
+			cand := sc.validation.candidate
+			v := sc.validation
+			sc.validation = validationState{}
+			orderedGain := ordered > v.beforeOrdered*1.10+0.5
+			targetNowMet := mandatory && ordered >= target.TargetMbps*0.92 && v.beforeOrdered < target.TargetMbps*0.92
+			waitRelief := v.beforeWaitRatio >= 0.15 && waitRatio < v.beforeWaitRatio*0.65 && ordered >= v.beforeOrdered*1.02
+			beneficial := orderedGain || targetNowMet || waitRelief
+			if beneficial {
+				sc.lastReason = fmt.Sprintf("新增 P%d 验证有效：有序交付 %.1f→%.1f Mbps，等待占比 %.0f%%→%.0f%%",
+					candPriority(cand), v.beforeOrdered, ordered, v.beforeWaitRatio*100, waitRatio*100)
+				sc.emit("schedule-validate-pass", sc.lastReason)
+				sc.shortageSince = now // require another full wait before another tier
+				sc.stableSince = time.Time{}
+			} else {
+				if cand != nil && cand.active {
+					sc.deactivateLocked(cand, "standby: added exit showed no measured delivery benefit", now)
+					changed = true
+				}
+				cooldown := sc.cfg.Cooldown()
+				if cooldown < 8*time.Second {
+					cooldown = 8 * time.Second
+				}
+				sc.noBenefitUntil = now.Add(cooldown)
+				sc.noBenefitReason = fmt.Sprintf("P%d 加入后有序交付未改善（%.1f→%.1f Mbps），已回退；可能受源站、本地性能或客户端读取限制",
+					candPriority(cand), v.beforeOrdered, ordered)
+				sc.lastReason = sc.noBenefitReason
+				sc.emit("schedule-validate-fail", sc.lastReason)
+				sc.shortageSince = time.Time{}
+				sc.stableSince = time.Time{}
+			}
+		}
+	} else if !now.Before(sc.noBenefitUntil) {
+		sc.noBenefitReason = ""
+	}
+
+	// 2) Drain probe / active minimization: lower the lowest-priority line's
+	// allowance to zero, verify the higher-priority lines still satisfy actual
+	// demand for recovery_observe_ms, then release it. If shortage returns, restore.
+	if sc.drain.active {
+		if !sc.drain.target.active || !sc.drain.target.e.healthyNow() {
+			sc.clearDrainLocked(now, "drain canceled: target unavailable")
+		} else {
+			failSignal := false
+			if mandatory || learned {
+				failSignal = ordered < target.TargetMbps*0.92
+			} else {
+				failSignal = holEvidence
+			}
+			if failSignal {
+				if sc.drain.failSince.IsZero() {
+					sc.drain.failSince = now
+				}
+				if now.Sub(sc.drain.failSince) >= 900*time.Millisecond {
+					t := sc.drain.target
+					sc.drain = drainState{}
+					if t.gate != nil {
+						t.gate.resetForGap(now, false, 0)
+					}
+					t.reason = "restored: higher-priority lines insufficient during drain"
+					sc.lastReason = fmt.Sprintf("降低 P%d 配额后实际供给不足，已恢复上一稳定配置", t.e.Priority)
+					sc.emit("schedule-drain-fail", sc.lastReason)
+					sc.shortageSince = now
+					sc.stableSince = time.Time{}
+					changed = true
+				}
+			} else {
+				sc.drain.failSince = time.Time{}
+				if now.Sub(sc.drain.started) >= sc.cfg.RecoveryObserve() {
+					t := sc.drain.target
+					sc.drain = drainState{}
+					if t.active {
+						sc.deactivateLocked(t, "standby: higher-priority lines verified sufficient", now)
+						changed = true
+					}
+					sc.lastReason = fmt.Sprintf("P%d 降低配额后仍稳定满足需求（恢复观察 %.0fs），已退出", t.e.Priority, sc.cfg.RecoveryObserve().Seconds())
+					sc.emit("schedule-downgrade", sc.lastReason)
+					sc.stableSince = time.Time{}
+				}
+			}
+		}
+	} else if !sc.validation.active && sc.activeCountLocked() > 1 {
+		lowest := sc.lowestActiveLocked()
+		if lowest != nil && now.Sub(lowest.enabledAt) >= minDuration(sc.cfg.Cooldown(), sc.cfg.RecoveryObserve()) {
+			var higher float64
+			for _, se := range sc.order {
+				if se.active && se != lowest {
+					higher += eff[se.e.Name]
+				}
+			}
+			startProbe := false
+			switch {
+			case mandatory:
+				startProbe = higher >= target.TargetMbps*0.95
+			case learned:
+				startProbe = higher >= target.TargetMbps*0.90 && !holEvidence
+			default:
+				if !shortage {
+					if sc.stableSince.IsZero() {
+						sc.stableSince = now
+					}
+					startProbe = now.Sub(sc.stableSince) >= sc.cfg.RecoveryObserve()
+				} else {
+					sc.stableSince = time.Time{}
+				}
+			}
+			if startProbe {
+				sc.drain = drainState{active: true, target: lowest, started: now}
+				if lowest.gate != nil {
+					lowest.gate.resetForGap(now, false, 0)
+				}
+				lowest.reason = "draining: temporarily zero quota to verify higher-priority capacity"
+				sc.lastReason = fmt.Sprintf("稳定后验证 P1..P%d 是否足够：临时将 P%d 配额降为 0",
+					lowest.e.Priority-1, lowest.e.Priority)
+				sc.emit("schedule-drain-start", sc.lastReason)
+				changed = true
+			}
+		}
+	}
+
+	// 3) Upgrade only on sustained genuine shortage, after validating that the
+	// previously added exit actually helped.
+	if !sc.validation.active && !sc.drain.active {
+		if shortage {
+			if sc.shortageSince.IsZero() {
+				sc.shortageSince = now
+			}
+			if ready && now.Sub(sc.shortageSince) >= sc.cfg.UpgradeWait() && !now.Before(sc.noBenefitUntil) {
+				var candidate *schedExit
+				for _, se := range sc.order {
+					if se.active || se.e.inCooldown() || !se.e.healthyNow() {
+						continue
+					}
+					candidate = se
+					break
+				}
+				if candidate != nil {
+					beforeOrdered, beforeEff, beforeWait := ordered, totalEff, waitRatio
+					candidate.active = true
+					candidate.enabledAt = now
+					candidate.reason = "validating: fills measured bandwidth gap"
+					if candidate.gate != nil {
+						candidate.gate.resetForGap(now, false, 0)
+					}
+					sc.validation = validationState{
+						active: true, candidate: candidate, started: now,
+						beforeOrdered: beforeOrdered, beforeTotalEff: beforeEff, beforeWaitRatio: beforeWait,
+					}
+					changed = true
+					switch {
+					case mandatory:
+						sc.lastReason = fmt.Sprintf("持续供给不足（实际交付 %.1f/%.1f Mbps），启用 P%d（%s）验证收益",
+							ordered, target.TargetMbps, candidate.e.Priority, candidate.e.Name)
+					case learned:
+						sc.lastReason = fmt.Sprintf("供给不足且等待关键块（实际交付 %.1f/%.1f Mbps，等待占比 %.0f%%），启用 P%d 验证收益",
+							ordered, target.TargetMbps, waitRatio*100, candidate.e.Priority)
+					default:
+						sc.lastReason = fmt.Sprintf("未知码率下持续等待关键数据块（等待占比 %.0f%%，实际交付 %.1f Mbps），启用 P%d（%s）验证收益",
+							waitRatio*100, ordered, candidate.e.Priority, candidate.e.Name)
+					}
+					sc.emit("schedule-upgrade", sc.lastReason)
+					sc.shortageSince = time.Time{}
+					sc.stableSince = time.Time{}
+				}
+			}
+		} else {
+			sc.shortageSince = time.Time{}
+			if sc.stableSince.IsZero() {
+				sc.stableSince = now
+			}
+		}
+	}
+
+	// 4) Gap quotas: top active priority unlimited; every lower active line gets
+	// only the remaining gap after all higher-priority active lines' measured
+	// effective throughput. A drain-probe target keeps a zero allowance.
 	topActivePriority := 0
 	for _, se := range sc.order {
 		if se.active && (topActivePriority == 0 || se.e.Priority < topActivePriority) {
 			topActivePriority = se.e.Priority
 		}
 	}
+	gateTarget := target.TargetMbps
+	if gateTarget <= 0 {
+		gateTarget = float64(sc.cfg.FallbackBitrateMbps)
+	}
+	// Unknown-bitrate sessions use the fallback only as a reference, never as
+	// a hard ceiling. When ordered delivery still waits on head-of-line chunks
+	// even though the currently active lines reach that reference, let the next
+	// tier supplement the observed shortfall. Priority reservation (higher
+	// lines stay unlimited/first) is unchanged.
+	if !target.Mandatory && target.TargetSource == "adaptive-reference" && (shortage || holEvidence) && totalEff*1.25 > gateTarget {
+		gateTarget = totalEff * 1.25
+	}
+	if sc.cfg.MaxTargetMbps > 0 && gateTarget > float64(sc.cfg.MaxTargetMbps) {
+		gateTarget = float64(sc.cfg.MaxTargetMbps)
+	}
 	for _, se := range sc.order {
 		if !se.active || se.gate == nil {
+			continue
+		}
+		if sc.drain.active && se == sc.drain.target {
+			se.gate.resetForGap(now, false, 0)
 			continue
 		}
 		if se.e.Priority == topActivePriority {
@@ -580,112 +1113,165 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 				higher += eff[hs.e.Name]
 			}
 		}
-		remaining := target - higher
+		remaining := gateTarget - higher
 		if remaining < 0 {
 			remaining = 0
 		}
 		se.gate.setRate(remaining*1e6/8.0, now)
 	}
 
-	// Upgrade one priority tier when genuine demand is short of target.
-	if target > 0 && totalEff < target*0.92 {
-		if sc.shortageSince.IsZero() {
-			sc.shortageSince = now
+	// Supply/target status for UI and decisions. Unknown or non-mandatory
+	// targets never produce a false "target not met" alarm.
+	supply, tstatus := "observing", "unknown_adaptive"
+	switch {
+	case mandatory:
+		if shortage {
+			supply, tstatus = "shortage", "short"
+		} else {
+			supply, tstatus = "sufficient", "met"
 		}
-		if ready && now.Sub(sc.shortageSince) >= sc.cfg.UpgradeWait() {
-			var candidate *schedExit
-			for _, se := range sc.order {
-				if se.active {
-					continue
-				}
-				if se.e.inCooldown() || !se.e.healthyNow() {
-					continue
-				}
-				candidate = se
-				break
-			}
-			if candidate != nil {
-				candidate.active = true
-				candidate.enabledAt = now
-				candidate.reason = "fills remaining capacity gap"
-				if candidate.gate != nil {
-					candidate.gate = &rateGate{burst: float64(sc.cfg.ChunkSize())}
-					candidate.gate.setRate(0, now)
-					candidate.gate.setUnlimited(false, now)
-				}
-				activeCount++
-				changed = true
-				sc.shortageSince = time.Time{}
-				sc.recoverySince = time.Time{}
-				sc.lastReason = fmt.Sprintf("有效吞吐 %.1f/%.1f Mbps 持续不足，启用 P%d（%s）补缺口",
-					totalEff, target, candidate.e.Priority, candidate.e.Name)
-				sc.emit("schedule-upgrade", sc.lastReason)
-			}
+	case learned:
+		if shortage {
+			supply, tstatus = "shortage", "short"
+		} else if ordered >= target.TargetMbps*0.90 && !holEvidence {
+			supply, tstatus = "sufficient", "estimate_sufficient"
+		} else {
+			supply, tstatus = "observing", "estimate_observing"
 		}
-	} else {
-		sc.shortageSince = time.Time{}
-	}
-
-	// Recovery drain: P4 -> P3 -> P2 leaves only after the higher-priority
-	// active lines alone have supplied the target for the observation window.
-	if activeCount > 1 && target > 0 {
-		var lowest *schedExit
-		for _, se := range sc.order {
-			if se.active && (lowest == nil || se.e.Priority > lowest.e.Priority) {
-				lowest = se
-			}
-		}
-		if lowest != nil {
-			var higher float64
-			for _, se := range sc.order {
-				if se.active && se != lowest {
-					higher += eff[se.e.Name]
-				}
-			}
-			if higher >= target*0.98 {
-				if sc.recoverySince.IsZero() {
-					sc.recoverySince = now
-				}
-				minWork := sc.cfg.Cooldown()
-				if minWork > sc.cfg.RecoveryObserve() {
-					minWork = sc.cfg.RecoveryObserve()
-				}
-				if now.Sub(sc.recoverySince) >= sc.cfg.RecoveryObserve() && now.Sub(lowest.enabledAt) >= minWork {
-					lowest.active = false
-					lowest.reason = "higher-priority capacity sufficient"
-					lowest.e.markCooldown(sc.cfg.Cooldown())
-					activeCount--
-					changed = true
-					sc.recoverySince = time.Time{}
-					sc.shortageSince = time.Time{}
-					sc.lastReason = fmt.Sprintf("较高优先级线路已稳定满足 %.1f Mbps，退出 P%d（%s）",
-						target, lowest.e.Priority, lowest.e.Name)
-					sc.emit("schedule-downgrade", sc.lastReason)
-				}
-			} else {
-				sc.recoverySince = time.Time{}
-			}
+	default:
+		if shortage {
+			supply, tstatus = "shortage", "unknown_short"
+		} else {
+			supply, tstatus = "observing", "unknown_adaptive"
 		}
 	}
-
-	sc.updateReportLocked(now, demand)
+	sc.updateReportLocked(now, state, ordered, totalEff, waitRatio, busyRatio, supply, tstatus, changed)
+	sc.lastReportExtras(now, state, waitRatio, busyRatio)
+	rep := sc.report
 	if changed {
 		sc.wakeLocked()
 	}
-	rep := sc.report
 	sc.mu.Unlock()
 	return rep
 }
 
-func (sc *adaptiveScheduler) updateReportLocked(now time.Time, demand string) {
-	rep := AdaptiveReport{
-		Mode: sc.mode, TargetMbps: round1(sc.target.TargetMbps), TargetSource: sc.target.TargetSource,
-		BitrateMbps: round1(sc.target.BitrateMbps), BitrateSource: sc.target.BitrateSource,
-		MediaSourceKind: sc.target.SourceKind, MediaSourceID: sc.msid, ItemID: sc.targetItem(),
-		DemandState: demand, Backpressure: demand == "backpressure",
-		LocalResourceLimited: demand == "local_resource", Reason: sc.lastReason,
+func stateZh(state string) string {
+	switch state {
+	case "backpressure":
+		return "客户端反压"
+	case "paused":
+		return "暂停/停止"
+	case "cached":
+		return "缓存可能充足"
+	case "local_resource":
+		return "本地资源受限"
 	}
+	return state
+}
+
+func stateSupplyAndStatus(state string, shortage, learned bool) (string, string) {
+	switch state {
+	case "paused", "backpressure", "cached":
+		return "no_demand", "not_applicable_" + state
+	case "local_resource":
+		return "local_limited", "not_applicable_local_resource"
+	case "startup":
+		return "observing", "startup"
+	}
+	return "observing", "observing"
+}
+
+func keepPriority(se *schedExit) int {
+	if se == nil {
+		return 0
+	}
+	return se.e.Priority
+}
+
+func candPriority(se *schedExit) int {
+	if se == nil {
+		return 0
+	}
+	return se.e.Priority
+}
+
+func minDuration(a, b time.Duration) time.Duration {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func (sc *adaptiveScheduler) totalEffectiveLocked(now time.Time) float64 {
 	var total float64
+	for _, se := range sc.order {
+		if se.active {
+			total += sc.effectiveLocked(se, now, 3*time.Second)
+		}
+	}
+	return total
+}
+
+// lastReportExtras fills runtime-only report fields that depend on live session
+// counters; it is called after updateReportLocked in evaluate paths.
+func (sc *adaptiveScheduler) lastReportExtras(now time.Time, state string, waitRatio, busyRatio float64) {
+	rep := sc.report
+	rep.HeadWaitRatio = round3(waitRatio)
+	rep.BackpressureRatio = round3(busyRatio)
+	rep.BufferedBytes = sc.sess.bufferedBytes()
+	if state == "backpressure" {
+		rep.Backpressure = true
+	}
+	if state == "local_resource" {
+		rep.LocalResourceLimited = true
+	}
+	sc.report = rep
+	if sc.sess != nil {
+		sc.sess.setAdaptive(&rep)
+	}
+}
+
+func (sc *adaptiveScheduler) updateReportLocked(now time.Time, demand string, ordered, totalEff, waitRatio, busyRatio float64, supply, targetStatus string, changed bool) {
+	_ = changed
+	rep := AdaptiveReport{
+		Mode: sc.mode, TargetMbps: round2(sc.target.TargetMbps), TargetSource: sc.target.TargetSource,
+		TargetMandatory: sc.target.Mandatory,
+		BitrateMbps:     round2(sc.target.BitrateMbps), BitrateSource: sc.target.BitrateSource,
+		BitrateConfidence: round3(sc.target.BitrateConfidence),
+		MediaSourceKind:   sc.target.SourceKind, MediaSourceID: sc.msid, ItemID: sc.targetItem(),
+		PlaybackRate: sc.target.PlaybackRate, RangeTotalBytes: sc.target.RangeTotalBytes,
+		DemandState: demand, Backpressure: demand == "backpressure",
+		LocalResourceLimited: demand == "local_resource",
+		SupplyState:          supply, TargetStatus: targetStatus, ProgressState: sc.progressState,
+		DeliveredMbps: round1(ordered), DeliveredWindowSec: 3,
+		HeadWaitRatio: round3(waitRatio), BackpressureRatio: round3(busyRatio),
+		BufferedBytes: sc.sess.bufferedBytes(), Reason: sc.lastReason,
+		Exits: make([]AdaptiveExitReport, 0, len(sc.order)),
+	}
+	if sc.mode == "smart" && sc.target.TargetSource != "adaptive-reference" {
+		if sc.target.BitrateSource == BitrateSourceObserved {
+			rep.LearningSamples = sc.learning.Samples
+			rep.LearningWindowSec = round1(sc.learning.WindowSec)
+			rep.LearningMediaSec = round1(sc.learning.MediaSec)
+			rep.LearningNote = sc.learning.Reason
+			rep.BitrateConfidenceLevel = sc.learning.Level
+		} else {
+			rep.BitrateConfidenceLevel = confidenceLevel(sc.target.BitrateConfidence)
+			rep.LearningNote = "使用 Emby/媒体响应提供的码率信息"
+		}
+	} else if sc.mode == "smart" {
+		rep.LearningSamples = sc.learning.Samples
+		rep.LearningWindowSec = round1(sc.learning.WindowSec)
+		rep.LearningMediaSec = round1(sc.learning.MediaSec)
+		rep.LearningNote = sc.learning.Reason
+		if rep.LearningNote == "" {
+			rep.LearningNote = "等待可信的连续播放进度样本"
+		}
+		if sc.progressState != "ok" {
+			rep.LearningNote = "播放进度" + map[string]string{"paused": "暂停", "missing": "缺失或过期"}[sc.progressState] + "，保持未知码率"
+		}
+	}
+	// Per-exit measured throughput and state.
 	window := 3 * time.Second
 	for _, se := range sc.order {
 		v := sc.effectiveLocked(se, now, window)
@@ -701,38 +1287,72 @@ func (sc *adaptiveScheduler) updateReportLocked(now time.Time, demand string) {
 			Name: se.e.Name, ID: se.e.ID, Priority: se.e.Priority, Active: se.active,
 			State: st, InFlight: se.inflight, EffectiveMbps: round1(v), Reason: se.reason,
 		}
-		if se.active {
-			total += v
-		}
 		if se.gate != nil && se.active {
-			row.GateMbps = round1(se.gate.currentRateMbps())
 			if se.gate.isUnlimited() {
 				row.GateMbps = 0
+			} else {
+				row.GateMbps = round1(se.gate.currentRateMbps())
 			}
 		}
 		rep.Exits = append(rep.Exits, row)
 	}
-	rep.EffectiveMbps = round1(total)
-	if sum := sc.sess.snapshotDeliveredMbps(now); sum >= 0 {
-		rep.DeliveredMbps = round1(sum)
-	}
-	if rep.TargetMbps <= 0 {
-		rep.TargetMet = true
-	} else {
-		rep.TargetMet = total >= rep.TargetMbps*0.95
-	}
-	if sc.mode != "legacy" {
-		if rep.BitrateSource == "unknown" {
-			rep.BitrateSource = "unknown(兜底目标)"
+	rep.EffectiveMbps = round1(totalEff)
+	rep.DeliveredAverageMbps = round1(sc.sess.averageDeliveredMbps(now))
+	// Upgrade state.
+	switch {
+	case sc.validation.active:
+		rep.UpgradeState = "validating"
+		rep.ValidationExit = sc.validation.candidate.e.Name
+	case sc.drain.active:
+		rep.UpgradeState = "drain_probe"
+	case sc.mode == "smart" && !now.Before(sc.noBenefitUntil):
+		if sc.shortageSince.IsZero() {
+			rep.UpgradeState = "idle"
+		} else {
+			rep.UpgradeState = "waiting"
 		}
+	case sc.mode == "smart":
+		rep.UpgradeState = "cooldown"
+		if sc.noBenefitReason != "" {
+			rep.Reason = sc.noBenefitReason
+		}
+	default:
+		rep.UpgradeState = "idle"
 	}
-	if sc.lastReason == "" {
-		rep.Reason = "等待需求"
+	// TargetMet is compatibility-friendly: true means "satisfied or not an
+	// alarm condition", never "shortage". UI uses TargetStatus for exact wording.
+	switch targetStatus {
+	case "short", "unknown_short":
+		rep.TargetMet = false
+	default:
+		rep.TargetMet = true
+	}
+	if rep.TargetMbps <= 0 && sc.mode != "legacy" {
+		rep.TargetMet = true
+	}
+	if rep.Reason == "" {
+		if sc.mode == "legacy" {
+			rep.Reason = "旧版静态轮询"
+		} else {
+			rep.Reason = "观察中"
+		}
 	}
 	sc.report = rep
 	if sc.sess != nil {
 		sc.sess.setAdaptive(&rep)
 	}
+}
+
+func confidenceLevel(c float64) string {
+	switch {
+	case c >= 0.85:
+		return "high"
+	case c >= 0.55:
+		return "medium"
+	case c > 0:
+		return "low"
+	}
+	return ""
 }
 
 func (sc *adaptiveScheduler) targetItem() string {
@@ -775,41 +1395,71 @@ func (sc *adaptiveScheduler) targetExitPriority(name string) int {
 	return 0
 }
 
+// resolveTarget keeps the historical helper signature for tests/older callers.
 func (s *Server) resolveTarget(clientIP string, hint MediaHint) TargetInfo {
+	return s.resolveTargetWithTotal(clientIP, hint, 0, 1)
+}
+
+// resolveTargetWithTotal resolves only explicit/authoritative media bitrate
+// tiers. Observed-consumption learning is layered on top by the scheduler so
+// it can remain a clearly labelled estimate.
+func (s *Server) resolveTargetWithTotal(clientIP string, hint MediaHint, rangeTotal int64, playbackRate float64) TargetInfo {
 	cfg := s.cfg
 	mode := cfg.Mode
 	if mode == "" {
 		mode = "legacy"
 	}
+	rate := normalizeRate(playbackRate)
 	if mode == "legacy" {
-		return TargetInfo{TargetSource: "legacy", BitrateSource: "unknown"}
+		return TargetInfo{TargetSource: "legacy", BitrateSource: BitrateSourceUnknown}
 	}
 	p := hint.Profile
-	if p == nil {
-		p = s.profiles.lookup(clientIP, hint.ItemID, hint.MediaSourceID, hint.PlaySessionID)
+	if fp := s.profiles.lookup(clientIP, hint.ItemID, hint.MediaSourceID, hint.PlaySessionID); fp != nil {
+		p = fp
 	}
-	info := TargetInfo{BitrateSource: "unknown", SourceKind: "unknown"}
+	info := TargetInfo{
+		BitrateSource: BitrateSourceUnknown, SourceKind: "unknown",
+		PlaybackRate: rate, RangeTotalBytes: rangeTotal,
+	}
 	if p != nil {
 		if p.IsStrm {
 			info.SourceKind = "strm"
 		} else {
 			info.SourceKind = "file"
 		}
+		// Priority follows the product spec:
+		// 1) API total media bitrate
+		// 2) API real file size + duration
+		// 3) HTTP Content-Range full length + Emby duration
+		// 4) track bitrate sum from API metadata
 		switch {
 		case p.BitrateBps > 0:
 			info.BitrateMbps = float64(p.BitrateBps) / 1e6
-			info.BitrateSource = "api"
-		case !p.IsStrm && p.RunTimeTicks > 0 && p.SizeBytes > 0:
+			info.BitrateSource = BitrateSourceAPI
+			info.BitrateConfidence = 1.0
+		case !p.IsStrm && p.SizeBytes > 0 && p.RunTimeTicks > 0:
 			secs := float64(p.RunTimeTicks) / 1e7
 			if secs > 0 {
 				info.BitrateMbps = float64(p.SizeBytes) * 8 / secs / 1e6
-				info.BitrateSource = "estimated"
+				info.BitrateSource = BitrateSourceFileSize
+				info.BitrateConfidence = 0.90
 			}
-		case !p.IsStrm && p.StreamsBitrate > 0:
-			// Conservative track-based estimate; container overhead may make
-			// the real file transfer larger, so this is always labelled estimated.
+		case !p.IsStrm && rangeTotal > 0 && p.RunTimeTicks > 0:
+			secs := float64(p.RunTimeTicks) / 1e7
+			if secs > 0 {
+				info.BitrateMbps = float64(rangeTotal) * 8 / secs / 1e6
+				info.BitrateSource = BitrateSourceHTTPRange
+				info.BitrateConfidence = 0.85
+			}
+		case p.StreamsBitrate > 0:
 			info.BitrateMbps = float64(p.StreamsBitrate) / 1e6
-			info.BitrateSource = "estimated"
+			info.BitrateSource = BitrateSourceMediaMeta
+			info.BitrateConfidence = 0.60
+		}
+		if info.BitrateMbps <= 0 || info.BitrateMbps > 5000 {
+			info.BitrateMbps = 0
+			info.BitrateSource = BitrateSourceUnknown
+			info.BitrateConfidence = 0
 		}
 	}
 	if mode == "fixed" {
@@ -817,21 +1467,28 @@ func (s *Server) resolveTarget(clientIP string, hint MediaHint) TargetInfo {
 		if t <= 0 {
 			t = cfg.FallbackBitrateMbps
 		}
-		in := TargetInfo{
-			BitrateMbps: info.BitrateMbps, BitrateSource: info.BitrateSource, SourceKind: info.SourceKind,
-			TargetMbps: t, TargetSource: "fixed",
-		}
+		in := info
+		in.TargetMbps = t
+		in.TargetSource = "fixed"
+		in.Mandatory = true
 		return applyTargetCap(cfg, in)
 	}
-	// smart mode
-	in := TargetInfo{BitrateMbps: info.BitrateMbps, BitrateSource: info.BitrateSource, SourceKind: info.SourceKind}
-	if info.BitrateSource == "unknown" || info.BitrateMbps <= 0 {
+	if info.BitrateSource == BitrateSourceUnknown || info.BitrateMbps <= 0 {
+		in := info
+		in.BitrateSource = BitrateSourceUnknown
+		in.BitrateMbps = 0
+		in.BitrateConfidence = 0
+		// Keep the configured fallback only as a non-mandatory reference for
+		// gap gating; it must never trigger upgrades by itself.
 		in.TargetMbps = cfg.FallbackBitrateMbps
-		in.TargetSource = "config-fallback"
-	} else {
-		in.TargetMbps = info.BitrateMbps * cfg.SafetyFactor
-		in.TargetSource = "smart"
+		in.TargetSource = "adaptive-reference"
+		in.Mandatory = false
+		return applyTargetCap(cfg, in)
 	}
+	in := info
+	in.TargetMbps = info.BitrateMbps * cfg.SafetyFactor * rate
+	in.TargetSource = "bitrate-aware"
+	in.Mandatory = true
 	return applyTargetCap(cfg, in)
 }
 
@@ -844,6 +1501,14 @@ func applyTargetCap(cfg *config.Config, in TargetInfo) TargetInfo {
 
 func round1(v float64) float64 {
 	return float64(int64(v*10+0.5)) / 10
+}
+
+func round2(v float64) float64 {
+	return float64(int64(v*100+0.5)) / 100
+}
+
+func round3(v float64) float64 {
+	return float64(int64(v*1000+0.5)) / 1000
 }
 
 var errNoExit = errors.New("no healthy exit available")
@@ -863,6 +1528,3 @@ func (sc *adaptiveScheduler) selectRetryExit(owner *Exit, permanent bool) *Exit 
 	}
 	return owner
 }
-
-var _ = strings.TrimSpace
-var _ = errNoExit

@@ -314,20 +314,77 @@ type AdminAdaptiveExit struct {
 }
 
 type AdminAdaptive struct {
-	Mode                 string              `json:"mode"`
-	TargetMbps           float64             `json:"target_mbps"`
-	TargetSource         string              `json:"target_source"`
-	BitrateMbps          float64             `json:"bitrate_mbps,omitempty"`
-	BitrateSource        string              `json:"bitrate_source"`
-	MediaSourceKind      string              `json:"media_source_kind,omitempty"`
-	EffectiveMbps        float64             `json:"effective_mbps"`
+	Mode                   string  `json:"mode"`
+	TargetMbps             float64 `json:"target_mbps"`
+	TargetSource           string  `json:"target_source"`
+	TargetMandatory        bool    `json:"target_mandatory"`
+	TargetStatus           string  `json:"target_status,omitempty"`
+	BitrateMbps            float64 `json:"bitrate_mbps,omitempty"`
+	BitrateSource          string  `json:"bitrate_source"`
+	BitrateConfidence      float64 `json:"bitrate_confidence,omitempty"`
+	BitrateConfidenceLevel string  `json:"bitrate_confidence_level,omitempty"`
+	LearningSamples        int     `json:"learning_samples,omitempty"`
+	LearningWindowSec      float64 `json:"learning_window_sec,omitempty"`
+	LearningMediaSec       float64 `json:"learning_media_sec,omitempty"`
+	LearningNote           string  `json:"learning_note,omitempty"`
+	MediaSourceKind        string  `json:"media_source_kind,omitempty"`
+	MediaSourceID          string  `json:"media_source_id,omitempty"`
+	ItemID                 string  `json:"item_id,omitempty"`
+	PlaybackRate           float64 `json:"playback_rate,omitempty"`
+	RangeTotalBytes        int64   `json:"range_total_bytes,omitempty"`
+	// EffectiveMbps is the sum of measured per-exit upstream chunk throughput.
+	EffectiveMbps float64 `json:"effective_mbps"`
+	// DeliveredMbps is ordered delivery to the client over the recent 3s window.
 	DeliveredMbps        float64             `json:"delivered_mbps"`
+	DeliveredWindowSec   float64             `json:"delivered_window_sec,omitempty"`
+	DeliveredAverageMbps float64             `json:"delivered_average_mbps,omitempty"`
+	HeadWaitRatio        float64             `json:"head_wait_ratio,omitempty"`
+	BackpressureRatio    float64             `json:"backpressure_ratio,omitempty"`
+	BufferedBytes        int64               `json:"buffered_bytes,omitempty"`
 	DemandState          string              `json:"demand_state"`
+	SupplyState          string              `json:"supply_state,omitempty"`
+	ProgressState        string              `json:"progress_state,omitempty"`
+	UpgradeState         string              `json:"upgrade_state,omitempty"`
+	ValidationExit       string              `json:"validation_exit,omitempty"`
 	TargetMet            bool                `json:"target_met"`
 	Backpressure         bool                `json:"backpressure"`
 	LocalResourceLimited bool                `json:"local_resource_limited"`
 	Reason               string              `json:"reason"`
 	Exits                []AdminAdaptiveExit `json:"exits"`
+}
+
+// AdminMediaCapture and AdminMediaDiagnostics mirror the credential-free
+// capture counters exposed by the local proxy status endpoint.
+type AdminMediaCapture struct {
+	At           string `json:"at,omitempty"`
+	Status       int    `json:"status,omitempty"`
+	RawBytes     int    `json:"raw_bytes,omitempty"`
+	Encoding     string `json:"encoding,omitempty"`
+	DecodedBytes int    `json:"decoded_bytes,omitempty"`
+	Parsed       int    `json:"parsed_sources,omitempty"`
+	HadBitrate   bool   `json:"had_bitrate,omitempty"`
+	HadSize      bool   `json:"had_size,omitempty"`
+	HadDuration  bool   `json:"had_duration,omitempty"`
+	Error        string `json:"error,omitempty"`
+}
+
+type AdminMediaDiagnostics struct {
+	PlaybackInfoSeen     int64              `json:"playback_info_seen"`
+	PlaybackInfoOK       int64              `json:"playback_info_ok"`
+	PlaybackInfoCanceled int64              `json:"playback_info_canceled"`
+	PlaybackInfoError    int64              `json:"playback_info_error"`
+	PlaybackInfoGzip     int64              `json:"playback_info_gzip"`
+	PlaybackInfoParsed   int64              `json:"playback_info_parsed"`
+	ItemInfoSeen         int64              `json:"item_info_seen"`
+	ItemInfoOK           int64              `json:"item_info_ok"`
+	ItemInfoGzip         int64              `json:"item_info_gzip"`
+	ItemInfoParsed       int64              `json:"item_info_parsed"`
+	ItemInfoError        int64              `json:"item_info_error"`
+	StoredProfiles       int                `json:"stored_profiles"`
+	StoredPlaybackStates int                `json:"stored_playback_states"`
+	LastLookup           string             `json:"last_lookup,omitempty"`
+	LastPlaybackInfo     *AdminMediaCapture `json:"last_playback_info,omitempty"`
+	LastItemInfo         *AdminMediaCapture `json:"last_item_info,omitempty"`
 }
 
 type TrafficExitRow struct {
@@ -376,20 +433,22 @@ type LatestSession struct {
 }
 
 type State struct {
-	Version       string         `json:"version"`
-	Now           string         `json:"now"`
-	LANIP         string         `json:"lan_ip"`
-	AdminListen   string         `json:"admin_listen"`
-	AdminURL      string         `json:"admin_url"`
-	Proxy         ProxyState     `json:"proxy"`
-	Exits         ExitsState     `json:"exits"`
-	Nodes         []NodeView     `json:"nodes"`
-	Unsupported   int            `json:"unsupported_nodes"`
-	SuggestedPort int            `json:"suggested_port"`
-	Services      ServiceState   `json:"services"`
-	LatestSession *LatestSession `json:"latest_session,omitempty"`
-	Traffic       TrafficState   `json:"traffic"`
-	Errors        []string       `json:"errors,omitempty"`
+	Version          string                 `json:"version"`
+	Now              string                 `json:"now"`
+	LANIP            string                 `json:"lan_ip"`
+	AdminListen      string                 `json:"admin_listen"`
+	AdminURL         string                 `json:"admin_url"`
+	Proxy            ProxyState             `json:"proxy"`
+	Exits            ExitsState             `json:"exits"`
+	Nodes            []NodeView             `json:"nodes"`
+	Unsupported      int                    `json:"unsupported_nodes"`
+	SuggestedPort    int                    `json:"suggested_port"`
+	Services         ServiceState           `json:"services"`
+	LatestSession    *LatestSession         `json:"latest_session,omitempty"`
+	ActiveSessions   []LatestSession        `json:"active_sessions,omitempty"`
+	MediaDiagnostics *AdminMediaDiagnostics `json:"media_diagnostics,omitempty"`
+	Traffic          TrafficState           `json:"traffic"`
+	Errors           []string               `json:"errors,omitempty"`
 }
 
 func (a *Admin) nodes() ([]passwall.Node, error) {
@@ -546,7 +605,7 @@ func (a *Admin) State() State {
 	st.Services.Exits = enabledSlots > 0 && allUp
 	st.Services.Admin = true
 	if st.Proxy.Port > 0 {
-		st.LatestSession, st.Traffic = a.fetchStatus(st.Proxy.Host, st.Proxy.Port)
+		st.LatestSession, st.ActiveSessions, st.MediaDiagnostics, st.Traffic = a.fetchStatus(st.Proxy.Host, st.Proxy.Port)
 	}
 	// Proxy counters are keyed by stable NodeID only; fill display names from
 	// the configured exit slots (including disabled slots after restart).
@@ -685,26 +744,27 @@ type statusSessionRaw struct {
 	} `json:"exits"`
 }
 
-func (a *Admin) fetchStatus(host string, port int) (*LatestSession, TrafficState) {
+func (a *Admin) fetchStatus(host string, port int) (*LatestSession, []LatestSession, *AdminMediaDiagnostics, TrafficState) {
 	traffic := TrafficState{Exits: []TrafficExitRow{}}
 	u := fmt.Sprintf("http://%s:%d/__embybond/status", hostDial(host), port)
 	c := &http.Client{Timeout: 900 * time.Millisecond}
 	resp, err := c.Get(u)
 	if err != nil {
-		return nil, traffic
+		return nil, nil, nil, traffic
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil, traffic
+		return nil, nil, nil, traffic
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil, traffic
+		return nil, nil, nil, traffic
 	}
 	var raw struct {
-		ActiveSessions []statusSessionRaw `json:"active_sessions"`
-		RecentSessions []statusSessionRaw `json:"recent_sessions"`
-		Traffic        struct {
+		ActiveSessions   []statusSessionRaw     `json:"active_sessions"`
+		RecentSessions   []statusSessionRaw     `json:"recent_sessions"`
+		MediaDiagnostics *AdminMediaDiagnostics `json:"media_diagnostics"`
+		Traffic          struct {
 			Since string           `json:"since"`
 			Total int64            `json:"lifetime_total_bytes"`
 			Note  string           `json:"reset_note"`
@@ -712,7 +772,7 @@ func (a *Admin) fetchStatus(host string, port int) (*LatestSession, TrafficState
 		} `json:"traffic"`
 	}
 	if json.Unmarshal(b, &raw) != nil {
-		return nil, traffic
+		return nil, nil, nil, traffic
 	}
 	if raw.Traffic.Exits != nil {
 		traffic.Exits = raw.Traffic.Exits
@@ -720,6 +780,10 @@ func (a *Admin) fetchStatus(host string, port int) (*LatestSession, TrafficState
 	traffic.Since = raw.Traffic.Since
 	traffic.Total = raw.Traffic.Total
 	traffic.Note = raw.Traffic.Note
+	active := make([]LatestSession, 0, len(raw.ActiveSessions))
+	for i := range raw.ActiveSessions {
+		active = append(active, convertStatusSession(&raw.ActiveSessions[i]))
+	}
 	var last *statusSessionRaw
 	if len(raw.ActiveSessions) > 0 {
 		last = &raw.ActiveSessions[len(raw.ActiveSessions)-1]
@@ -727,9 +791,14 @@ func (a *Admin) fetchStatus(host string, port int) (*LatestSession, TrafficState
 		last = &raw.RecentSessions[len(raw.RecentSessions)-1]
 	}
 	if last == nil {
-		return nil, traffic
+		return nil, active, raw.MediaDiagnostics, traffic
 	}
-	ls := &LatestSession{
+	ls := convertStatusSession(last)
+	return &ls, active, raw.MediaDiagnostics, traffic
+}
+
+func convertStatusSession(last *statusSessionRaw) LatestSession {
+	ls := LatestSession{
 		Mode: last.Mode, Status: last.Status, Active: last.Active,
 		DeliveredMbps: last.DeliveredMbps, DeliveredBytes: last.DeliveredBytes,
 		ChunksOK: last.ChunksOK, ChunksFailed: last.ChunksFailed, Retries: last.Retries,
@@ -749,7 +818,7 @@ func (a *Admin) fetchStatus(host string, port int) (*LatestSession, TrafficState
 			ls.ExitBBytes, ls.ExitBUpstream = v.DeliveredBytes, v.UpstreamBytes
 		}
 	}
-	return ls, traffic
+	return ls
 }
 
 // ResetTraffic forwards a reset request to the local-only proxy stats endpoint.
