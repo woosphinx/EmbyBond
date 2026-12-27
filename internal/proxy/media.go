@@ -704,31 +704,72 @@ func (s *Server) probeMetadataLazy(ctx context.Context, m *mapping, clientHdr ht
 	return &meta, m.active, nil
 }
 
+type verifyOutcome struct {
+	ok         bool
+	reason     string
+	mismatch   bool
+	canceled   bool
+	inProgress bool
+	at         time.Time
+}
+
+func (o verifyOutcome) terminal() bool { return o.ok || o.mismatch }
+
 // verifyExitForMapping checks one standby candidate against the already
-// verified base entity (metadata + strong ETag / sampled hashes), deduplicating
-// concurrent checks for the same media+exit and caching successful results.
-func (s *Server) verifyExitForMapping(ctx context.Context, m *mapping, e *Exit) (bool, string) {
+// verified base entity (metadata + strong ETag / sampled hashes). Concurrent
+// checks for the same media+exit share one in-flight probe and reuse its
+// result instead of being reported as mismatches.
+func (s *Server) verifyExitForMapping(ctx context.Context, m *mapping, e *Exit) verifyOutcome {
 	if m == nil || e == nil {
-		return false, "missing mapping or exit"
+		return verifyOutcome{reason: "missing mapping or exit", at: time.Now()}
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	m.probeMu.Lock()
 	if m.meta == nil {
 		m.probeMu.Unlock()
-		return false, "no base metadata"
+		return verifyOutcome{reason: "no base metadata", at: time.Now()}
 	}
 	meta := *m.meta
 	clientHdr := m.clientHdr
 	m.probeMu.Unlock()
 
 	m.verifyMu.Lock()
+	if m.verifyFlights == nil {
+		m.verifyFlights = map[string]chan struct{}{}
+	}
+	if m.verifyResults == nil {
+		m.verifyResults = map[string]verifyOutcome{}
+	}
 	if t, ok := m.verifiedExits[e.Name]; ok && time.Since(t) < 2*time.Minute {
 		m.verifyMu.Unlock()
-		return true, ""
+		return verifyOutcome{ok: true, at: t}
 	}
-	if m.verifyingExits[e.Name] {
+	if res, ok := m.verifyResults[e.Name]; ok {
+		age := time.Since(res.at)
+		if (res.mismatch && age < 5*time.Minute) || (res.ok && age < 2*time.Minute) || (!res.mismatch && !res.ok && age < 3*time.Second) {
+			m.verifyMu.Unlock()
+			return res
+		}
+	}
+	if ch, ok := m.verifyFlights[e.Name]; ok {
 		m.verifyMu.Unlock()
-		return false, "verification already in progress"
+		select {
+		case <-ch:
+			m.verifyMu.Lock()
+			res, ok := m.verifyResults[e.Name]
+			m.verifyMu.Unlock()
+			if ok {
+				return res
+			}
+			return verifyOutcome{inProgress: true, reason: "verification already in progress", at: time.Now()}
+		case <-ctx.Done():
+			return verifyOutcome{canceled: true, reason: "verification canceled", at: time.Now()}
+		}
 	}
+	ch := make(chan struct{})
+	m.verifyFlights[e.Name] = ch
 	if m.verifyingExits == nil {
 		m.verifyingExits = map[string]bool{}
 	}
@@ -737,42 +778,57 @@ func (s *Server) verifyExitForMapping(ctx context.Context, m *mapping, e *Exit) 
 	}
 	m.verifyingExits[e.Name] = true
 	m.verifyMu.Unlock()
-	defer func() {
+
+	finish := func(out verifyOutcome) verifyOutcome {
+		out.at = time.Now()
 		m.verifyMu.Lock()
 		delete(m.verifyingExits, e.Name)
+		delete(m.verifyFlights, e.Name)
+		if out.ok {
+			m.verifiedExits[e.Name] = out.at
+		}
+		m.verifyResults[e.Name] = out
+		close(ch)
 		m.verifyMu.Unlock()
-	}()
-	if ctx == nil {
-		ctx = context.Background()
+		return out
+	}
+
+	if ctx.Err() != nil {
+		return finish(verifyOutcome{canceled: true, reason: "verification canceled"})
+	}
+	if !isStrongETag(meta.etag) && s.cfg.EntityValidation == "strict" {
+		return finish(verifyOutcome{reason: "no strong ETag in strict mode; exit excluded", mismatch: true})
+	}
+	if meta.sampleFailed || len(meta.baseSamples) == 0 {
+		return finish(verifyOutcome{reason: "base content evidence unavailable; aggregation disabled", mismatch: true})
 	}
 	pctx, cancel := context.WithTimeout(ctx, s.cfg.ProbeTimeout())
 	defer cancel()
 	pctx = context.WithValue(pctx, ctxReqVerify, true)
-	// Strict mode without a strong ETag must never aggregate a second exit.
-	if !isStrongETag(meta.etag) && s.cfg.EntityValidation == "strict" {
-		return false, "no strong ETag in strict mode; exit excluded"
-	}
-	if meta.sampleFailed || len(meta.baseSamples) == 0 {
-		return false, "base content evidence unavailable; aggregation disabled"
-	}
 	hdr := externalHeaders(clientHdr, "bytes=0-0")
 	hdr.Del("If-Range")
 	o := s.probeOne(pctx, e, m, hdr)
 	if o.err != nil {
-		return false, "probe failed: " + sanitizeErr(o.err)
+		if ctx.Err() != nil || errors.Is(o.err, context.Canceled) || errors.Is(o.err, context.DeadlineExceeded) {
+			return finish(verifyOutcome{canceled: true, reason: "probe canceled: " + sanitizeErr(o.err)})
+		}
+		return finish(verifyOutcome{reason: "probe failed: " + sanitizeErr(o.err)})
 	}
 	if o.meta == nil || o.status != http.StatusPartialContent {
-		return false, fmt.Sprintf("non-206 probe status %d", o.status)
+		return finish(verifyOutcome{reason: fmt.Sprintf("non-206 probe status %d", o.status)})
 	}
 	if !metaConsistent(&meta, o.meta, meta.sampled) {
-		return false, "entity mismatch (length/validator/version differs)"
+		return finish(verifyOutcome{reason: "entity mismatch (length/validator/version differs)", mismatch: true})
 	}
 	candSamples, err := s.sampleHashes(pctx, e, m, &meta, clientHdr)
 	if err != nil {
-		return false, "content sample failed: " + sanitizeErr(err)
+		if ctx.Err() != nil {
+			return finish(verifyOutcome{canceled: true, reason: "content sample canceled: " + sanitizeErr(err)})
+		}
+		return finish(verifyOutcome{reason: "content sample failed: " + sanitizeErr(err)})
 	}
 	if !hashesEqual(meta.baseSamples, candSamples) {
-		return false, "same length/validator but sampled bytes differ"
+		return finish(verifyOutcome{reason: "same length/validator but sampled bytes differ", mismatch: true})
 	}
 	m.verifyMu.Lock()
 	m.verifiedExits[e.Name] = time.Now()
@@ -790,11 +846,14 @@ func (s *Server) verifyExitForMapping(ctx context.Context, m *mapping, e *Exit) 
 	}
 	m.probeMu.Unlock()
 	s.events.add(Event{Kind: "probe", Exit: e.Name, Status: http.StatusPartialContent, Msg: "standby exit verified on demand; aggregation allowed", Bytes: 1})
-	return true, ""
+	return finish(verifyOutcome{ok: true})
 }
 
 func (sc *adaptiveScheduler) startExitVerificationLocked(se *schedExit, now time.Time) bool {
-	if se == nil || sc.m == nil || se.verifyState == "verifying" {
+	if se == nil || sc.m == nil || se.verifyState == "verifying" || se.verifyState == "rejected" {
+		return false
+	}
+	if se.verified && sc.canUseExitLocked(se, now) {
 		return false
 	}
 	se.verifyState = "verifying"
@@ -806,13 +865,13 @@ func (sc *adaptiveScheduler) startExitVerificationLocked(se *schedExit, now time
 		ctx = context.Background()
 	}
 	go func() {
-		ok, reason := s.verifyExitForMapping(ctx, m, e)
-		sc.finishExitVerification(e, ok, reason)
+		out := s.verifyExitForMapping(ctx, m, e)
+		sc.finishExitVerification(e, out)
 	}()
 	return true
 }
 
-func (sc *adaptiveScheduler) finishExitVerification(e *Exit, ok bool, reason string) {
+func (sc *adaptiveScheduler) finishExitVerification(e *Exit, out verifyOutcome) {
 	now := time.Now()
 	sc.mu.Lock()
 	if sc.closed {
@@ -830,9 +889,20 @@ func (sc *adaptiveScheduler) finishExitVerification(e *Exit, ok bool, reason str
 		sc.mu.Unlock()
 		return
 	}
+	if out.inProgress {
+		// Another call already owns the probe; keep waiting state and let that
+		// completion publish the shared result.
+		sc.mu.Unlock()
+		return
+	}
 	se.verifyState = ""
-	if ok {
+	if out.ok {
 		se.verified = true
+		se.verifiedAt = now
+		if sc.m != nil && sc.m.meta != nil {
+			se.verifiedTotal = sc.m.meta.total
+			se.verifiedETag = sc.m.meta.etag
+		}
 		se.reason = "standby-verified: lazy entity verification passed"
 		if sc.activeCountLocked() == 0 {
 			se.active = true
@@ -844,9 +914,14 @@ func (sc *adaptiveScheduler) finishExitVerification(e *Exit, ok bool, reason str
 		}
 		sc.lastReason = fmt.Sprintf("P%d（%s）按需验证通过，允许参与聚合", se.e.Priority, se.e.Name)
 		sc.emit("schedule-verify-pass", sc.lastReason)
-	} else {
+	} else if out.canceled {
+		// Cancellation is not an entity mismatch and carries no penalty.
+		se.validationResult = "canceled"
+		se.reason = "verification canceled; eligible again on next demand"
+		sc.emit("schedule-verify-cancel", fmt.Sprintf("P%d（%s）按需验证已取消，未判定内容不一致", se.e.Priority, se.e.Name))
+	} else if out.mismatch {
 		se.verifyState = "rejected"
-		se.reason = "excluded: " + reason
+		se.reason = "excluded: " + out.reason
 		se.lastValidationTime = now
 		se.validationResult = "entity_mismatch"
 		cd := sc.cfg.Cooldown()
@@ -854,8 +929,19 @@ func (sc *adaptiveScheduler) finishExitVerification(e *Exit, ok bool, reason str
 			cd = 5 * time.Minute
 		}
 		se.noBenefitUntil = now.Add(cd)
-		sc.lastReason = fmt.Sprintf("P%d（%s）按需验证未通过（%s），不参与聚合并暂时排除", se.e.Priority, se.e.Name, reason)
+		sc.lastReason = fmt.Sprintf("P%d（%s）按需验证未通过（%s），不参与聚合并暂时排除", se.e.Priority, se.e.Name, out.reason)
 		sc.emit("schedule-verify-fail", sc.lastReason)
+	} else {
+		// Transient network/probe error: do not reject the exit permanently.
+		se.validationResult = "verify_error"
+		se.reason = "verification failed temporarily: " + out.reason
+		cd := sc.cfg.Cooldown()
+		if cd < 3*time.Second {
+			cd = 3 * time.Second
+		}
+		se.noBenefitUntil = now.Add(cd)
+		sc.lastReason = fmt.Sprintf("P%d（%s）按需验证暂时失败（%s），稍后重试", se.e.Priority, se.e.Name, out.reason)
+		sc.emit("schedule-verify-error", sc.lastReason)
 	}
 	sc.shortageSince = time.Time{}
 	sc.wakeLocked()
@@ -873,6 +959,11 @@ func (sc *adaptiveScheduler) setInitialActive(e *Exit) {
 		if se.e == e {
 			se.active = true
 			se.verified = true
+			se.verifiedAt = sc.started
+			if sc.m != nil && sc.m.meta != nil {
+				se.verifiedTotal = sc.m.meta.total
+				se.verifiedETag = sc.m.meta.etag
+			}
 			se.enabledAt = sc.started
 			se.reason = "initial base exit (lazily verified)"
 			if se.gate != nil {
@@ -991,6 +1082,8 @@ type chunkTry struct {
 	err       error
 	status    int
 	permanent bool
+	kind      string // normal | retry | hedge
+	emergency bool
 }
 
 func permanentUpstreamStatus(status int) bool {
@@ -1008,7 +1101,7 @@ func permanentUpstreamStatus(status int) bool {
 func (s *Server) tryChunk(ctx context.Context, m *mapping, meta *mediaMeta, e *Exit,
 	cStart, cEnd int64, expected int, clientHdr http.Header, mb *mediaBuffer) *chunkTry {
 
-	tr := &chunkTry{e: e, started: time.Now()}
+	tr := &chunkTry{e: e, started: time.Now(), kind: "normal"}
 	if mb == nil || mb.size < int64(expected) {
 		tr.ended = time.Now()
 		tr.err = errors.New("no buffer budget")
@@ -1080,6 +1173,15 @@ func (s *Server) recordChunkFailure(tr *chunkTry, sess *sessionRun, sid string, 
 	tr.e.recordAttempt(tr.upBytes, elapsed, false)
 	tr.e.recordFailure(tr.err)
 	s.traffic.addCategory(tr.e.ID, "failed", tr.upBytes, 1)
+	if tr.kind == "retry" && tr.upBytes > 0 {
+		s.traffic.addCategory(tr.e.ID, "retry", tr.upBytes, 0)
+	}
+	if tr.kind == "hedge" && tr.upBytes > 0 {
+		s.traffic.addCategory(tr.e.ID, "hedge", tr.upBytes, 0)
+	}
+	if tr.emergency && tr.upBytes > 0 {
+		s.traffic.addCategory(tr.e.ID, "emergency", tr.upBytes, 0)
+	}
 	if attempt > 1 {
 		s.traffic.addCategory(tr.e.ID, "failed_retry", 0, 1)
 	}
@@ -1099,6 +1201,9 @@ func (s *Server) recordDiscarded(tr *chunkTry, sess *sessionRun, cStart, cEnd in
 	sess.recordDiscarded(tr.e.Name, tr.started, tr.ended, tr.upBytes)
 	tr.e.recordDiscarded(tr.upBytes, elapsed)
 	s.traffic.addCategory(tr.e.ID, "hedge", tr.upBytes, 0)
+	if tr.emergency && tr.upBytes > 0 {
+		s.traffic.addCategory(tr.e.ID, "emergency", tr.upBytes, 0)
+	}
 }
 
 // raceFirstAttempt runs the owner attempt and, once hedgeDelay elapses without
@@ -1106,7 +1211,7 @@ func (s *Server) recordDiscarded(tr *chunkTry, sess *sessionRun, cStart, cEnd in
 // global buffer budget has room. The first success wins; the losing request is
 // canceled and its buffer released. Losing/canceled upstream bytes are still
 // accounted as redundant traffic, not as an upstream failure.
-func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMeta, active []*Exit, owner *Exit,
+func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMeta, sched *adaptiveScheduler, owner *Exit,
 	cStart, cEnd int64, expected int, clientHdr http.Header, sess *sessionRun, delay time.Duration, primaryBuf *mediaBuffer) (winner *chunkTry, failed []*chunkTry, discarded []*chunkTry) {
 
 	raceCtx, raceCancel := context.WithCancel(ctx)
@@ -1159,26 +1264,78 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 	backupCtx := raceCtx
 	_ = backupCtx
 	var backup *Exit
-	for _, cand := range active {
-		if cand != owner {
+	var backupCh chan *chunkTry
+	if sched != nil {
+		// Unified admission: a hedge needs a verified active exit, a free
+		// concurrency slot, and either normal quota or the bounded emergency budget.
+		tryHedge := func() bool {
+			cand, emerg, ok := sched.tryAcquireHedge(owner, expected)
+			if !ok {
+				return false
+			}
 			backup = cand
-			break
+			mb := s.tryAcquireHedgeBuffer(int64(expected), sess)
+			if mb == nil {
+				sched.doneHedge(backup)
+				backup = nil
+				return false
+			}
+			backupCh = make(chan *chunkTry, 1)
+			e, em, ch, bmb := cand, emerg, backupCh, mb
+			go func() {
+				tr := s.tryChunk(raceCtx, m, meta, e, cStart, cEnd, expected, clientHdr, bmb)
+				tr.kind = "hedge"
+				tr.emergency = em
+				ch <- tr
+			}()
+			return true
+		}
+		if !tryHedge() && backupCh == nil {
+			// Another fast line may be temporarily at its concurrency cap and
+			// release a slot moments later. Keep trying briefly instead of
+			// abandoning the hedge and waiting for the slow primary timeout.
+			waitWindow := 2 * delay
+			if waitWindow < 100*time.Millisecond {
+				waitWindow = 100 * time.Millisecond
+			}
+			if waitWindow > time.Second {
+				waitWindow = time.Second
+			}
+			deadline := time.Now().Add(waitWindow)
+			for backupCh == nil && time.Now().Before(deadline) {
+				t := time.NewTimer(10 * time.Millisecond)
+				select {
+				case tr := <-primCh:
+					t.Stop()
+					if tr.ok {
+						return tr, nil, nil
+					}
+					return nil, []*chunkTry{tr}, nil
+				case <-ctx.Done():
+					t.Stop()
+					raceCancel()
+					tr := <-primCh
+					if tr != nil && tr.buf != nil {
+						tr.ended = time.Now()
+						discarded = append(discarded, tr)
+					}
+					return nil, nil, discarded
+				case <-t.C:
+				}
+				tryHedge()
+			}
 		}
 	}
-	var backupCh chan *chunkTry
-	if backup != nil {
-		// A full session window must not suppress the hedge: the slow primary
-		// request is exactly what can hold the head of the window for seconds.
-		// Use the spare global-budget slack for this one speculative chunk.
-		if mb := s.tryAcquireHedgeBuffer(int64(expected), sess); mb != nil {
-			backupCh = make(chan *chunkTry, 1)
-			launch(backup, mb, nil, backupCh)
+	releaseBackup := func() {
+		if backup != nil && sched != nil {
+			sched.doneHedge(backup)
 		}
 	}
 	if backupCh == nil {
 		// No spare budget for a hedge: wait for the primary attempt only.
 		select {
 		case tr := <-primCh:
+			releaseBackup()
 			if tr.ok {
 				return tr, nil, nil
 			}
@@ -1190,6 +1347,7 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 				tr.ended = time.Now()
 				discarded = append(discarded, tr)
 			}
+			releaseBackup()
 			return nil, nil, discarded
 		}
 	}
@@ -1256,9 +1414,11 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 				discarded = append(discarded, winner)
 				winner = nil
 			}
+			releaseBackup()
 			return nil, failed, discarded
 		}
 	}
+	releaseBackup()
 	if winner != nil {
 		return winner, failed, discarded
 	}
@@ -1280,6 +1440,8 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sc
 	hedgeDelay := s.cfg.HedgeDelay()
 	current := owner
 	pendingBuf := initialBuf
+	retryAcquired := false
+	retryEmergency := false
 	for attempt := 1; attempt <= maxAttempts; {
 		if ctx.Err() != nil {
 			if pendingBuf != nil {
@@ -1292,11 +1454,8 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sc
 		var extraFailed, extraDiscarded []*chunkTry
 		tries := 1
 		activeNow := sched.activeExits()
-		if len(activeNow) == 0 {
-			activeNow = []*Exit{current}
-		}
 		if attempt == 1 && hedgeDelay > 0 && len(activeNow) >= 2 {
-			tr, extraFailed, extraDiscarded = s.raceFirstAttempt(ctx, m, meta, activeNow, current, cStart, cEnd, expected, clientHdr, sess, hedgeDelay, pendingBuf)
+			tr, extraFailed, extraDiscarded = s.raceFirstAttempt(ctx, m, meta, sched, current, cStart, cEnd, expected, clientHdr, sess, hedgeDelay, pendingBuf)
 			pendingBuf = nil
 			tries += len(extraFailed) + len(extraDiscarded)
 		} else {
@@ -1311,6 +1470,17 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sc
 				}
 			}
 			tr = s.tryChunk(ctx, m, meta, current, cStart, cEnd, expected, clientHdr, mb)
+			if attempt > 1 || tr.e != owner {
+				tr.kind = "retry"
+			}
+			if retryEmergency {
+				tr.emergency = true
+			}
+			if retryAcquired {
+				sched.doneRetry(tr.e, retryEmergency)
+				retryAcquired = false
+				retryEmergency = false
+			}
 		}
 		res.attempts += tries
 		for i, ft := range extraFailed {
@@ -1334,7 +1504,16 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sc
 		sess.recordAttempt(tr.e.Name, tr.started, tr.ended, tr.upBytes, tr.ok)
 		tr.e.recordAttempt(tr.upBytes, elapsed, tr.ok)
 		if tr.ok {
-			sched.observe(tr.e, tr.upBytes, tr.ended)
+			sched.observeChunk(tr.e, tr.upBytes, tr.started, tr.ended, tr.emergency)
+			if tr.kind == "hedge" && tr.upBytes > 0 {
+				s.traffic.addCategory(tr.e.ID, "hedge_used", tr.upBytes, 0)
+			}
+			if tr.kind == "retry" && tr.upBytes > 0 {
+				s.traffic.addCategory(tr.e.ID, "retry", tr.upBytes, 0)
+			}
+			if tr.emergency && tr.upBytes > 0 {
+				s.traffic.addCategory(tr.e.ID, "emergency", tr.upBytes, 0)
+			}
 			res.data = tr.data
 			res.buf = tr.buf
 			tr.buf = nil
@@ -1355,6 +1534,16 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sc
 		tr.buf = nil
 		res.permanent = tr.permanent
 		tr.e.noteError(failErr)
+		s.traffic.addCategory(tr.e.ID, "failed", tr.upBytes, 1)
+		if tr.kind == "retry" && tr.upBytes > 0 {
+			s.traffic.addCategory(tr.e.ID, "retry", tr.upBytes, 0)
+		}
+		if tr.kind == "hedge" && tr.upBytes > 0 {
+			s.traffic.addCategory(tr.e.ID, "hedge", tr.upBytes, 0)
+		}
+		if tr.emergency && tr.upBytes > 0 {
+			s.traffic.addCategory(tr.e.ID, "emergency", tr.upBytes, 0)
+		}
 		s.events.add(Event{Kind: "chunk", Session: sid, Exit: tr.e.Name, Status: tr.status, Range: fmt.Sprintf("%d-%d", cStart, cEnd), Attempt: res.attempts, MS: elapsed.Milliseconds(), Error: sanitizeErr(failErr)})
 		if res.permanent {
 			sched.onExitFailure(tr.e, true)
@@ -1367,10 +1556,35 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sc
 		}
 		sess.addRetry()
 		tr.e.recordRetry()
-		current = sched.selectRetryExit(tr.e, false)
+		sched.onExitFailure(tr.e, false)
+		// Reserve a real slot/quota on a verified alternate exit. Retry bytes
+		// are therefore subject to the same admission and emergency budgets as
+		// normal and hedged requests.
+		var next *Exit
+		var emerg, ok bool
+		waitUntil := time.Now().Add(s.cfg.ChunkTimeout())
+		for {
+			next, emerg, ok = sched.tryAcquireRetry(tr.e, expected)
+			if ok || ctx.Err() != nil || time.Now().After(waitUntil) {
+				break
+			}
+			select {
+			case <-time.After(25 * time.Millisecond):
+			case <-ctx.Done():
+			}
+		}
+		if !ok {
+			res.err = failErr
+			return res
+		}
+		current = next
+		retryAcquired = true
+		retryEmergency = emerg
 		select {
 		case <-time.After(time.Duration(res.attempts*100) * time.Millisecond):
 		case <-ctx.Done():
+			sched.doneRetry(current, retryEmergency)
+			retryAcquired = false
 			res.err = ctx.Err()
 			return res
 		}
@@ -1529,8 +1743,17 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 				owner, cerr := sched.chooseExit(ctx, expected)
 				if cerr != nil {
 					mb.release()
-					<-slots
-					return
+					// Publish the failure for this chunk so the ordered writer
+					// exits through the normal error path instead of waiting
+					// forever for a result that will never arrive.
+					res := &chunkResult{idx: idx, start: cStart, end: cEnd, err: cerr}
+					select {
+					case slotChs[idx%int64(maxSlots)] <- res:
+					case <-ctx.Done():
+						<-slots
+						return
+					}
+					continue
 				}
 				res := s.fetchChunk(ctx, m, meta, sched, owner, idx, cStart, cEnd, expected, sess, clientHdr, sid, mb)
 				sched.doneExit(owner)

@@ -108,6 +108,18 @@ func (s *sessionRun) recordDiscarded(exit string, st, en time.Time, upBytes int6
 	s.mu.Unlock()
 }
 
+func (s *sessionRun) deliveredByExit(name string) int64 {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if t := s.exits[name]; t != nil {
+		return t.DeliveredBytes
+	}
+	return 0
+}
+
 func (s *sessionRun) addRetry() {
 	s.mu.Lock()
 	s.retries++

@@ -12,15 +12,19 @@ import (
 )
 
 type AdaptiveExitReport struct {
-	Name          string  `json:"name"`
-	ID            string  `json:"id,omitempty"`
-	Priority      int     `json:"priority"`
-	Active        bool    `json:"active"`
-	State         string  `json:"state"` // working | standby | disabled | cooldown | fault
-	InFlight      int     `json:"in_flight"`
-	GateMbps      float64 `json:"gate_mbps,omitempty"`
-	EffectiveMbps float64 `json:"effective_mbps"`
-	Reason        string  `json:"reason,omitempty"`
+	Name               string  `json:"name"`
+	ID                 string  `json:"id,omitempty"`
+	Priority           int     `json:"priority"`
+	Active             bool    `json:"active"`
+	State              string  `json:"state"` // working | standby | disabled | cooldown | fault
+	InFlight           int     `json:"in_flight"`
+	GateMbps           float64 `json:"gate_mbps,omitempty"`
+	GateState          string  `json:"gate_state,omitempty"` // unlimited|limited|zero|draining|standby
+	CapacityMbps       float64 `json:"capacity_mbps,omitempty"`
+	CapacityConfidence float64 `json:"capacity_confidence,omitempty"`
+	SessionBytes       int64   `json:"session_bytes,omitempty"`
+	EffectiveMbps      float64 `json:"effective_mbps"`
+	Reason             string  `json:"reason,omitempty"`
 	// Per-exit validation / no-benefit cooldown state (v0.5.2).
 	LastValidationTime time.Time `json:"last_validation_time,omitempty"`
 	ValidationResult   string    `json:"validation_result,omitempty"` // passed|no_benefit|fault|canceled
@@ -107,7 +111,17 @@ func (g *rateGate) setRate(bytesPerSec float64, now time.Time) {
 		g.last = now
 	}
 	g.refillLocked(now)
+	oldRate := g.rate
 	g.rate = bytesPerSec
+	// When quota drops, discard stale surplus so old tokens cannot fund an
+	// extra chunk beyond the new allowance. Small residual tokens remain for
+	// intermittent small-gap chunk pickup.
+	if oldRate > 0 && bytesPerSec < oldRate*0.8 {
+		keep := g.burst * 0.25
+		if g.tokens > keep {
+			g.tokens = keep
+		}
+	}
 	if g.tokens > g.burst {
 		g.tokens = g.burst
 	}
@@ -193,7 +207,16 @@ type schedExit struct {
 	noBenefitCount     int
 	lastValidationGain float64
 	verified           bool
+	verifiedAt         time.Time
+	verifiedTotal      int64
+	verifiedETag       string
 	verifyState        string // "" | verifying | rejected
+	// v0.5.7 independent passive capacity estimate. effective throughput is a
+	// recent delivery sample; capacity is a slower EWMA of saturated samples.
+	capacityMbps       float64
+	capacityConfidence float64
+	capacityUpdatedAt  time.Time
+	capacitySamples    int
 }
 
 type headWaitSample struct {
@@ -270,8 +293,16 @@ type adaptiveScheduler struct {
 
 	validation      validationState
 	drain           drainState
+	drainRetryAfter time.Time
 	noBenefitUntil  time.Time
 	noBenefitReason string
+
+	lastDemandState string
+	hedgeInflight   int
+	retryInflight   int
+	emergencyTokens float64
+	emergencyLast   time.Time
+	emergencyCap    float64
 }
 
 func newScheduler(s *Server, sess *sessionRun, m *mapping, active []*Exit, hint MediaHint, clientIP string) *adaptiveScheduler {
@@ -390,12 +421,40 @@ func (sc *adaptiveScheduler) setRangeTotal(total int64) {
 	sc.mu.Unlock()
 }
 
+func (sc *adaptiveScheduler) canUseExitLocked(se *schedExit, now time.Time) bool {
+	if se == nil || se.e == nil || !se.e.Enabled {
+		return false
+	}
+	if !se.e.healthyNow() || se.e.inCooldown() {
+		return false
+	}
+	if se.verifyState == "rejected" || se.verifyState == "verifying" {
+		return false
+	}
+	if sc.m != nil && sc.m.lazyVerify {
+		if !se.verified || se.verifiedAt.IsZero() || now.Sub(se.verifiedAt) > 2*time.Minute {
+			return false
+		}
+		if sc.m.meta != nil && (se.verifiedTotal != sc.m.meta.total || se.verifiedETag != sc.m.meta.etag) {
+			return false
+		}
+		sc.m.verifyMu.Lock()
+		vt, ok := sc.m.verifiedExits[se.e.Name]
+		sc.m.verifyMu.Unlock()
+		if !ok || time.Since(vt) > 2*time.Minute {
+			return false
+		}
+	}
+	return true
+}
+
 func (sc *adaptiveScheduler) activeExits() []*Exit {
 	sc.mu.Lock()
 	defer sc.mu.Unlock()
+	now := time.Now()
 	out := make([]*Exit, 0, len(sc.order))
 	for _, se := range sc.order {
-		if !se.active || !se.e.healthyNow() {
+		if !se.active || !sc.canUseExitLocked(se, now) {
 			continue
 		}
 		if sc.drain.active && se == sc.drain.target {
@@ -408,19 +467,71 @@ func (sc *adaptiveScheduler) activeExits() []*Exit {
 		}
 		out = append(out, se.e)
 	}
-	if len(out) == 0 {
+	return out
+}
+
+// ensureActiveOrVerifyLocked guarantees that either a verified active line
+// exists or an asynchronous consistency check is running for the next
+// highest-priority healthy candidate. The scheduler lock must be held; no
+// network I/O happens here.
+func (sc *adaptiveScheduler) ensureActiveOrVerifyLocked(now time.Time) bool {
+	if sc.activeCountLocked() > 0 {
+		for _, se := range sc.order {
+			if se.active && sc.canUseExitLocked(se, now) {
+				return true
+			}
+		}
+		// Existing active entries lost verification/health: remove them before
+		// looking for a replacement.
+		sc.validation = validationState{}
+		sc.drain = drainState{}
 		for _, se := range sc.order {
 			if se.active {
-				out = append(out, se.e)
+				sc.deactivateLocked(se, "standby: verification or health unavailable", now)
 			}
 		}
 	}
-	return out
+	for _, se := range sc.order {
+		if !sc.canUseExitLocked(se, now) {
+			continue
+		}
+		se.active = true
+		se.enabledAt = now
+		se.reason = "verified failover replacement"
+		if se.gate != nil {
+			se.gate.resetForGap(now, true, 0)
+		}
+		return true
+	}
+	for _, se := range sc.order {
+		if se.verifyState == "verifying" {
+			return true // reuse the in-flight verification
+		}
+	}
+	for _, se := range sc.order {
+		if !sc.candidateEligibleLocked(se, now) {
+			continue
+		}
+		if sc.m != nil && sc.m.lazyVerify && !se.verified {
+			sc.startExitVerificationLocked(se, now)
+			return true
+		}
+		// Non-lazy mode needs no online verification.
+		se.active = true
+		se.enabledAt = now
+		se.reason = "failover replacement"
+		if se.gate != nil {
+			se.gate.resetForGap(now, true, 0)
+		}
+		return true
+	}
+	return false
 }
 
 // chooseExit reserves one per-exit concurrency slot and, for lower-priority
 // lines, a token-bucket allowance sized to the remaining bandwidth gap. The
-// caller must call doneExit after the chunk finishes.
+// caller must call doneExit after the chunk finishes. Only verified, healthy
+// exits are eligible in lazy-verification mode.
 func (sc *adaptiveScheduler) chooseExit(ctx context.Context, expected int) (*Exit, error) {
 	for {
 		if err := ctx.Err(); err != nil {
@@ -433,14 +544,12 @@ func (sc *adaptiveScheduler) chooseExit(ctx context.Context, expected int) (*Exi
 			sc.mu.Unlock()
 			return nil, context.Canceled
 		}
-		// Reserve in strict priority order: the highest-priority unlimited exit
-		// consumes worker slots first until its own concurrency cap is reached.
-		// Gap-limited lower-priority exits only fill the remaining slots and
-		// still may not exceed their measured bandwidth-gap token allowance.
-		// Checking limited exits first would let a lower-priority token bucket
-		// monopolize all workers and starve P1 completely.
+		if sc.activeCountLocked() == 0 {
+			sc.ensureActiveOrVerifyLocked(now)
+		}
+		usable := false
 		for _, se := range sc.order {
-			if !se.active || !se.e.healthyNow() || se.inflight >= sc.cfg.ExitConcurrency {
+			if !se.active || !sc.canUseExitLocked(se, now) || se.inflight >= sc.cfg.ExitConcurrency {
 				continue
 			}
 			if sc.drain.active && se == sc.drain.target {
@@ -457,15 +566,30 @@ func (sc *adaptiveScheduler) chooseExit(ctx context.Context, expected int) (*Exi
 					sc.mu.Unlock()
 					return e, nil
 				}
+				usable = true
 				if minWait == 0 || wait < minWait {
 					minWait = wait
 				}
 				continue
 			}
+			usable = true
 			se.inflight++
 			e := se.e
 			sc.mu.Unlock()
 			return e, nil
+		}
+		if !usable {
+			pendingVerify := false
+			for _, se := range sc.order {
+				if se.verifyState == "verifying" {
+					pendingVerify = true
+					break
+				}
+			}
+			if !pendingVerify && sc.activeCountLocked() == 0 {
+				sc.mu.Unlock()
+				return nil, errNoExit
+			}
 		}
 		wake := sc.notify
 		sc.mu.Unlock()
@@ -501,17 +625,161 @@ func (sc *adaptiveScheduler) observe(e *Exit, upBytes int64, ended time.Time) {
 	if upBytes <= 0 {
 		return
 	}
+	sc.observeChunk(e, upBytes, ended.Add(-time.Second), ended, false)
+}
+
+// observeChunk records both recent effective throughput and a slower passive
+// capacity estimate. Quota-limited samples are lower bounds: they may raise the
+// capacity estimate, but never lower it.
+func (sc *adaptiveScheduler) observeChunk(e *Exit, upBytes int64, started, ended time.Time, emergency bool) {
+	if upBytes <= 0 || e == nil {
+		return
+	}
+	if ended.Before(started) {
+		ended = started
+	}
+	dur := ended.Sub(started)
+	if dur < 20*time.Millisecond {
+		dur = 20 * time.Millisecond
+	}
+	sample := float64(upBytes) * 8 / dur.Seconds() / 1e6
+	now := ended
 	sc.mu.Lock()
 	for _, se := range sc.order {
-		if se.e == e {
-			se.samples = append(se.samples, byteSample{at: ended, bytes: upBytes})
-			if len(se.samples) > 256 {
-				se.samples = append([]byteSample(nil), se.samples[len(se.samples)-192:]...)
+		if se.e != e {
+			continue
+		}
+		se.samples = append(se.samples, byteSample{at: ended, bytes: upBytes})
+		if len(se.samples) > 256 {
+			se.samples = append([]byteSample(nil), se.samples[len(se.samples)-192:]...)
+		}
+		sc.updateCapacityLocked(se, sample, now)
+		break
+	}
+	sc.mu.Unlock()
+}
+
+func (sc *adaptiveScheduler) updateCapacityLocked(se *schedExit, sample float64, now time.Time) {
+	if se == nil || sample <= 0 || sample > 10000 || sample != sample {
+		return
+	}
+	demandOK := sc.lastDemandState == "" || sc.lastDemandState == "demand" || sc.lastDemandState == "startup"
+	if sc.lastPaused || sc.demandDetail == "paused" || sc.demandDetail == "backpressure" || sc.demandDetail == "cached" || sc.demandDetail == "local_resource" {
+		demandOK = false
+	}
+	limited := se.gate != nil && !se.gate.isUnlimited()
+	saturated := se.inflight >= sc.cfg.ExitConcurrency
+	old := se.capacityMbps
+	if old <= 0 {
+		se.capacityMbps = sample
+		se.capacityConfidence = 0.35
+		if saturated && !limited && demandOK {
+			se.capacityConfidence = 0.5
+		}
+		se.capacityUpdatedAt = now
+		se.capacitySamples = 1
+		return
+	}
+	// Any observed throughput above the estimate is a valid lower-bound update.
+	if sample > old {
+		se.capacityMbps = old*0.8 + sample*0.2
+		se.capacityConfidence += 0.2
+		if se.capacityConfidence > 1 {
+			se.capacityConfidence = 1
+		}
+		se.capacityUpdatedAt = now
+		se.capacitySamples++
+		return
+	}
+	// Lowering is only allowed with real demand, saturated concurrency, no
+	// quota/backpressure/local-resource limit, and a truly lower sample.
+	if !limited && saturated && demandOK && !sc.report.LocalResourceLimited {
+		next := old*0.8 + sample*0.2
+		if next < old*0.98 {
+			se.capacityMbps = next
+		}
+		se.capacityConfidence += 0.15
+		if se.capacityConfidence > 1 {
+			se.capacityConfidence = 1
+		}
+		se.capacityUpdatedAt = now
+		se.capacitySamples++
+	}
+}
+
+func (sc *adaptiveScheduler) capacityConfidenceLocked(se *schedExit, now time.Time) float64 {
+	if se == nil || se.capacityMbps <= 0 || se.capacityUpdatedAt.IsZero() {
+		return 0
+	}
+	age := now.Sub(se.capacityUpdatedAt)
+	if age < 0 {
+		age = 0
+	}
+	// Historical capacity loses credibility over time without fresh samples.
+	decay := 1.0 - float64(age)/float64(60*time.Second)
+	if decay <= 0 {
+		return 0
+	}
+	return se.capacityConfidence * decay
+}
+
+func (sc *adaptiveScheduler) reliableCapacityLocked(se *schedExit, now time.Time, eff float64) float64 {
+	if se == nil {
+		return 0
+	}
+	conf := sc.capacityConfidenceLocked(se, now)
+	if conf >= 0.30 && se.capacityMbps > 0 {
+		return se.capacityMbps
+	}
+	if eff > 0 {
+		return eff
+	}
+	if se.capacityMbps > 0 && conf > 0 {
+		return se.capacityMbps * conf
+	}
+	return 0
+}
+
+// balancedAllocation implements water filling: slow lines keep their full
+// capacity and the remaining target is shared equally by the faster lines.
+func balancedAllocation(target float64, caps []float64) []float64 {
+	out := make([]float64, len(caps))
+	if target <= 0 || target != target {
+		return out
+	}
+	pending := make([]int, 0, len(caps))
+	for i, c := range caps {
+		if c > 0 && c == c && c < 1e9 {
+			pending = append(pending, i)
+		} else if c <= 0 || c != c {
+			// Unknown capacity gets a controlled learning floor, never zero.
+			pending = append(pending, i)
+			caps[i] = target
+		}
+	}
+	remaining := target
+	for len(pending) > 0 && remaining > 0 {
+		share := remaining / float64(len(pending))
+		next := pending[:0]
+		changed := false
+		for _, i := range pending {
+			if caps[i] <= share {
+				out[i] = caps[i]
+				remaining -= caps[i]
+				changed = true
+			} else {
+				next = append(next, i)
+			}
+		}
+		if !changed {
+			for _, i := range pending {
+				out[i] = share
 			}
 			break
 		}
+		pending = next
 	}
-	sc.mu.Unlock()
+	return out
 }
 
 func (sc *adaptiveScheduler) activeCountLocked() int {
@@ -648,18 +916,18 @@ func (sc *adaptiveScheduler) onExitFailure(e *Exit, permanent bool) {
 		sc.lastReason = fmt.Sprintf("P%d（%s）故障，进入冷却并切换备用线路", e.Priority, e.Name)
 	}
 	if sc.activeCountLocked() == 0 {
-		for _, se := range sc.order {
-			if se == failed || se.e.inCooldown() || !se.e.healthyNow() {
-				continue
+		// Never bypass media consistency just because the active line failed.
+		before := sc.activeCountLocked()
+		sc.ensureActiveOrVerifyLocked(now)
+		if sc.activeCountLocked() > before {
+			for _, se := range sc.order {
+				if se.active && se.e != e {
+					sc.lastReason += fmt.Sprintf("，P%d（%s）已验证补位", se.e.Priority, se.e.Name)
+					break
+				}
 			}
-			se.active = true
-			se.enabledAt = now
-			se.reason = "failover"
-			if se.gate != nil {
-				se.gate.resetForGap(now, true, 0)
-			}
-			sc.lastReason += fmt.Sprintf("，P%d（%s）立即补位", se.e.Priority, se.e.Name)
-			break
+		} else {
+			sc.lastReason += "，正在按优先级异步验证备用线路内容一致性"
 		}
 	}
 	sc.shortageSince = time.Time{}
@@ -815,6 +1083,41 @@ func (sc *adaptiveScheduler) trackProgressLocked(now time.Time, p playbackState,
 	sc.progressAdvancing = !sc.lastProgAdvanceAt.IsZero() && now.Sub(sc.lastProgAdvanceAt) <= progressAdvanceTTL
 }
 
+// balancedPlanLocked builds the Water-Filling plan for balanced mode. Unknown
+// capacity gets the full target as a controlled learning allowance, never 0.
+func (sc *adaptiveScheduler) balancedPlanLocked(now time.Time, target float64, eff map[string]float64, drainExclude bool) (active []*schedExit, assigned []float64, maxed bool) {
+	for _, se := range sc.order {
+		if !se.active || (drainExclude && sc.drain.active && se == sc.drain.target) {
+			continue
+		}
+		active = append(active, se)
+	}
+	if len(active) == 0 || target <= 0 {
+		return active, assigned, false
+	}
+	caps := make([]float64, len(active))
+	for i, se := range active {
+		c := sc.reliableCapacityLocked(se, now, eff[se.e.Name])
+		if c <= 0 || c != c {
+			c = target // unknown: allow the active line a fair learning share
+		}
+		caps[i] = c
+	}
+	assigned = balancedAllocation(target, caps)
+	maxed = true
+	for i, se := range active {
+		full := se.inflight >= sc.cfg.ExitConcurrency
+		// A line counts as maxed when it delivers its assigned share, or when
+		// its slots are full and it is at least close to the assignment.
+		if eff[se.e.Name] >= assigned[i]*0.85 || (full && eff[se.e.Name] >= assigned[i]*0.75) {
+			continue
+		}
+		maxed = false
+		break
+	}
+	return active, assigned, maxed
+}
+
 // evaluate runs every ~300ms from the background scheduler loop. It never
 // blocks on I/O and never starts goroutines.
 func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
@@ -889,36 +1192,32 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	if state == "demand" && !ready {
 		state = "startup"
 	}
+	sc.lastDemandState = state
 	sc.demandDetail = classifyDemandDetail(state, sc.progressState, sc.progressAdvancing, !sc.lastSeekAt.IsZero() && now.Sub(sc.lastSeekAt) <= 5*time.Second)
 
-	// Remove failed/cooling active lines.
+	// Remove failed/cooling or unverified active lines. Expired lazy
+	// verification is re-checked asynchronously before the line may return.
 	changed := false
 	for _, se := range sc.order {
-		if se.active && se.e.inCooldown() {
+		if !se.active {
+			continue
+		}
+		if se.e.inCooldown() || !se.e.healthyNow() || (sc.m != nil && sc.m.lazyVerify && !sc.canUseExitLocked(se, now)) {
 			if sc.validation.active && sc.validation.candidate == se {
 				sc.validation = validationState{}
 			}
 			if sc.drain.active && sc.drain.target == se {
 				sc.drain = drainState{}
 			}
-			sc.deactivateLocked(se, "fault: cooling down", now)
+			sc.deactivateLocked(se, "standby: health or media verification unavailable", now)
 			changed = true
 		}
 	}
-	// Never leave the session with zero active lines.
+	// Never leave the session with zero usable active lines; verify first
+	// rather than activating an unchecked standby.
 	if sc.activeCountLocked() == 0 {
-		for _, se := range sc.order {
-			if se.e.inCooldown() || !se.e.healthyNow() {
-				continue
-			}
-			se.active = true
-			se.enabledAt = now
-			se.reason = "recovery replacement"
-			if se.gate != nil {
-				se.gate.resetForGap(now, true, 0)
-			}
+		if sc.ensureActiveOrVerifyLocked(now) {
 			changed = true
-			break
 		}
 	}
 	// Re-admit a recovered higher-priority line above the current lowest active
@@ -936,10 +1235,11 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		if !se.noBenefitUntil.IsZero() && now.Before(se.noBenefitUntil) {
 			continue
 		}
-		if se.e.inCooldown() || !se.e.healthyNow() {
-			continue
-		}
-		if sc.m != nil && sc.m.lazyVerify && !se.verified {
+		if !sc.canUseExitLocked(se, now) {
+			if sc.m != nil && sc.m.lazyVerify && !se.verified && se.verifyState == "" && (se.noBenefitUntil.IsZero() || now.After(se.noBenefitUntil)) {
+				// trigger verification only when demand actually needs it below;
+				// recovery activation itself requires canUse.
+			}
 			continue
 		}
 		se.active = true
@@ -1108,30 +1408,14 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	// more without rebalancing, so the next priority tier may join only when
 	// every active line is in that state. This keeps P1 -> P2 -> P3 -> P4
 	// progression while still distinguishing an idle, head-blocked line.
-	activeForShare := 0
-	for _, se := range sc.order {
-		if se.active && !(sc.drain.active && se == sc.drain.target) {
-			activeForShare++
-		}
-	}
-	balancedMaxed := activeForShare > 0
-	if balancedMaxed {
+	balancedMaxed := false
+	if sc.allocationModeLocked() == "balanced" {
 		shareBase := target.TargetMbps
 		if shareBase <= 0 {
 			shareBase = float64(sc.cfg.FallbackBitrateMbps)
 		}
 		shareBase += sc.dynamicHeadroomMbps
-		share := shareBase / float64(activeForShare)
-		for _, se := range sc.order {
-			if !se.active || (sc.drain.active && se == sc.drain.target) {
-				continue
-			}
-			if se.inflight >= sc.cfg.ExitConcurrency || eff[se.e.Name] >= share*0.85 {
-				continue
-			}
-			balancedMaxed = false
-			break
-		}
+		_, _, balancedMaxed = sc.balancedPlanLocked(now, shareBase, eff, true)
 	}
 	progressReady := topSaturated
 	if sc.allocationModeLocked() == "balanced" {
@@ -1256,6 +1540,11 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 						t.gate.resetForGap(now, false, 0)
 					}
 					t.reason = "restored: higher-priority lines insufficient during drain"
+					cd := sc.cfg.Cooldown()
+					if cd < 5*time.Second {
+						cd = 5 * time.Second
+					}
+					sc.drainRetryAfter = now.Add(cd)
 					sc.lastReason = fmt.Sprintf("降低 P%d 配额后实际供给不足，已恢复上一稳定配置", t.e.Priority)
 					sc.emit("schedule-drain-fail", sc.lastReason)
 					sc.shortageSince = now
@@ -1279,7 +1568,11 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		}
 	} else if !sc.validation.active && sc.activeCountLocked() > 1 {
 		lowest := sc.lowestActiveLocked()
-		if lowest != nil && now.Sub(lowest.enabledAt) >= minDuration(sc.cfg.Cooldown(), sc.cfg.RecoveryObserve()) {
+		cool := sc.cfg.Cooldown()
+		if cool < time.Second {
+			cool = time.Second
+		}
+		if lowest != nil && now.Sub(lowest.enabledAt) >= cool && !now.Before(sc.drainRetryAfter) {
 			var higher float64
 			for _, se := range sc.order {
 				if se.active && se != lowest {
@@ -1288,8 +1581,24 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			}
 			startProbe := false
 			switch {
+			case sc.allocationModeLocked() == "balanced":
+				// In balanced mode the higher lines are currently capped by
+				// their old shares, so they cannot prove full capacity until a
+				// controlled drain reallocates the lowest line's quota to them.
+				if !shortage && state == "demand" && !holEvidence && !clientLimited && !bp && !localLimited {
+					if sc.stableSince.IsZero() {
+						sc.stableSince = now
+					}
+					startProbe = now.Sub(sc.stableSince) >= sc.cfg.RecoveryObserve()
+				} else {
+					sc.stableSince = time.Time{}
+				}
 			case mandatory:
-				startProbe = higher >= target.TargetMbps*0.95
+				// Only give up a lower-priority line when the higher-priority
+				// lines can actually cover the full target themselves. A 95%
+				// threshold would drop P3 even while it is still supplying a
+				// real 1Mbps gap (e.g. P1=15 + P2=14 for a 30Mbps target).
+				startProbe = higher >= target.TargetMbps*0.99 && !shortage
 			case learned:
 				startProbe = higher >= target.TargetMbps*0.90 && !holEvidence
 			default:
@@ -1475,16 +1784,11 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	}
 	sc.gateTargetMbps = round2(gateTarget)
 	if sc.allocationModeLocked() == "balanced" {
-		n := 0
-		for _, se := range sc.order {
-			if se.active && !(sc.drain.active && se == sc.drain.target) {
-				n++
-			}
+		activePlan, assigned, _ := sc.balancedPlanLocked(now, gateTarget, eff, true)
+		allocByName := make(map[string]float64, len(activePlan))
+		for i, se := range activePlan {
+			allocByName[se.e.Name] = assigned[i]
 		}
-		if n < 1 {
-			n = 1
-		}
-		share := gateTarget / float64(n)
 		for _, se := range sc.order {
 			if !se.active || se.gate == nil {
 				continue
@@ -1492,35 +1796,66 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			se.gate.setUnlimited(false, now)
 			if sc.drain.active && se == sc.drain.target {
 				se.gate.resetForGap(now, false, 0)
-			} else {
-				se.gate.setRate(share*1e6/8.0, now)
+				continue
 			}
+			rate := allocByName[se.e.Name]
+			if rate <= 0 {
+				se.gate.resetForGap(now, false, 0)
+				continue
+			}
+			se.gate.setRate(rate*1e6/8.0, now)
 		}
 	} else {
+		// Supplement mode: the highest-priority active line stays unlimited and
+		// consumes its estimated capacity first; every lower line receives only
+		// the remaining gap, capped by its own reliable capacity. Unknown
+		// capacity gets one controlled learning allowance instead of zero.
+		remaining := gateTarget
 		for _, se := range sc.order {
-			if !se.active || se.gate == nil {
+			if !se.active {
 				continue
 			}
 			if sc.drain.active && se == sc.drain.target {
-				se.gate.resetForGap(now, false, 0)
+				if se.gate != nil {
+					se.gate.resetForGap(now, false, 0)
+				}
 				continue
 			}
 			if se.e.Priority == topActivePriority {
-				se.gate.setUnlimited(true, now)
+				if se.gate != nil {
+					se.gate.setUnlimited(true, now)
+				}
+				capMbps := sc.reliableCapacityLocked(se, now, eff[se.e.Name])
+				if capMbps <= 0 {
+					capMbps = remaining // allow this line to reveal its capacity first
+				}
+				used := capMbps
+				if used > remaining {
+					used = remaining
+				}
+				remaining -= used
+				if remaining < 0 {
+					remaining = 0
+				}
+				continue
+			}
+			if se.gate == nil {
 				continue
 			}
 			se.gate.setUnlimited(false, now)
-			var higher float64
-			for _, hs := range sc.order {
-				if hs.e.Priority < se.e.Priority && hs.active {
-					higher += eff[hs.e.Name]
-				}
+			capMbps := sc.reliableCapacityLocked(se, now, eff[se.e.Name])
+			assigned := remaining
+			if capMbps > 0 && capMbps < assigned {
+				assigned = capMbps
 			}
-			remaining := gateTarget - higher
+			if assigned < 0 {
+				assigned = 0
+			}
+			se.gate.setRate(assigned*1e6/8.0, now)
+			remaining -= assigned
 			if remaining < 0 {
 				remaining = 0
 			}
-			se.gate.setRate(remaining*1e6/8.0, now)
 		}
 	}
 
@@ -1730,12 +2065,29 @@ func (sc *adaptiveScheduler) updateReportLocked(now time.Time, demand string, or
 			LastValidationTime: se.lastValidationTime, ValidationResult: se.validationResult,
 			NoBenefitUntil: se.noBenefitUntil, NoBenefitCount: se.noBenefitCount,
 			LastValidationGain: round2(se.lastValidationGain), Verified: se.verified,
+			CapacityMbps:       round1(se.capacityMbps),
+			CapacityConfidence: round3(sc.capacityConfidenceLocked(se, now)),
+			GateState:          "standby",
 		}
-		if se.gate != nil && se.active {
-			if se.gate.isUnlimited() {
+		if sc.sess != nil {
+			row.SessionBytes = sc.sess.deliveredByExit(se.e.Name)
+		}
+		if se.active {
+			if sc.drain.active && se == sc.drain.target {
+				row.GateState = "draining"
+				row.GateMbps = 0
+			} else if se.gate == nil || se.gate.isUnlimited() {
+				row.GateState = "unlimited"
 				row.GateMbps = 0
 			} else {
-				row.GateMbps = round1(se.gate.currentRateMbps())
+				q := se.gate.currentRateMbps()
+				if q <= 0.05 {
+					row.GateState = "zero"
+					row.GateMbps = 0
+				} else {
+					row.GateState = "limited"
+					row.GateMbps = round1(q)
+				}
 			}
 		}
 		rep.Exits = append(rep.Exits, row)
@@ -1986,8 +2338,156 @@ func round3(v float64) float64 {
 
 var errNoExit = errors.New("no healthy exit available")
 
-// selectRetryExit returns a healthy active exit other than owner, or owner if
-// none is available. In adaptive modes it triggers immediate failover.
+// refillEmergencyLocked maintains a small shared budget for emergency retry
+// and hedge traffic. Normal playback never consumes it.
+func (sc *adaptiveScheduler) refillEmergencyLocked(now time.Time) {
+	chunk := float64(sc.cfg.ChunkSize())
+	if sc.emergencyCap <= 0 {
+		win := float64(sc.cfg.WindowBytes())
+		sc.emergencyCap = win / 4
+		if sc.emergencyCap < 4*chunk {
+			sc.emergencyCap = 4 * chunk
+		}
+		if sc.emergencyCap > 4*1024*1024 {
+			sc.emergencyCap = 4 * 1024 * 1024
+		}
+		sc.emergencyTokens = sc.emergencyCap
+		sc.emergencyLast = now
+	}
+	if sc.emergencyLast.IsZero() {
+		sc.emergencyLast = now
+		return
+	}
+	dt := now.Sub(sc.emergencyLast).Seconds()
+	if dt <= 0 {
+		return
+	}
+	sc.emergencyLast = now
+	target := sc.target.TargetMbps
+	if target <= 0 {
+		target = float64(sc.cfg.FallbackBitrateMbps)
+	}
+	rate := target * 0.01 * 1e6 / 8.0 // 1% of target as emergency reserve rate
+	minRate := chunk / 5.0
+	if rate < minRate {
+		rate = minRate
+	}
+	sc.emergencyTokens += rate * dt
+	if sc.emergencyTokens > sc.emergencyCap {
+		sc.emergencyTokens = sc.emergencyCap
+	}
+}
+
+func (sc *adaptiveScheduler) takeEmergencyLocked(expected int, now time.Time) bool {
+	sc.refillEmergencyLocked(now)
+	if sc.emergencyTokens+0.5 >= float64(expected) {
+		sc.emergencyTokens -= float64(expected)
+		return true
+	}
+	return false
+}
+
+// tryAcquireHedge reserves a concurrency slot and byte authorization for one
+// speculative backup request. Only one hedge may run per session at a time.
+func (sc *adaptiveScheduler) tryAcquireHedge(owner *Exit, expected int) (*Exit, bool, bool) {
+	now := time.Now()
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if sc.closed || sc.hedgeInflight >= 1 {
+		return nil, false, false
+	}
+	for _, se := range sc.order {
+		if se.e == owner || !se.active || !sc.canUseExitLocked(se, now) || se.inflight >= sc.cfg.ExitConcurrency {
+			continue
+		}
+		if sc.drain.active && se == sc.drain.target {
+			continue
+		}
+		emergency := false
+		if se.gate != nil && !se.gate.isUnlimited() {
+			ok, _ := se.gate.tryReserve(float64(expected), now)
+			if !ok {
+				if !sc.takeEmergencyLocked(expected, now) {
+					continue
+				}
+				emergency = true
+			}
+		}
+		se.inflight++
+		sc.hedgeInflight++
+		return se.e, emergency, true
+	}
+	return nil, false, false
+}
+
+func (sc *adaptiveScheduler) doneHedge(e *Exit) {
+	sc.mu.Lock()
+	for _, se := range sc.order {
+		if se.e == e && se.inflight > 0 {
+			se.inflight--
+			break
+		}
+	}
+	if sc.hedgeInflight > 0 {
+		sc.hedgeInflight--
+	}
+	sc.wakeLocked()
+	sc.mu.Unlock()
+}
+
+// tryAcquireRetry reserves a slot and byte allowance for one failed-chunk
+// retry on a verified active exit other than the failed owner. It may use a
+// bounded emergency allowance when the normal quota is exhausted.
+func (sc *adaptiveScheduler) tryAcquireRetry(owner *Exit, expected int) (*Exit, bool, bool) {
+	now := time.Now()
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if sc.closed {
+		return nil, false, false
+	}
+	for _, se := range sc.order {
+		if se.e == owner || !se.active || !sc.canUseExitLocked(se, now) || se.inflight >= sc.cfg.ExitConcurrency {
+			continue
+		}
+		if sc.drain.active && se == sc.drain.target {
+			continue
+		}
+		emergency := false
+		if se.gate != nil && !se.gate.isUnlimited() {
+			ok, _ := se.gate.tryReserve(float64(expected), now)
+			if !ok {
+				if sc.retryInflight >= 1 || !sc.takeEmergencyLocked(expected, now) {
+					continue
+				}
+				emergency = true
+			}
+		}
+		se.inflight++
+		if emergency {
+			sc.retryInflight++
+		}
+		return se.e, emergency, true
+	}
+	return nil, false, false
+}
+
+func (sc *adaptiveScheduler) doneRetry(e *Exit, emergency bool) {
+	sc.mu.Lock()
+	for _, se := range sc.order {
+		if se.e == e && se.inflight > 0 {
+			se.inflight--
+			break
+		}
+	}
+	if emergency && sc.retryInflight > 0 {
+		sc.retryInflight--
+	}
+	sc.wakeLocked()
+	sc.mu.Unlock()
+}
+
+// selectRetryExit is kept for callers/tests that only need an eligible exit;
+// it never returns an unverified line.
 func (sc *adaptiveScheduler) selectRetryExit(owner *Exit, permanent bool) *Exit {
 	sc.onExitFailure(owner, permanent)
 	list := sc.activeExits()
@@ -1996,8 +2496,5 @@ func (sc *adaptiveScheduler) selectRetryExit(owner *Exit, permanent bool) *Exit 
 			return e
 		}
 	}
-	if len(list) > 0 {
-		return list[0]
-	}
-	return owner
+	return nil
 }

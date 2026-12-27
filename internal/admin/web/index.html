@@ -501,11 +501,14 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     if(ad && ad.exits && ad.exits.length){
       let rows = ad.exits.map(e=>{
         const key = e.id || e.name || '';
-        const bytes = delivered[key] != null ? delivered[key] : (delivered[e.name] != null ? delivered[e.name] : 0);
+        const bytes = e.session_bytes != null ? e.session_bytes : (delivered[key] != null ? delivered[key] : (delivered[e.name] != null ? delivered[e.name] : 0));
         const st = e.active ? (ad.upgrade_state === 'validating' && e.name === ad.validation_exit ? 'validating' : 'working') : (e.state || 'standby');
-        return `<tr><td>P${e.priority} ${esc(e.name || e.id || '')}</td><td>${stateBadge(st)}</td><td>${e.gate_mbps ? fmtMbps(e.gate_mbps) : '不限'}</td><td>${fmtMbps(e.effective_mbps)}</td><td>${fmtBytes(bytes)}</td><td>${e.in_flight || 0}</td><td>${esc(e.reason || '')}</td></tr>`;
+        const gs = e.gate_state || (e.gate_mbps ? 'limited' : 'unlimited');
+        const gate = gs === 'unlimited' ? '不限' : gs === 'zero' ? '0（零配额）' : gs === 'draining' ? '退出观察' : gs === 'standby' ? '待机' : fmtMbps(e.gate_mbps);
+        const cap = e.capacity_mbps ? `${fmtMbps(e.capacity_mbps)} <span class="hint">可信 ${Math.round((e.capacity_confidence||0)*100)}%</span>` : '—';
+        return `<tr><td>P${e.priority} ${esc(e.name || e.id || '')}</td><td>${stateBadge(st)}</td><td>${cap}</td><td>${gate}</td><td>${fmtMbps(e.effective_mbps)}</td><td>${fmtBytes(bytes)}</td><td>${e.in_flight || 0}</td><td>${esc(e.reason || '')}</td></tr>`;
       }).join('');
-      return `<table class="sessions"><tr><th>线路</th><th>状态</th><th>配额门限</th><th>上游实测速率</th><th>本会话交付</th><th>在途</th><th>调度说明</th></tr>${rows}</table>`;
+      return `<table class="sessions"><tr><th>线路</th><th>状态</th><th>估计可用容量</th><th>当前分配额度</th><th>实际有效速率</th><th>本会话有效流量</th><th>在途</th><th>调度说明</th></tr>${rows}</table>`;
     }
     const entries = Object.keys(delivered);
     if(entries.length){
@@ -608,7 +611,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
       <td><b>${esc(e.name || e.id)}</b><div class="hint">${esc(e.id)}</div></td>
       <td>${fmtBytes(e.effective_delivered_bytes != null ? e.effective_delivered_bytes : e.lifetime_bytes)}</td>
       <td>${fmtBytes((e.probe_bytes||0) + (e.validation_bytes||0) + (e.container_probe_bytes||0))}<div class="hint">验证 ${fmtBytes(e.validation_bytes||0)} · 容器 ${fmtBytes(e.container_probe_bytes||0)}</div></td>
-      <td>${fmtBytes(e.failed_retry_bytes||0)}<div class="hint">失败 ${e.failed_attempts||0} 次 · 重试 ${e.failed_retries||0} 次 · 对冲未用 ${fmtBytes(e.hedge_unused_bytes||0)}</div></td>
+      <td>${fmtBytes(e.failed_retry_bytes||0)}<div class="hint">失败 ${e.failed_attempts||0} 次 · 重试字节 ${fmtBytes(e.retry_bytes||0)} · 对冲字节 ${fmtBytes(e.hedge_bytes||0)}（未用 ${fmtBytes(e.hedge_unused_bytes||0)}）· 紧急额度 ${fmtBytes(e.emergency_bytes||0)}</div></td>
       <td>${fmtBytes(e.upstream_read_bytes!=null ? e.upstream_read_bytes : e.lifetime_bytes)}</td>
       <td>${fmtBytes(e.session_bytes)} <span class="hint">/ 今日 ${fmtBytes(e.today_bytes)} / 本月 ${fmtBytes(e.month_bytes)}</span></td>
       <td>${e.share != null ? (e.share*100).toFixed(1) + '%' : '—'}</td>

@@ -82,6 +82,8 @@ type mapping struct {
 	verifyMu       sync.Mutex
 	verifyingExits map[string]bool
 	verifiedExits  map[string]time.Time
+	verifyFlights  map[string]chan struct{}
+	verifyResults  map[string]verifyOutcome
 	clientHdr      http.Header
 
 	hint MediaHint

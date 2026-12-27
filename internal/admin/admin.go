@@ -303,15 +303,19 @@ type ServiceState struct {
 }
 
 type AdminAdaptiveExit struct {
-	Name          string  `json:"name"`
-	ID            string  `json:"id,omitempty"`
-	Priority      int     `json:"priority"`
-	Active        bool    `json:"active"`
-	State         string  `json:"state"`
-	InFlight      int     `json:"in_flight"`
-	GateMbps      float64 `json:"gate_mbps,omitempty"`
-	EffectiveMbps float64 `json:"effective_mbps"`
-	Reason        string  `json:"reason,omitempty"`
+	Name               string  `json:"name"`
+	ID                 string  `json:"id,omitempty"`
+	Priority           int     `json:"priority"`
+	Active             bool    `json:"active"`
+	State              string  `json:"state"`
+	InFlight           int     `json:"in_flight"`
+	GateMbps           float64 `json:"gate_mbps,omitempty"`
+	GateState          string  `json:"gate_state,omitempty"`
+	CapacityMbps       float64 `json:"capacity_mbps,omitempty"`
+	CapacityConfidence float64 `json:"capacity_confidence,omitempty"`
+	SessionBytes       int64   `json:"session_bytes,omitempty"`
+	EffectiveMbps      float64 `json:"effective_mbps"`
+	Reason             string  `json:"reason,omitempty"`
 }
 
 type AdminAdaptive struct {
@@ -415,6 +419,9 @@ type TrafficExitRow struct {
 	FailedAttempts          int64   `json:"failed_attempts,omitempty"`
 	FailedRetries           int64   `json:"failed_retries,omitempty"`
 	HedgeUnusedBytes        int64   `json:"hedge_unused_bytes,omitempty"`
+	HedgeBytes              int64   `json:"hedge_bytes,omitempty"`
+	RetryBytes              int64   `json:"retry_bytes,omitempty"`
+	EmergencyBytes          int64   `json:"emergency_bytes,omitempty"`
 	UpstreamReadBytes       int64   `json:"upstream_read_bytes,omitempty"`
 }
 

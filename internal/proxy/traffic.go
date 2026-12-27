@@ -26,6 +26,9 @@ type TrafficCounter struct {
 	FailedAttempts      int64 `json:"failed_attempts,omitempty"`
 	FailedRetries       int64 `json:"failed_retries,omitempty"`
 	HedgeUnusedBytes    int64 `json:"hedge_unused_bytes,omitempty"`  // hedged attempts that lost/were canceled
+	HedgeBytes          int64 `json:"hedge_bytes,omitempty"`         // all bytes read by hedged attempts
+	RetryBytes          int64 `json:"retry_bytes,omitempty"`         // all bytes read by retry attempts
+	EmergencyBytes      int64 `json:"emergency_bytes,omitempty"`     // retry/hedge bytes beyond normal quota
 	UpstreamReadBytes   int64 `json:"upstream_read_bytes,omitempty"` // cumulative actual media reads
 	DeliveredBytes      int64 `json:"delivered_bytes,omitempty"`     // effective ordered bytes written to clients
 }
@@ -47,6 +50,9 @@ type TrafficExitSnapshot struct {
 	FailedAttempts          int64 `json:"failed_attempts"`
 	FailedRetries           int64 `json:"failed_retries"`
 	HedgeUnusedBytes        int64 `json:"hedge_unused_bytes"`
+	HedgeBytes              int64 `json:"hedge_bytes,omitempty"`
+	RetryBytes              int64 `json:"retry_bytes,omitempty"`
+	EmergencyBytes          int64 `json:"emergency_bytes,omitempty"`
 	UpstreamReadBytes       int64 `json:"upstream_read_bytes"`
 }
 
@@ -197,13 +203,17 @@ func (t *trafficStore) addCategory(id, kind string, n int64, attempts int64) {
 			c.FailedRetryBytes += n
 		case "hedge":
 			c.HedgeUnusedBytes += n
+			c.HedgeBytes += n
+		case "hedge_used":
+			c.HedgeBytes += n
+		case "retry":
+			c.RetryBytes += n
+		case "emergency":
+			c.EmergencyBytes += n
 		case "delivered":
 			c.DeliveredBytes += n
 		}
-		if kind != "delivered" && kind != "validation" {
-			// validation is category-tracked but still actual upstream reads
-		}
-		if kind != "" {
+		if kind != "" && kind != "delivered" && kind != "emergency" && kind != "retry" && kind != "hedge_used" {
 			c.UpstreamReadBytes += n
 		}
 	}
@@ -244,7 +254,7 @@ func (t *trafficStore) reset(nodeID, scope string) {
 			c.Session, c.Today, c.Month, c.Lifetime = 0, 0, 0, 0
 			c.DeliveredBytes, c.ProbeBytes, c.ValidationBytes, c.ContainerProbeBytes = 0, 0, 0, 0
 			c.FailedRetryBytes, c.FailedAttempts, c.FailedRetries = 0, 0, 0
-			c.HedgeUnusedBytes, c.UpstreamReadBytes = 0, 0
+			c.HedgeUnusedBytes, c.HedgeBytes, c.RetryBytes, c.EmergencyBytes, c.UpstreamReadBytes = 0, 0, 0, 0, 0
 		}
 	}
 	t.dirty = true
@@ -276,7 +286,8 @@ func (t *trafficStore) snapshot() TrafficSnapshot {
 			EffectiveDeliveredBytes: c.DeliveredBytes, ProbeBytes: c.ProbeBytes, ValidationBytes: c.ValidationBytes,
 			ContainerProbeBytes: c.ContainerProbeBytes, FailedRetryBytes: c.FailedRetryBytes,
 			FailedAttempts: c.FailedAttempts, FailedRetries: c.FailedRetries,
-			HedgeUnusedBytes: c.HedgeUnusedBytes, UpstreamReadBytes: c.UpstreamReadBytes,
+			HedgeUnusedBytes: c.HedgeUnusedBytes, HedgeBytes: c.HedgeBytes, RetryBytes: c.RetryBytes,
+			EmergencyBytes: c.EmergencyBytes, UpstreamReadBytes: c.UpstreamReadBytes,
 		})
 	}
 	for i := range rows {

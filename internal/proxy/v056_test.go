@@ -41,15 +41,16 @@ func TestV056SupplementIsDefaultAndCapsOnlyLowerGaps(t *testing.T) {
 	if rep.GateTargetMbps < 59.9 || rep.GateTargetMbps > 60.1 {
 		t.Fatalf("gate target = %.2f, want 60", rep.GateTargetMbps)
 	}
-	// P1 unlimited (gate 0), P2 = 60-15 = 45, P3 = 60-15-14 = 31.
-	if g := rep.Exits[0].GateMbps; g != 0 {
-		t.Fatalf("P1 gate = %.1f, want unlimited(0)", g)
+	// v0.5.7 capacity-aware supplement: P1 unlimited, P2 is capped by its
+	// reliable capacity (14), and P3 takes min(remaining gap 31, its capacity 20).
+	if g := rep.Exits[0].GateMbps; g != 0 || rep.Exits[0].GateState != "unlimited" {
+		t.Fatalf("P1 gate = %.1f state=%s, want unlimited", g, rep.Exits[0].GateState)
 	}
-	if g := rep.Exits[1].GateMbps; !almost(g, 45, 0.6) {
-		t.Fatalf("P2 supplement gate = %.1f, want 45", g)
+	if g := rep.Exits[1].GateMbps; !almost(g, 14, 0.6) {
+		t.Fatalf("P2 supplement gate = %.1f, want 14", g)
 	}
-	if g := rep.Exits[2].GateMbps; !almost(g, 31, 0.6) {
-		t.Fatalf("P3 supplement gate = %.1f, want 31", g)
+	if g := rep.Exits[2].GateMbps; !almost(g, 20, 0.6) {
+		t.Fatalf("P3 supplement gate = %.1f, want 20", g)
 	}
 }
 
@@ -81,9 +82,12 @@ func TestV056BalancedSplitsTargetEquallyAmongActiveLines(t *testing.T) {
 	if rep.AllocationMode != "balanced" {
 		t.Fatalf("report allocation_mode = %q", rep.AllocationMode)
 	}
+	// Capacity-constrained water filling caps each line at its capability:
+	// P1=15, P2=14, P3=20 (total 49 < target 60).
+	want := []float64{15, 14, 20}
 	for i := 0; i < 3; i++ {
-		if g := rep.Exits[i].GateMbps; !almost(g, 20, 0.6) {
-			t.Fatalf("P%d balanced gate = %.1f, want 20 (60/3): %+v", i+1, g, rep.Exits)
+		if g := rep.Exits[i].GateMbps; !almost(g, want[i], 0.6) {
+			t.Fatalf("P%d balanced gate = %.1f, want %.1f: %+v", i+1, g, want[i], rep.Exits)
 		}
 	}
 }
@@ -148,6 +152,8 @@ func TestV056BalancedDoesNotAddNextTierWhileActiveLineIsIdleBelowShare(t *testin
 	tt := base.Add(1100 * time.Millisecond)
 	for i := 0; i < 5; i++ {
 		tt = tt.Add(1100 * time.Millisecond)
+		setCapacity(sc, "A", 60, 1, tt)
+		setCapacity(sc, "B", 60, 1, tt)
 		setEffective(sc, "A", 5, tt)
 		setSchedInflight(sc, "A", 0)
 		setEffective(sc, "B", 5, tt)
