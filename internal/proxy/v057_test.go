@@ -95,6 +95,10 @@ func TestV057UnverifiedExitCannotParticipateInFailover(t *testing.T) {
 	b.verified = false
 	b.active = false
 	sc.mu.Unlock()
+	// The real verifier publishes the mapping result before notifying the scheduler.
+	m.verifyMu.Lock()
+	m.verifiedExits["B"] = now
+	m.verifyMu.Unlock()
 	sc.finishExitVerification(b.e, verifyOutcome{ok: true, at: now})
 	sc.mu.Lock()
 	if !b.active || !b.verified {
@@ -779,5 +783,111 @@ func TestV057AllExitsUnavailableEndsSafely(t *testing.T) {
 		// the essential property is that the request cannot hang indefinitely.
 	case <-time.After(4 * time.Second):
 		t.Fatal("aggregate request hung with all exits unavailable")
+	}
+}
+
+func TestV057VerifiedUpgradeCandidateActivatesWithoutSecondWait(t *testing.T) {
+	for _, recovered := range []bool{false, true} {
+		name := "persistent shortage"
+		if recovered {
+			name = "demand already satisfied"
+		}
+		t.Run(name, func(t *testing.T) {
+			sc, _, sess := newAdaptiveTestScheduler(t, 3, nil)
+			setProfile(sc, &MediaProfile{BitrateBps: 80_000_000, MediaSourceID: "ms1", ItemID: "item1"})
+			now := time.Now()
+			sc.mu.Lock()
+			sc.started = now.Add(-3 * time.Second)
+			sc.m.lazyVerify = true
+			sc.m.meta = &mediaMeta{total: 6 * 1024 * 1024, etag: "v1"}
+			sc.m.verifiedExits = map[string]time.Time{"A": now, "C": now}
+			a, b, c := sc.order[0], sc.order[1], sc.order[2]
+			for _, se := range []*schedExit{a, c} {
+				se.verified = true
+				se.verifiedAt = now
+				se.verifiedTotal = sc.m.meta.total
+				se.verifiedETag = sc.m.meta.etag
+			}
+			a.enabledAt = sc.started
+			a.inflight = sc.cfg.ExitConcurrency
+			b.verifyState = "verifying"
+			sc.shortageSince = now.Add(-2 * sc.cfg.UpgradeWait())
+			sc.mu.Unlock()
+
+			setEffective(sc, "A", 10, now)
+			setOrdered(sess, 10, now)
+			rep := sc.evaluate(now)
+			if exitActive(rep, "B") || exitActive(rep, "C") {
+				t.Fatalf("standby must wait for higher-priority B verification: %+v", rep.Exits)
+			}
+
+			if recovered {
+				setEffective(sc, "A", 80, now)
+				setOrdered(sess, 80, now)
+			}
+			sc.m.verifyMu.Lock()
+			sc.m.verifiedExits["B"] = now
+			sc.m.verifyMu.Unlock()
+			sc.finishExitVerification(b.e, verifyOutcome{ok: true, at: now})
+			sc.mu.Lock()
+			active, validating, lower := b.active, sc.validation.active && sc.validation.candidate == b, c.active
+			sc.mu.Unlock()
+			if recovered {
+				if active || lower {
+					t.Fatal("verification must not activate standby after demand is satisfied")
+				}
+			} else if !active || !validating || lower {
+				t.Fatalf("verified P2 must join without another UpgradeWait; active=%v validating=%v lower=%v", active, validating, lower)
+			}
+		})
+	}
+}
+
+func TestV059ForcedVerificationBypassesFreshCache(t *testing.T) {
+	env := newTestEnv(t, func(c *config.Config) {
+		c.Mode = "smart"
+		c.EntityValidation = "strict"
+	})
+	_, mediaPath := env.loginAndGetMapping(t, nil)
+	id := mediaPath[len("/__embybond/media/"):]
+	env.server.mapMu.Lock()
+	m := env.server.mappings[id]
+	env.server.mapMu.Unlock()
+	if m == nil {
+		t.Fatal("mapping not found")
+	}
+	ctx := context.Background()
+	if _, _, err := env.server.probeMetadata(ctx, m, http.Header{"Range": {"bytes=0-0"}}); err != nil {
+		t.Fatal(err)
+	}
+	b := env.server.exits[1]
+	if out := env.server.verifyExitForMapping(ctx, m, b); !out.ok {
+		t.Fatalf("initial verification: %+v", out)
+	}
+	before := len(env.stateB.snapshotRecords())
+	if out := env.server.verifyExitForMapping(ctx, m, b); !out.ok {
+		t.Fatalf("cached verification: %+v", out)
+	}
+	if len(env.stateB.snapshotRecords()) != before {
+		t.Fatal("ordinary verification should reuse the fresh cache")
+	}
+	if out := env.server.verifyExitForMappingRefresh(ctx, m, b, true); !out.ok {
+		t.Fatalf("forced refresh: %+v", out)
+	}
+	if len(env.stateB.snapshotRecords()) <= before {
+		t.Fatal("periodic refresh must perform real upstream checks")
+	}
+	env.stateB.setMode("etag-v2")
+	if out := env.server.verifyExitForMappingRefresh(ctx, m, b, true); !out.mismatch {
+		t.Fatalf("changed entity must fail refresh: %+v", out)
+	}
+	m.verifyMu.Lock()
+	_, stillVerified := m.verifiedExits[b.Name]
+	m.verifyMu.Unlock()
+	if stillVerified {
+		t.Fatal("entity mismatch must revoke cached approval")
+	}
+	if out := env.server.verifyExitForMapping(ctx, m, b); !out.mismatch {
+		t.Fatalf("subsequent verification must not reuse old approval: %+v", out)
 	}
 }

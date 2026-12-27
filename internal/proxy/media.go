@@ -720,6 +720,10 @@ func (o verifyOutcome) terminal() bool { return o.ok || o.mismatch }
 // checks for the same media+exit share one in-flight probe and reuse its
 // result instead of being reported as mismatches.
 func (s *Server) verifyExitForMapping(ctx context.Context, m *mapping, e *Exit) verifyOutcome {
+	return s.verifyExitForMappingRefresh(ctx, m, e, false)
+}
+
+func (s *Server) verifyExitForMappingRefresh(ctx context.Context, m *mapping, e *Exit, refresh bool) verifyOutcome {
 	if m == nil || e == nil {
 		return verifyOutcome{reason: "missing mapping or exit", at: time.Now()}
 	}
@@ -742,13 +746,13 @@ func (s *Server) verifyExitForMapping(ctx context.Context, m *mapping, e *Exit) 
 	if m.verifyResults == nil {
 		m.verifyResults = map[string]verifyOutcome{}
 	}
-	if t, ok := m.verifiedExits[e.Name]; ok && time.Since(t) < 2*time.Minute {
+	if t, ok := m.verifiedExits[e.Name]; ok && !refresh && time.Since(t) < verificationTTL {
 		m.verifyMu.Unlock()
 		return verifyOutcome{ok: true, at: t}
 	}
 	if res, ok := m.verifyResults[e.Name]; ok {
 		age := time.Since(res.at)
-		if (res.mismatch && age < 5*time.Minute) || (res.ok && age < 2*time.Minute) || (!res.mismatch && !res.ok && age < 3*time.Second) {
+		if (res.mismatch && age < 5*time.Minute) || (res.ok && !refresh && age < verificationTTL) || (!res.mismatch && !res.ok && age < 3*time.Second) {
 			m.verifyMu.Unlock()
 			return res
 		}
@@ -786,6 +790,8 @@ func (s *Server) verifyExitForMapping(ctx context.Context, m *mapping, e *Exit) 
 		delete(m.verifyFlights, e.Name)
 		if out.ok {
 			m.verifiedExits[e.Name] = out.at
+		} else if out.mismatch {
+			delete(m.verifiedExits, e.Name)
 		}
 		m.verifyResults[e.Name] = out
 		close(ch)
@@ -870,7 +876,7 @@ func (sc *adaptiveScheduler) startExitVerificationLocked(se *schedExit, now time
 		ctx = context.Background()
 	}
 	go func() {
-		out := s.verifyExitForMapping(ctx, m, e)
+		out := s.verifyExitForMappingRefresh(ctx, m, e, force)
 		sc.finishExitVerification(e, out)
 	}()
 	return true
@@ -905,7 +911,10 @@ func (sc *adaptiveScheduler) finishExitVerification(e *Exit, out verifyOutcome) 
 	se.verifyActive = false
 	if out.ok {
 		se.verified = true
-		se.verifiedAt = now
+		se.verifiedAt = out.at
+		if se.verifiedAt.IsZero() {
+			se.verifiedAt = now
+		}
 		if sc.m != nil && sc.m.meta != nil {
 			se.verifiedTotal = sc.m.meta.total
 			se.verifiedETag = sc.m.meta.etag
@@ -953,7 +962,9 @@ func (sc *adaptiveScheduler) finishExitVerification(e *Exit, out verifyOutcome) 
 		sc.lastReason = fmt.Sprintf("P%d（%s）按需验证暂时失败（%s），稍后重试", se.e.Priority, se.e.Name, out.reason)
 		sc.emit("schedule-verify-error", sc.lastReason)
 	}
-	sc.shortageSince = time.Time{}
+	// Verification is an admission check, not a new shortage window.
+	// The evaluation below still requires current demand and capacity pressure;
+	// do not discard the wait already spent before starting the check.
 	sc.wakeLocked()
 	sc.mu.Unlock()
 	sc.evaluate(now)

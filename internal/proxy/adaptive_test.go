@@ -654,7 +654,7 @@ func TestAdaptiveEndToEndSmartGapFill(t *testing.T) {
 	})
 	// Throttle P1 to ~80 KiB/s so it carries real chunks but cannot meet target.
 	env.socksA.throttleBPS.Store(80 * 1024)
-	client := &http.Client{Timeout: 20 * time.Second}
+	client := &http.Client{Timeout: 35 * time.Second}
 	token, mediaPath := env.loginAndGetMapping(t, client)
 	// Real playback reports a forward-moving position while media downloads.
 	// Unknown-bitrate upgrades require that demand evidence.
@@ -696,15 +696,20 @@ func TestAdaptiveEndToEndSmartGapFill(t *testing.T) {
 		<-progressDone
 	}
 	defer stopProgress()
-	const want = 1 << 20
+	// Leave enough real chunks in flight for both consistency and benefit
+	// validation, rather than racing a very short media request against CI.
+	const want = 2 << 20
 	req, _ := http.NewRequest("GET", env.httpSrv.URL+mediaPath, nil)
-	req.Header.Set("Range", "bytes=0-1048575")
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", want-1))
 	resp, err := client.Do(req)
 	if err != nil {
 		t.Fatalf("media request: %v", err)
 	}
-	body, _ := io.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("read aggregate response: %v", err)
+	}
 	if resp.StatusCode != http.StatusPartialContent || len(body) != want {
 		t.Fatalf("media response status=%d len=%d want 206/%d", resp.StatusCode, len(body), want)
 	}

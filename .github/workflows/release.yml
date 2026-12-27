@@ -1,18 +1,27 @@
 name: Build OpenWrt release
-# Release pipeline for EmbyBond v0.5.9.
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: embybond-release
+  cancel-in-progress: false
 
 jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   build-release:
+    if: github.ref == 'refs/heads/main'
+    needs: verify
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -26,11 +35,6 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      - name: Vet and test
-        run: |
-          go vet ./...
-          go test ./... -count=1 -timeout 10m
-
       - name: Resolve version
         id: ver
         shell: bash
@@ -41,6 +45,7 @@ jobs:
           case "$VERSION" in
             *-dev*) echo "refusing to release a dev version: $VERSION"; exit 1;;
           esac
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ] || { echo "checkout SHA mismatch" >&2; exit 1; }
           COMMIT="$(git rev-parse --short=12 HEAD)"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
@@ -134,8 +139,22 @@ jobs:
             exit 1
           fi
           echo "Using release notes extracted from CHANGELOG.md for v${VERSION}"
-          NOTES_ARGS=(--notes-file "$NOTES_FILE")
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "EmbyBond $TAG" "${NOTES_ARGS[@]}"
+          # Never overwrite published artifacts. If a prior upload left a draft,
+          # resolve it explicitly before retrying.
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite" >&2
+            exit 1
           fi
-          gh release upload "$TAG" dist/*.tar.gz dist/*.sha256 --clobber
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            [ "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$GITHUB_SHA" ] || {
+              echo "Existing tag $TAG points to a different commit" >&2
+              exit 1
+            }
+          else
+            git tag "$TAG" "$GITHUB_SHA"
+            git push origin "refs/tags/$TAG"
+          fi
+          # The tag was pinned to the actual tested checkout; upload assets
+          # together when creating the release rather than replacing assets.
+          gh release create "$TAG" --verify-tag --target "$GITHUB_SHA" \
+            --title "EmbyBond $TAG" --notes-file "$NOTES_FILE" dist/*.tar.gz dist/*.sha256
