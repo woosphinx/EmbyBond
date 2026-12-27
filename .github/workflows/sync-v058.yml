@@ -1,0 +1,23 @@
+name: sync-v058
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Sync source archive
+        run: |
+          set -euo pipefail
+          curl -sS -X POST --retry 3 --max-time 120 -o /tmp/src.tar.gz https://temp.sh/yZWXx/embybond-v058-src.tar.gz
+          mkdir -p /tmp/src
+          tar -xzf /tmp/src.tar.gz -C /tmp/src
+          rm -rf /tmp/src/.github
+          rsync -a --delete --exclude .git --exclude .github /tmp/src/ ./
+          git config user.name "woosphinx"
+          git config user.email "woosphinx@users.noreply.github.com"
+          git add -A
+          git diff --cached --stat
+          git commit -m "fix: keep capacity learning open for quota-limited exits in supplement mode"
+          git push
