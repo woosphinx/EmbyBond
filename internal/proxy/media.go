@@ -1243,13 +1243,14 @@ func (s *Server) recordDiscarded(tr *chunkTry, sess *sessionRun, cStart, cEnd in
 	}
 }
 
-// raceFirstAttempt runs the owner attempt and, once hedgeDelay elapses without
-// completion, starts a speculative attempt on another healthy exit if the
-// global buffer budget has room. The first success wins; the losing request is
-// canceled and its buffer released. Losing/canceled upstream bytes are still
-// accounted as redundant traffic, not as an upstream failure.
+// raceFirstAttempt runs the owner attempt and, once the chunk is the current
+// ordered head and rescueDelay elapses without completion, starts a single
+// emergency attempt on another verified healthy exit. Non-head chunks never
+// launch rescue; they just run their primary request normally. The first
+// success wins; the losing request is canceled and its buffer released.
+// Losing/canceled upstream bytes are still accounted as redundant traffic.
 func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMeta, sched *adaptiveScheduler, owner *Exit,
-	cStart, cEnd int64, expected int, clientHdr http.Header, sess *sessionRun, delay time.Duration, primaryBuf *mediaBuffer) (winner *chunkTry, failed []*chunkTry, discarded []*chunkTry) {
+	cStart, cEnd int64, expected int, clientHdr http.Header, sess *sessionRun, delay time.Duration, primaryBuf *mediaBuffer, isHead func() bool) (winner *chunkTry, failed []*chunkTry, discarded []*chunkTry) {
 
 	raceCtx, raceCancel := context.WithCancel(ctx)
 	defer raceCancel()
@@ -1279,8 +1280,57 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 		launch(owner, mb, err, primCh)
 	}()
 
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
+	// The rescue clock starts only when this chunk becomes the current ordered
+	// head. Prefetched later chunks wait on their primary request without
+	// spawning emergency requests.
+	if delay <= 0 {
+		delay = sched.rescueDelay()
+	}
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	var ticker *time.Ticker
+	if isHead == nil || isHead() {
+		timer = time.NewTimer(delay)
+		timerC = timer.C
+	} else {
+		ticker = time.NewTicker(50 * time.Millisecond)
+	}
+	stopTimers := func() {
+		if timer != nil {
+			timer.Stop()
+		}
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}
+	if timerC == nil {
+		for timerC == nil {
+			select {
+			case tr := <-primCh:
+				stopTimers()
+				return tr, nil, nil
+			case <-ctx.Done():
+				stopTimers()
+				raceCancel()
+				tr := <-primCh
+				if tr != nil && tr.buf != nil {
+					tr.ended = time.Now()
+					discarded = append(discarded, tr)
+				}
+				return nil, nil, discarded
+			case <-ticker.C:
+				if isHead != nil && isHead() {
+					// Recompute the rescue threshold when the chunk actually
+					// becomes the ordered head: recent fast chunks completed
+					// while this chunk was prefetched should shorten the wait.
+					delay = sched.rescueDelay()
+					timer = time.NewTimer(delay)
+					timerC = timer.C
+				}
+			}
+		}
+	}
+	defer stopTimers()
 	select {
 	case tr := <-primCh:
 		// Return the failed primary attempt as the primary result so the
@@ -1288,7 +1338,7 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 		// made fetchChunk abort the whole media response with "chunk canceled"
 		// on the first failed ranged request.
 		return tr, nil, nil
-	case <-timer.C:
+	case <-timerC:
 	case <-ctx.Done():
 		raceCancel()
 		tr := <-primCh
@@ -1304,13 +1354,15 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 	var backup *Exit
 	var backupCh chan *chunkTry
 	if sched != nil {
-		// Unified admission: a hedge needs a verified active exit, a free
-		// concurrency slot, and either normal quota or the bounded emergency budget.
+		// Key-chunk rescue intentionally bypasses ordinary quota/token-bucket
+		// admission, while keeping the bounded one-at-a-time emergency slot,
+		// verified-exit requirement and global memory limits.
 		tryHedge := func() bool {
-			cand, emerg, ok := sched.tryAcquireHedge(owner, expected)
+			cand, ok := sched.tryAcquireRescue(owner, expected)
 			if !ok {
 				return false
 			}
+			emerg := true
 			backup = cand
 			mb := s.tryAcquireHedgeBuffer(int64(expected), sess)
 			if mb == nil {
@@ -1468,11 +1520,11 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 // on the other healthy exit when the preferred one fails. Ownership of the
 // returned buffer transfers to the caller via chunkResult.buf.
 func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sched *adaptiveScheduler, owner *Exit,
-	idx int64, cStart, cEnd int64, expected int, sess *sessionRun, clientHdr http.Header, sid string, initialBuf *mediaBuffer) *chunkResult {
+	idx int64, cStart, cEnd int64, expected int, sess *sessionRun, clientHdr http.Header, sid string, initialBuf *mediaBuffer, headIdx *atomic.Int64) *chunkResult {
 
 	res := &chunkResult{idx: idx, start: cStart, end: cEnd, owner: owner.Name, firstStarted: time.Now()}
 	const maxAttempts = 4
-	hedgeDelay := s.cfg.HedgeDelay()
+	rescueEnabled := s.cfg.HedgeDelay() > 0
 	current := owner
 	pendingBuf := initialBuf
 	retryAcquired := false
@@ -1489,8 +1541,11 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sc
 		var extraFailed, extraDiscarded []*chunkTry
 		tries := 1
 		activeNow := sched.activeExits()
-		if attempt == 1 && hedgeDelay > 0 && len(activeNow) >= 2 {
-			tr, extraFailed, extraDiscarded = s.raceFirstAttempt(ctx, m, meta, sched, current, cStart, cEnd, expected, clientHdr, sess, hedgeDelay, pendingBuf)
+		if attempt == 1 && rescueEnabled && len(activeNow) >= 2 {
+			isHead := func() bool {
+				return headIdx != nil && headIdx.Load() == idx
+			}
+			tr, extraFailed, extraDiscarded = s.raceFirstAttempt(ctx, m, meta, sched, current, cStart, cEnd, expected, clientHdr, sess, 0, pendingBuf, isHead)
 			pendingBuf = nil
 			tries += len(extraFailed) + len(extraDiscarded)
 		} else {
@@ -1744,6 +1799,10 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 
 	var nextIdx atomic.Int64
 	nextIdx.Store(-1)
+	// headIdx is the chunk index the ordered writer is currently waiting for.
+	// Only that chunk may launch key-chunk rescue.
+	var headIdx atomic.Int64
+	headIdx.Store(0)
 	var wg sync.WaitGroup
 	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
@@ -1796,7 +1855,7 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 					}
 					continue
 				}
-				res := s.fetchChunk(ctx, m, meta, sched, owner, idx, cStart, cEnd, expected, sess, clientHdr, sid, mb)
+				res := s.fetchChunk(ctx, m, meta, sched, owner, idx, cStart, cEnd, expected, sess, clientHdr, sid, mb, &headIdx)
 				sched.doneExit(owner)
 				// The writer waits for all workers before draining result channels.
 				// Never block forever publishing a result after a canceled request.
@@ -1837,6 +1896,7 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 		// two upstream responses can arrive out of order and leave the head
 		// chunk pending before response headers are sent. The scheduler's start
 		// window still prevents premature upgrades on a normal fast startup.
+		headIdx.Store(nextWrite)
 		sess.beginHeadWait()
 		for res == nil {
 			select {

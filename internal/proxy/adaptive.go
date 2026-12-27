@@ -185,6 +185,27 @@ func (g *rateGate) overflowedWithin(now time.Time, window time.Duration) bool {
 	return !g.lastOverflow.IsZero() && now.Sub(g.lastOverflow) <= window
 }
 
+// prime grants a bounded initial token allowance (normally one chunk) so a
+// newly activated optional line can claim a real task immediately instead of
+// waiting for the token bucket to accumulate a full chunk at a low quota.
+func (g *rateGate) prime(now time.Time, bytes float64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.last.IsZero() {
+		g.last = now
+	}
+	g.refillLocked(now)
+	if g.burst <= 0 {
+		g.burst = bytes
+	}
+	if bytes > g.burst {
+		bytes = g.burst
+	}
+	if g.tokens < bytes {
+		g.tokens = bytes
+	}
+}
+
 // tryReserve takes n bytes of token budget without blocking. The returned
 // duration is the estimated wait until enough tokens would accumulate.
 func (g *rateGate) tryReserve(n float64, now time.Time) (bool, time.Duration) {
@@ -295,6 +316,9 @@ type schedExit struct {
 	lastJitterAt       time.Time
 	fastChunkStreak    int
 	lastProbeAt        time.Time
+	// quotaMbps is the latest smoothed optional-tier allocation. Increases are
+	// applied immediately; decreases are moderately smoothed.
+	quotaMbps float64
 }
 
 type headWaitSample struct {
@@ -539,12 +563,20 @@ const (
 	// P1+P2 are the mandatory aggregation floor in every adaptive mode and
 	// allocation policy. P3/P4 are optional absorb tiers above this floor.
 	minimumCoreLines = 2
-	// Three consecutive scheduler ticks of genuine head-of-line wait with all
-	// active lines at their concurrency limit is sustained client starvation,
-	// not single-chunk jitter. It is short enough to add capacity before the
-	// player's own rebuffer becomes visible, yet long enough to reject one
-	// stalled chunk.
+	// Three scheduler ticks (600ms) of sustained head-of-line wait is enough to
+	// react to a real rebuffer before the client drains its buffer while still
+	// rejecting a single slow chunk.
 	fastStallConfirm = 3 * adaptiveEvalInterval
+	// Startup burst is aggressive but bounded. Even if the target remains
+	// unreachable, normal priority scheduling must resume after the hard cap.
+	startupBurstHardLimit = 4 * time.Second
+	// Short observation window for sudden line drop/transport stall detection.
+	shortThroughputWindow = 600 * time.Millisecond
+	// Initial key-chunk rescue threshold; adapted down from recent normal
+	// chunk completion time but never allowed to grow without bound.
+	initialRescueDelay = 1500 * time.Millisecond
+	minRescueDelay     = 300 * time.Millisecond
+	maxRescueDelay     = 1500 * time.Millisecond
 )
 
 func (sc *adaptiveScheduler) canUseExitLocked(se *schedExit, now time.Time) bool {
@@ -1558,6 +1590,111 @@ func (sc *adaptiveScheduler) recordHeadWaitLocked(now time.Time, total int64) fl
 	return ratio
 }
 
+// shortHeadWaitRatioLocked returns the head-of-line wait fraction over the
+// short (~600ms) window. It complements the 3s ratio for fast transport-stall
+// detection without waiting for the steady-state window to roll over.
+func (sc *adaptiveScheduler) shortHeadWaitRatioLocked(now time.Time) float64 {
+	window := shortThroughputWindow
+	cutoff := now.Add(-window)
+	var oldest *headWaitSample
+	var newest *headWaitSample
+	for i := range sc.hwHistory {
+		sm := &sc.hwHistory[i]
+		if !sm.at.Before(cutoff) {
+			if oldest == nil || sm.at.Before(oldest.at) {
+				oldest = sm
+			}
+			if newest == nil || sm.at.After(newest.at) {
+				newest = sm
+			}
+		}
+	}
+	if oldest == nil || newest == nil || oldest == newest {
+		return 0
+	}
+	span := newest.at.Sub(oldest.at)
+	if span < 150*time.Millisecond {
+		return 0
+	}
+	delta := newest.total - oldest.total
+	if delta <= 0 {
+		return 0
+	}
+	ratio := float64(delta) / float64(span.Nanoseconds())
+	if ratio > 1 {
+		ratio = 1
+	}
+	return ratio
+}
+
+// shortEffectiveLocked estimates a line's recent throughput using only the
+// short throughput window. It is deliberately separate from the 3s effective
+// window used for steady-state decisions.
+func (sc *adaptiveScheduler) shortEffectiveLocked(se *schedExit, now time.Time) float64 {
+	if se == nil || !se.active || se.enabledAt.IsZero() {
+		return 0
+	}
+	cutoff := now.Add(-shortThroughputWindow)
+	var bytes int64
+	for i := len(se.samples) - 1; i >= 0; i-- {
+		sm := se.samples[i]
+		if sm.at.Before(cutoff) {
+			break
+		}
+		bytes += sm.bytes
+	}
+	span := shortThroughputWindow
+	if since := now.Sub(se.enabledAt); since > 0 && since < span {
+		span = since
+	}
+	if span < 150*time.Millisecond {
+		span = 150 * time.Millisecond
+	}
+	if bytes <= 0 {
+		return 0
+	}
+	return float64(bytes*8) / span.Seconds() / 1e6
+}
+
+// rescueDelay returns the key-chunk rescue threshold. It starts at 1.5s,
+// tracks recent normal chunk completion time, and is bounded so abnormal slow
+// samples can never push it upward indefinitely.
+func (sc *adaptiveScheduler) rescueDelay() time.Duration {
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	var ds []time.Duration
+	for _, se := range sc.order {
+		if !se.active || len(se.samples) == 0 {
+			continue
+		}
+		n := 0
+		for i := len(se.samples) - 1; i >= 0 && n < 8; i-- {
+			d := se.samples[i].dur
+			if d > 0 {
+				ds = append(ds, d)
+				n++
+			}
+		}
+	}
+	if len(ds) == 0 {
+		return initialRescueDelay
+	}
+	for i := 1; i < len(ds); i++ {
+		for j := i; j > 0 && ds[j] < ds[j-1]; j-- {
+			ds[j], ds[j-1] = ds[j-1], ds[j]
+		}
+	}
+	med := ds[len(ds)/2]
+	delay := time.Duration(float64(med) * 1.5)
+	if delay < minRescueDelay {
+		delay = minRescueDelay
+	}
+	if delay > maxRescueDelay {
+		delay = maxRescueDelay
+	}
+	return delay
+}
+
 func (sc *adaptiveScheduler) effectiveLocked(se *schedExit, now time.Time, window time.Duration) float64 {
 	if !se.active || se.enabledAt.IsZero() {
 		return 0
@@ -1723,116 +1860,134 @@ func (sc *adaptiveScheduler) hasActiveLowerLocked(se *schedExit) bool {
 // optional tier is active and shortage persists, a confirmed core line gets a
 // periodic controlled re-probe above its confirmed capacity.
 func (sc *adaptiveScheduler) applySupplementQuotasLocked(now time.Time, gateTarget float64, eff map[string]float64, shortage bool) {
-	core := sc.coreSetLocked()
-	remaining := gateTarget
-	if remaining < 0 {
-		remaining = 0
+	// Dynamic headroom is a transient smart-mode margin for the core pair; the
+	// optional tiers size their share against the real dynamic target so they do
+	// not inflate quotas above the actual bitrate requirement.
+	quotaTarget := gateTarget
+	if sc.target.TargetMbps > 0 && sc.target.TargetSource != "adaptive-reference" && quotaTarget > sc.target.TargetMbps {
+		quotaTarget = sc.target.TargetMbps
 	}
-	coreIndex := 0
+	core := sc.coreSetLocked()
+	// Quotas for optional tiers are based on what the core is delivering right
+	// now, not on historical confirmed/peak capacity. Historical capacity stays
+	// useful for steady-state learning, but must not pretend the current gap is
+	// already covered during a shortage or rescue.
+	coreEff := 0.0
+	for _, se := range sc.order {
+		if !se.active || !core[se] {
+			continue
+		}
+		cover := eff[se.e.Name]
+		if !shortage {
+			// Outside an active shortage, confirmed capacity is allowed for
+			// ordinary steady-state allocation. During shortage/rescue only
+			// measured current throughput may offset the gap.
+			if cap := sc.confirmedCapacityLocked(se, now); cap > cover {
+				cover = cap
+			}
+		}
+		coreEff += cover
+	}
+	if quotaTarget <= 0 {
+		quotaTarget = 0
+	}
+	if coreEff > quotaTarget {
+		coreEff = quotaTarget
+	}
+	minTrial := math.Max(0.5, quotaTarget*0.02)
+	if minTrial > quotaTarget {
+		minTrial = quotaTarget
+	}
+	optionalEff := 0.0
 	for _, se := range sc.order {
 		if !se.active {
 			continue
 		}
 		if sc.drain.active && se == sc.drain.target {
+			se.quotaMbps = 0
 			if se.gate != nil {
 				se.gate.resetForGap(now, false, 0)
 			}
 			continue
 		}
-		e := eff[se.e.Name]
 		if core[se] {
+			se.quotaMbps = 0
 			if se.gate != nil {
 				se.gate.setUnlimited(true, now)
 			}
-			capUsed := sc.confirmedCapacityLocked(se, now)
-			if lb := sc.capacityLowerBoundLocked(se, now, e); lb > capUsed {
-				capUsed = lb
-			}
-			if e > capUsed {
-				capUsed = e
-			}
-			if capUsed <= 0 && coreIndex == 0 {
-				capUsed = remaining // let the first core line reveal its capacity
-			}
-			if capUsed > remaining {
-				capUsed = remaining
-			}
-			remaining -= capUsed
-			if remaining < 0 {
-				remaining = 0
-			}
-			coreIndex++
 			continue
 		}
 		if se.gate == nil {
 			continue
 		}
 		se.gate.setUnlimited(false, now)
-		planCap := sc.planningCapacityLocked(se, now, e)
-		assigned := remaining
-		if planCap > 0 && planCap < assigned {
-			assigned = planCap
-		}
-		if assigned < 0 {
-			assigned = 0
-		}
-		quota := assigned
-		lowerActive := sc.hasActiveLowerLocked(se)
-		if remaining > 0.05 {
-			quotaLimited := sc.gateQuotaLimitedLocked(se, e, now)
-			if !lowerActive {
-				// The lowest active line is the final consumer of the remaining
-				// target gap. A fresh learner, a still-learning line, or a
-				// quota-constrained line gets the full gap so its own quota can
-				// never be the reason a lower tier is considered.
-				freshlyActivated := !sc.started.IsZero() && se.enabledAt.After(sc.started)
-				if freshlyActivated || se.capacityLearning || quotaLimited || planCap <= 0 {
-					quota = remaining
-				} else if planCap < quota {
-					quota = planCap
-				}
-			} else {
-				obsWin := sc.observationWindowFor(se, e)
-				probeInterval := sc.cfg.UpgradeWait()
-				if obsWin > probeInterval {
-					probeInterval = obsWin
-				}
-				// Controlled capacity re-probe of an already confirmed higher
-				// line while a lower tier is carrying residual demand. This
-				// distinguishes "capacity truly saturated" from "capacity
-				// estimate stale after the line improved". One probe lasts one
-				// clean observation window and is repeated at most once per
-				// probeInterval while shortage persists.
-				bufferAlreadyFull := sc.lastDemandState == "cached" || sc.lastDemandState == "backpressure"
-				if se.capacityConfirmed && !quotaLimited && (sc.lastDemandState == "demand" || shortage || bufferAlreadyFull) &&
-					remaining > assigned+0.05 && now.Sub(se.enabledAt) >= sc.cfg.UpgradeWait() &&
-					(se.lastProbeAt.IsZero() || now.Sub(se.lastProbeAt) >= probeInterval) &&
-					!now.Before(se.quotaProbeUntil) {
-					se.quotaProbeUntil = now.Add(obsWin)
-					se.lastProbeAt = now
-				}
-				switch {
-				case quotaLimited:
-					quota = remaining
-				case se.capacityLearning || sc.confirmedCapacityLocked(se, now) <= 0:
-					// A lower bound is not a hard cap. While a lower tier is
-					// active, increase the learning budget without removing its
-					// coverage until the higher tier supplies real bytes.
-					quota = math.Min(remaining, math.Max(assigned*2, assigned+2))
-				case now.Before(se.quotaProbeUntil):
-					quota = remaining
-				case planCap > 0 && planCap < quota:
-					quota = planCap
-				}
-			}
-		}
-		if quota < 0 {
-			quota = 0
-		}
-		se.gate.setRate(quota*1e6/8.0, now)
-		remaining -= assigned
+		e := eff[se.e.Name]
+		remaining := quotaTarget - coreEff - optionalEff
 		if remaining < 0 {
 			remaining = 0
+		}
+		quotaLimited := sc.gateQuotaLimitedLocked(se, e, now)
+		freshlyActivated := !sc.started.IsZero() && se.enabledAt.After(sc.started) && now.Sub(se.enabledAt) <= 2*time.Second
+		learning := se.capacityLearning || (!se.capacityConfirmed && e <= 0.05)
+		desired := remaining
+		if shortage && (freshlyActivated || learning || quotaLimited) {
+			// New/learning/quota-constrained optional lines receive a real trial
+			// allowance when there is a genuine shortage. This prevents "active
+			// but zero quota" starvation without manufacturing traffic when
+			// there is no demand.
+			trial := math.Max(minTrial, quotaTarget*0.20)
+			if trial > quotaTarget {
+				trial = quotaTarget
+			}
+			if desired < trial {
+				desired = trial
+			}
+		}
+		if shortage && desired < minTrial && quotaTarget > 0 {
+			desired = minTrial
+		}
+		// A line whose throughput is already observed may be bounded by its own
+		// current/recent capacity, but never below its measured throughput: a
+		// stale low historical estimate must not lock it out.
+		if planCap := sc.planningCapacityLocked(se, now, e); planCap > 0 && (e > 0.05 || !shortage) {
+			if planCap < e {
+				planCap = e
+			}
+			if desired > planCap {
+				desired = planCap
+			}
+		}
+		if shortage && desired < minTrial && quotaTarget > 0 {
+			desired = minTrial
+		}
+		if desired > quotaTarget {
+			desired = quotaTarget
+		}
+		quota := desired
+		if se.quotaMbps > 0 && desired < se.quotaMbps {
+			// Increases are immediate; decreases are smoothed so a single noisy
+			// tick does not cut a contributing line to zero.
+			quota = se.quotaMbps*0.60 + desired*0.40
+			if quota < desired {
+				quota = desired
+			}
+		}
+		if shortage && quota < minTrial && quotaTarget > 0 {
+			quota = minTrial
+		}
+		if quota > quotaTarget {
+			quota = quotaTarget
+		}
+		se.quotaMbps = quota
+		se.gate.setRate(quota*1e6/8.0, now)
+		if freshlyActivated {
+			// Seed one bounded chunk worth of tokens so the line can claim a real
+			// task immediately rather than starving behind the token bucket.
+			se.gate.prime(now, float64(sc.cfg.ChunkSize()))
+		}
+		optionalEff += e
+		if optionalEff > quotaTarget {
+			optionalEff = quotaTarget
 		}
 	}
 }
@@ -2355,9 +2510,15 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		if goal <= 0 {
 			goal = float64(sc.cfg.FallbackBitrateMbps)
 		}
+		// Hard cap: startup burst is an aggressive start, not a permanent
+		// unlimited mode. When the target stays unreachable, normal priority
+		// scheduling must still resume after the cap while keeping optional
+		// lines available for genuine shortage.
+		burstAge := now.Sub(sc.startupBurstAt)
+		forceEnd := !sc.startupBurstAt.IsZero() && burstAge >= startupBurstHardLimit
 		satisfied := !sc.lastPaused && state != "paused" && state != "local_resource" &&
 			(cacheFull || ordered >= goal*0.90)
-		if satisfied {
+		if !forceEnd && satisfied {
 			if sc.startupSatisfiedSince.IsZero() {
 				sc.startupSatisfiedSince = now
 			}
@@ -2365,8 +2526,12 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 				sc.endStartupBurstLocked(now, fmt.Sprintf("起播爆发完成：实际交付 %.1f/目标 %.1f Mbps，缓冲已建立，开始逐级回收低优先级线路", ordered, goal))
 				changed = true
 			}
-		} else {
+		} else if !forceEnd {
 			sc.startupSatisfiedSince = time.Time{}
+		}
+		if forceEnd && sc.startupBurst {
+			sc.endStartupBurstLocked(now, fmt.Sprintf("起播爆发达到 %s 硬上限：转入正常优先级调度（仍按真实缺口保留可用线路）", startupBurstHardLimit))
+			changed = true
 		}
 		if sc.startupBurst {
 			for _, se := range sc.order {
@@ -2453,15 +2618,39 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		progressReady, progressReason = sc.supplementReadyForUpgradeLocked(now, preGate, eff, demandOK, localLimited)
 	}
 	capacitySatisfied := (mandatory || learned) && target.TargetMbps > 0 && totalEff >= target.TargetMbps*0.95
-	// Fast rebuffer path: when the client is genuinely waiting on missing head
-	// chunks while every active line is already using all concurrency slots,
-	// waiting the normal multi-second saturation/UpgradeWait window would make
-	// the player visibly stall before P3/P4 are allowed to help. Three
-	// consecutive 200ms evaluations of head-of-line starvation are required;
-	// single slow chunks or transient gaps reset the timer. P1/P2 themselves
-	// are already unlimited core lines, so this only promotes optional tiers.
-	progressEvidence := sc.progressState != "missing"
-	fastStallActive := shortage && holEvidence && progressEvidence && !sc.drain.active && sc.activeLinesAtConcurrencyLimitLocked()
+	// Fast rebuffer path uses a short (~600ms) throughput/wait window plus
+	// transport-level evidence. It intentionally does NOT require progress
+	// reports, confirmed capacity, fully occupied concurrency slots, or a full
+	// UpgradeWait period: those gates delayed P3/P4 until the player visibly
+	// rebuffered. Media consistency is still enforced by canUseExitLocked.
+	shortOrdered := sc.sess.shortDeliveredMbps(now, shortThroughputWindow)
+	shortWait := sc.shortHeadWaitRatioLocked(now)
+	shortTotalEff := 0.0
+	shortDrop := false
+	for _, se := range sc.order {
+		if !se.active {
+			continue
+		}
+		shortEff := sc.shortEffectiveLocked(se, now)
+		shortTotalEff += shortEff
+		e3 := eff[se.e.Name]
+		if se.inflight > 0 && e3 > 0.5 && shortEff < e3*0.35 {
+			shortDrop = true
+		}
+	}
+	goalMbps := target.TargetMbps
+	if goalMbps <= 0 {
+		goalMbps = float64(sc.cfg.FallbackBitrateMbps)
+	}
+	fastTransport := holEvidence || shortWait >= 0.25 || shortDrop ||
+		(shortOrdered > 0 && shortTotalEff < goalMbps*0.75 && shortWait >= 0.10)
+	fastStallActive := shortage && !sc.drain.active && fastTransport &&
+		(holEvidence || shortWait >= 0.25 || shortDrop || shortOrdered < goalMbps*0.85)
+	if sc.allocationModeLocked() == "balanced" && !balancedMaxed {
+		// Balanced mode still requires its active lines to be maxed out under
+		// their equal shares before adding another tier.
+		fastStallActive = false
+	}
 	if !fastStallActive {
 		sc.fastStallSince = time.Time{}
 	} else if sc.fastStallSince.IsZero() {
@@ -2498,8 +2687,11 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			sc.lastReason = fmt.Sprintf("P%d 快速补线验证通过：客户端持续等待关键块，P1-P%d 并发槽位已用满", candPriority(cand), cand.e.Priority)
 			sc.emit("schedule-validate-pass", sc.lastReason)
 			sc.shortageSince = now
-			sc.fastStallSince = now
-			fastStall = false // require another sustained-stall interval before P4
+			// P3 was just admitted under fast stall evidence. If the shortage
+			// persists, allow P4 on the next evaluation (200ms later) instead
+			// of waiting a fresh full stall-confirmation/UpgradeWait cycle.
+			sc.fastStallSince = now.Add(-(fastStallConfirm - adaptiveEvalInterval))
+			fastStall = false
 			changed = true
 		} else if now.Sub(sc.validation.started) >= valWindow {
 			cand := sc.validation.candidate
@@ -2786,9 +2978,6 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			}
 		}
 		if upgradeNeed || (shortage && !capacitySatisfied) {
-			// Startup/rebuffer upgrades are governed by sustained evidence below
-			// (UpgradeWait), not by a separate blanket ready gate. The fast stall
-			// path already accumulated three full-slot head-wait ticks.
 			waitReady := now.Sub(sc.shortageSince) >= sc.cfg.UpgradeWait()
 			if fastStall {
 				waitReady = true
@@ -3646,6 +3835,32 @@ func (sc *adaptiveScheduler) takeEmergencyLocked(expected int, now time.Time) bo
 		return true
 	}
 	return false
+}
+
+// tryAcquireRescue reserves the bounded emergency slot for a key-chunk rescue
+// attempt. It deliberately bypasses ordinary quota/token-bucket admission and
+// short queues: a blocked head chunk is already stalling the client. It still
+// respects media-consistency verification, line health, per-exit concurrency
+// and the global one-rescue-at-a-time limit.
+func (sc *adaptiveScheduler) tryAcquireRescue(owner *Exit, expected int) (*Exit, bool) {
+	now := time.Now()
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	if sc.closed || sc.hedgeInflight >= 1 {
+		return nil, false
+	}
+	for _, se := range sc.order {
+		if se.e == owner || !se.active || !sc.canUseExitLocked(se, now) || se.inflight >= sc.cfg.ExitConcurrency {
+			continue
+		}
+		if sc.drain.active && se == sc.drain.target {
+			continue
+		}
+		se.inflight++
+		sc.hedgeInflight++
+		return se.e, true
+	}
+	return nil, false
 }
 
 // tryAcquireHedge reserves a concurrency slot and byte authorization for one

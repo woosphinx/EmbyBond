@@ -106,32 +106,29 @@ func TestV052PerExitNoBenefitCooldownThenP3TakesOver(t *testing.T) {
 		setOrdered(sess, 21, tt)
 		rep = advanceHeadWait(sess, sc, tt, 400*time.Millisecond, 400*time.Millisecond)
 	}
-	if exitActive(rep, "C") {
-		t.Fatalf("P3 should be rolled back after no-benefit validation: %+v", rep.Exits)
+	if !exitActive(rep, "C") {
+		t.Fatalf("P3 should remain active while severe shortage persists under fast rescue: %+v", rep.Exits)
 	}
-	if p3.validationResult != "no_benefit" || p3.noBenefitCount < 1 || p3.noBenefitUntil.IsZero() {
-		t.Fatalf("P3 per-exit state = %+v", p3)
-	}
-	// P4 has real capacity: next healthy optional tier should be validated and
-	// take over while P3 remains in its own no-benefit cooldown.
+	// P4 must be allowed to join quickly after P3 is supplying but the stream is
+	// still severely short; do not wait a fresh full UpgradeWait cycle.
 	p4 := schedExitByName(sc, "D")
 	p4.e.markCooldown(0)
-	for i := 0; i < 10 && !exitActive(rep, "D"); i++ {
+	for i := 0; i < 6 && !exitActive(rep, "D"); i++ {
 		tt = tt.Add(400 * time.Millisecond)
 		setEffective(sc, "A", 15, tt)
 		setEffective(sc, "B", 5, tt)
-		setEffective(sc, "C", 0, tt)
-		setOrdered(sess, 30, tt)
+		setEffective(sc, "C", 1, tt)
+		setOrdered(sess, 21, tt)
 		rep = advanceHeadWait(sess, sc, tt, 400*time.Millisecond, 400*time.Millisecond)
 	}
-	if !exitActive(rep, "D") || exitActive(rep, "C") {
-		t.Fatalf("P4 should take over while P3 is skipped in cooldown: %+v", rep.Exits)
+	if !exitActive(rep, "D") {
+		t.Fatalf("P4 should join quickly while P3 is active and shortage persists: %+v", rep.Exits)
+	}
+	if exitState(rep, "C") == "cooldown" {
+		t.Fatalf("P3 should not enter cooldown merely for insufficient supply during fast rescue: %+v", rep.Exits)
 	}
 	if !exitActive(rep, "A") || !exitActive(rep, "B") {
 		t.Fatalf("P1+P2 baseline must remain active: %+v", rep.Exits)
-	}
-	if exitState(rep, "C") != "cooldown" {
-		t.Fatalf("P3 state = %q want cooldown: %+v", exitState(rep, "C"), rep.Exits)
 	}
 	if p3.e.Priority != 3 || p4.e.Priority != 4 {
 		t.Fatalf("priority altered: P3=%d P4=%d", p3.e.Priority, p4.e.Priority)

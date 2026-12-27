@@ -371,6 +371,7 @@ func TestV0510B_P3OnlyAfterP2SaturatedAndObserved(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
+		p1 := exitByName(rep, "A")
 		p2 := exitByName(rep, "B")
 		p3 := exitByName(rep, "C")
 		p4 := exitByName(rep, "D")
@@ -379,7 +380,10 @@ func TestV0510B_P3OnlyAfterP2SaturatedAndObserved(t *testing.T) {
 		}
 		// New policy: P3 starts with the burst because P1+P2=30 < 38Mbps;
 		// P4 is excess and must drain once the remaining lines cover target.
-		if !rep.StartupBurst && p2.Active && p3.Active && !p4.Active &&
+		// Wait until P1 has actually reached its 20Mbps steady throughput before
+		// checking that P3 carries only the true remaining ~8Mbps gap: quotas are
+		// now based on current effective throughput rather than historical peak.
+		if !rep.StartupBurst && p1.EffectiveMbps >= 18 && p2.Active && p3.Active && !p4.Active &&
 			p2.SessionBytes > 512*1024 && p3.SessionBytes > 512*1024 {
 			settled = rep
 			break

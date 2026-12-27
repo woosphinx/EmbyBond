@@ -234,6 +234,40 @@ func (s *sessionRun) recentDeliveredMbps(now time.Time, window time.Duration) fl
 	return s.recentDeliveredMbpsLocked(now, window)
 }
 
+// shortDeliveredMbps reports ordered delivery over a short recent window
+// (typically 600ms) without the 1s denominator floor used for steady-state
+// reports. It is intended only for fast stall/drop detection.
+func (s *sessionRun) shortDeliveredMbps(now time.Time, window time.Duration) float64 {
+	if window <= 0 {
+		window = 600 * time.Millisecond
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.firstByteAt.IsZero() {
+		return 0
+	}
+	cutoff := now.Add(-window)
+	var bytes int64
+	for i := len(s.deliveredSamples) - 1; i >= 0; i-- {
+		sm := s.deliveredSamples[i]
+		if sm.at.Before(cutoff) {
+			break
+		}
+		bytes += sm.bytes
+	}
+	span := window
+	if since := now.Sub(s.firstByteAt); since > 0 && since < span {
+		span = since
+	}
+	if span < 200*time.Millisecond {
+		span = 200 * time.Millisecond
+	}
+	if bytes <= 0 {
+		return 0
+	}
+	return float64(bytes*8) / span.Seconds() / 1e6
+}
+
 // snapshotDeliveredMbps retains the historical method name but now reports the
 // ordered recent-window client delivery rate, never cumulative average.
 func (s *sessionRun) snapshotDeliveredMbps(now time.Time) float64 {

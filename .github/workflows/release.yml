@@ -2,9 +2,6 @@ name: Build OpenWrt release
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - '.github/release-trigger-v0.5.14'
 
 permissions:
   contents: read
@@ -15,13 +12,13 @@ concurrency:
 
 jobs:
   verify:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release-v0.5.14]'))
+    if: github.ref == 'refs/heads/main'
     uses: ./.github/workflows/ci.yml
     permissions:
       contents: read
 
   build-release:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[release-v0.5.14]'))
+    if: github.ref == 'refs/heads/main'
     needs: verify
     permissions:
       contents: write
@@ -109,6 +106,7 @@ jobs:
           for a in arm64 amd64 armv7 mipsle; do
             [ -x "embybond-linux-$a" ] || { [ -f "embybond-linux-$a" ] && chmod +x "embybond-linux-$a"; }
             echo "--- $a ---"
+            # Cross-built binaries for non-host arches cannot run here except amd64.
             if [ "$a" = "amd64" ]; then
               out="$(./embybond-linux-amd64 --version)"
               echo "$out"
@@ -141,6 +139,8 @@ jobs:
             exit 1
           fi
           echo "Using release notes extracted from CHANGELOG.md for v${VERSION}"
+          # Never overwrite published artifacts. If a prior upload left a draft,
+          # resolve it explicitly before retrying.
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists; refusing to overwrite" >&2
             exit 1
@@ -154,5 +154,7 @@ jobs:
             git tag "$TAG" "$GITHUB_SHA"
             git push origin "refs/tags/$TAG"
           fi
+          # The tag was pinned to the actual tested checkout; upload assets
+          # together when creating the release rather than replacing assets.
           gh release create "$TAG" --verify-tag --target "$GITHUB_SHA" \
             --title "EmbyBond $TAG" --notes-file "$NOTES_FILE" dist/*.tar.gz dist/*.sha256

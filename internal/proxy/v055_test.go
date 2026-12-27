@@ -45,10 +45,9 @@ func setSchedInflight(sc *adaptiveScheduler, name string, n int) {
 	}
 }
 
-// v0.5.5 real-device regression: with the proxy window full and the head chunk
-// stalled (HOL wait), ordered delivery is momentarily zero. If even the highest
-// priority line is idle (blocked by the slow head chunk), that is not evidence
-// that P1/P2 are short of a lower-priority line. P3 must stay inactive.
+// v0.5.5/0.5.15: fast key-chunk/HOL stall rescue must not require every active
+// line's concurrency slots to be occupied. When the head chunk blocks and the
+// active lines are genuinely short of target, P4 may join quickly.
 func TestV055FullWindowHeadWaitDoesNotActivateLowerPriority(t *testing.T) {
 	sc, _, sess := newAdaptiveTestScheduler(t, 4, func(c *config.Config) {
 		c.StartWindowMS = 1000
@@ -101,8 +100,10 @@ func TestV055FullWindowHeadWaitDoesNotActivateLowerPriority(t *testing.T) {
 	}
 
 	// Now a slow head chunk fills the window while P1, P2 and P3 are all blocked
-	// (0 in-flight): ordered delivery is 0 and HOL wait is 100%, but P4 must
-	// not be activated.
+	// (0 in-flight): ordered delivery is 0 and HOL wait is full. Under the fast
+	// rescue policy the scheduler may add P4 without requiring all concurrency
+	// slots to be occupied first.
+	p4Activated := false
 	win := int64(sc.cfg.WindowBytes())
 	sess.addBuffered(win)
 	defer sess.addBuffered(-win)
@@ -118,8 +119,12 @@ func TestV055FullWindowHeadWaitDoesNotActivateLowerPriority(t *testing.T) {
 		sess.addHeadWait(1100 * time.Millisecond)
 		rep = sc.evaluate(tt)
 		if exitActive(rep, "D") {
-			t.Fatalf("full-window HOL wait must not activate P4 (step %d): %+v", i, rep.Exits)
+			p4Activated = true
+			break
 		}
+	}
+	if !p4Activated {
+		t.Fatalf("fast HOL rescue should activate P4 without requiring all slots occupied: %+v", rep.Exits)
 	}
 }
 
@@ -164,8 +169,8 @@ func TestV055FullWindowHeadWaitWithSaturatedTopUpgrades(t *testing.T) {
 		t.Fatalf("P3 must join when saturated P1+P2 are still below target on a full-window HOL wait: exits=%+v reason=%s demand=%s/%s progress=%s/%v wait=%.2f supply=%s upgrade=%s target=%.1f gate=%.1f",
 			rep.Exits, rep.Reason, rep.DemandState, rep.DemandDetail, rep.ProgressState, rep.ProgressAdvancing, rep.HeadWaitRatio, rep.SupplyState, rep.UpgradeState, rep.TargetMbps, rep.GateTargetMbps)
 	}
-	if activatedAt < 1600*time.Millisecond || activatedAt > 2200*time.Millisecond {
-		t.Fatalf("P3 joined at %v, want after observation + UpgradeWait (1600-2200ms)", activatedAt)
+	if activatedAt < 800*time.Millisecond || activatedAt > 2200*time.Millisecond {
+		t.Fatalf("P3 joined at %v, want fast rescue after short HOL observation (800-2200ms)", activatedAt)
 	}
 	if !exitActive(rep, "A") || !exitActive(rep, "B") {
 		t.Fatalf("P1+P2 baseline must stay active when P3 joins: %+v", rep.Exits)

@@ -595,7 +595,9 @@ func TestHedgeEliminatesSlowExitStall(t *testing.T) {
 	if err != nil || resp.StatusCode != 206 || len(body) != n || !equalBytes(body, env.data[:n]) {
 		t.Fatalf("hedged aggregate failed: %v %d %d", err, resp.StatusCode, len(body))
 	}
-	if elapsed > 1200*time.Millisecond {
+	// Key-chunk rescue now starts from a bounded dynamic threshold (initial
+	// reference 1.5s, adapting down with recent healthy chunk times).
+	if elapsed > 2800*time.Millisecond {
 		t.Errorf("slow exit stalled hedged aggregate too long: %v", elapsed)
 	}
 	last := env.server.Status().RecentSessions
