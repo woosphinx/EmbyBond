@@ -41,6 +41,9 @@ type reqInfo struct {
 	userID         string
 	authToken      string
 	authHeader     string
+	origin         string
+	deviceID       string
+	authKey        string
 }
 
 type mediaMeta struct {
@@ -54,6 +57,10 @@ type mediaMeta struct {
 	// sampled is true when the origin has no strong ETag and aggregation was
 	// enabled via entity_validation=sampled after multi-window hash checks.
 	sampled bool
+	// baseSamples are content hashes from the verified base exit used to check
+	// later standby candidates lazily before they join aggregation.
+	baseSamples  [][32]byte
+	sampleFailed bool
 }
 
 type mapping struct {
@@ -69,6 +76,13 @@ type mapping struct {
 	probeMu sync.Mutex
 	meta    *mediaMeta
 	active  []*Exit
+	// Lazy standby verification state (smart/fixed): only the base exit is
+	// validated at start; candidates are checked on demand and deduplicated.
+	lazyVerify     bool
+	verifyMu       sync.Mutex
+	verifyingExits map[string]bool
+	verifiedExits  map[string]time.Time
+	clientHdr      http.Header
 
 	hint MediaHint
 }
@@ -141,6 +155,7 @@ type Server struct {
 	// durMu deduplicates duration lookups and enforces success/failure cooldowns.
 	durMu      sync.Mutex
 	durLookups map[string]durationLookupEntry
+	lookupSem  chan struct{}
 	traffic    *trafficStore
 	statsStop  chan struct{}
 	closeOnce  sync.Once
@@ -172,6 +187,7 @@ func NewServer(cfg *config.Config) (*Server, error) {
 		profiles:   newMediaProfileStore(),
 		authCache:  map[string]embyClientAuth{},
 		durLookups: map[string]durationLookupEntry{},
+		lookupSem:  make(chan struct{}, maxConcurrentDurationLookups),
 		traffic:    newTrafficStore(cfg.StatsFile),
 		statsStop:  make(chan struct{}),
 	}
@@ -270,6 +286,9 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 			userID:    userIDFromPathOrQuery(out.URL.Path, out.URL.Query()),
 		}
 		info.authToken, info.authHeader = extractEmbyAuth(out.Header, out.URL.Query())
+		info.origin = strings.TrimSpace(out.Header.Get("Origin"))
+		info.deviceID = deviceIDFromHeaders(out.Header, info.authHeader)
+		info.authKey = embyAuthKey(info.clientIP, info.origin, info.deviceID, info.authToken, info.authHeader)
 		lp := strings.ToLower(out.URL.Path)
 		// Learn media bitrate metadata and pause/stop state only from API
 		// requests already passing through us. Small JSON bodies are restored
@@ -318,7 +337,9 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 		}
 		origDirector(out)
 		out.Host = target.Host
-		s.rememberEmbyAuth(info.clientIP, info.userID, info.authToken, info.authHeader)
+		if strings.Contains(strings.ToLower(info.path), "/sessions/playing/stopped") {
+			s.forgetEmbyAuth(info)
+		}
 		// Management credentials share the LAN IP with the Emby proxy port;
 		// cookies are not port-scoped, so they must never reach upstream Emby.
 		stripAdminCredentials(out.Header)
@@ -357,6 +378,11 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 	rp.FlushInterval = 100 * time.Millisecond
 	rp.ModifyResponse = func(resp *http.Response) error {
 		info, _ := resp.Request.Context().Value(ctxReqInfo).(reqInfo)
+		// Only a successfully accepted upstream API request may contribute a
+		// short-lived remembered credential.
+		if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+			s.rememberEmbyAuth(info)
+		}
 		ev := Event{
 			Kind: "api", Method: info.method, Category: category(info.path),
 			Status: resp.StatusCode, ContentRange: resp.Header.Get("Content-Range"),
@@ -396,6 +422,8 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 				case (info.method == "GET" || info.method == "HEAD") && lu.Scheme == "https" && s.cfg.IsMediaHost(lu.Hostname()):
 					q := resp.Request.URL.Query()
 					hint := mediaHintFromRequest(info.clientIP, info.itemID, info.path, q)
+					hint.AuthKey = info.authKey
+					hint.UserID = info.userID
 					if hint.ItemID == "" {
 						hint.ItemID = q.Get("ItemId")
 					}

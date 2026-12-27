@@ -249,6 +249,16 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
             </select>
           </div>
         </div>
+        <div class="row">
+          <div class="field" id="allocationModeField">
+            <label for="allocationMode">带宽分配方式</label>
+            <select id="allocationMode">
+              <option value="supplement">优先级补足（默认）：先跑满 P1，再由 P2/P3/P4 依次补缺口</option>
+              <option value="balanced">均等分摊：在已启用线路之间平均分配目标带宽</option>
+            </select>
+            <span class="hint">补足模式优先用满高优先级线路（如 P1、P2），低优先级线路只补剩余缺口；均等分摊会把目标带宽平均分给当前已启用线路。无论哪种方式，都按 P1→P2→P3→P4 逐级启用。</span>
+          </div>
+        </div>
         <div class="row4">
           <div class="field" id="safetyField">
             <label for="safetyFactor">安全倍率</label>
@@ -596,12 +606,16 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     }
     const rows = t.exits.map(e=>`<tr>
       <td><b>${esc(e.name || e.id)}</b><div class="hint">${esc(e.id)}</div></td>
-      <td>${fmtBytes(e.session_bytes)}</td><td>${fmtBytes(e.today_bytes)}</td>
-      <td>${fmtBytes(e.month_bytes)}</td><td>${fmtBytes(e.lifetime_bytes)}</td>
+      <td>${fmtBytes(e.effective_delivered_bytes != null ? e.effective_delivered_bytes : e.lifetime_bytes)}</td>
+      <td>${fmtBytes((e.probe_bytes||0) + (e.validation_bytes||0) + (e.container_probe_bytes||0))}<div class="hint">验证 ${fmtBytes(e.validation_bytes||0)} · 容器 ${fmtBytes(e.container_probe_bytes||0)}</div></td>
+      <td>${fmtBytes(e.failed_retry_bytes||0)}<div class="hint">失败 ${e.failed_attempts||0} 次 · 重试 ${e.failed_retries||0} 次 · 对冲未用 ${fmtBytes(e.hedge_unused_bytes||0)}</div></td>
+      <td>${fmtBytes(e.upstream_read_bytes!=null ? e.upstream_read_bytes : e.lifetime_bytes)}</td>
+      <td>${fmtBytes(e.session_bytes)} <span class="hint">/ 今日 ${fmtBytes(e.today_bytes)} / 本月 ${fmtBytes(e.month_bytes)}</span></td>
       <td>${e.share != null ? (e.share*100).toFixed(1) + '%' : '—'}</td>
     </tr>`).join('');
     box.innerHTML = `<div class="hint">统计起点：${esc(t.since || '—')} · 累计总量：<b>${fmtBytes(t.lifetime_total_bytes)}</b>${t.note ? ' · ' + esc(t.note) : ''}</div>
-      <table class="sessions"><tr><th>节点（NodeID）</th><th>本次运行</th><th>今日</th><th>本月</th><th>累计</th><th>占比</th></tr>${rows}</table>`;
+      <table class="sessions"><tr><th>节点（NodeID）</th><th>有效交付</th><th>探测/验证</th><th>失败重试/对冲</th><th>累计实际读取</th><th>本次/今日/本月</th><th>占比</th></tr>${rows}</table>
+      <div class="hint">应用层字节口径：不含代理协议头、重传及其他应用流量，不等于代理服务商计费流量。</div>`;
     const sel = $('trafficNode');
     const cur = sel.value;
     const opts = ['<option value="*">全部节点</option>'].concat(t.exits.map(e=>`<option value="${esc(e.id)}">${esc(e.name || e.id)} (${esc(e.id)})</option>`)).join('');
@@ -662,6 +676,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     const mode = $('mode').value;
     const tm = $('targetMode').value;
     $('targetModeField').style.display = mode === 'smart' ? 'block' : 'none';
+    $('allocationModeField').style.display = mode === 'legacy' ? 'none' : 'block';
     $('safetyField').style.display = mode === 'smart' ? 'block' : 'none';
     $('fixedTargetField').style.display = mode === 'fixed' ? 'block' : 'none';
     const custom = mode === 'smart' && tm === 'custom';
@@ -680,6 +695,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     $('entityValidation').value = p.entity_validation === 'sampled' ? 'sampled' : 'strict';
     $('mode').value = ['smart','fixed','legacy'].includes(p.mode) ? p.mode : 'legacy';
     $('targetMode').value = ['moderate','balanced','fast','custom'].includes(p.target_mode) ? p.target_mode : 'balanced';
+    $('allocationMode').value = p.allocation_mode === 'balanced' ? 'balanced' : 'supplement';
     $('safetyFactor').value = p.safety_factor || 1.5;
     $('fallbackBitrate').value = p.fallback_bitrate_mbps || 80;
     $('maxTarget').value = p.max_target_mbps != null ? p.max_target_mbps : 0;
@@ -935,6 +951,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     const p = {
       mode: mode,
       target_mode: tm,
+      allocation_mode: $('allocationMode').value === 'balanced' ? 'balanced' : 'supplement',
       fallback_bitrate_mbps: num('fallbackBitrate', 80),
       max_target_mbps: Math.max(0, num('maxTarget', 0)),
       fixed_target_mbps: num('fixedTarget', 80),

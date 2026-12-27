@@ -266,6 +266,7 @@ type ProxyState struct {
 	EmbyURL             string  `json:"emby_url"`
 	Mode                string  `json:"mode"`
 	TargetMode          string  `json:"target_mode"`
+	AllocationMode      string  `json:"allocation_mode"`
 	SafetyFactor        float64 `json:"safety_factor"`
 	MaxTargetMbps       float64 `json:"max_target_mbps"`
 	FallbackBitrateMbps float64 `json:"fallback_bitrate_mbps"`
@@ -399,13 +400,22 @@ type AdminMediaDiagnostics struct {
 }
 
 type TrafficExitRow struct {
-	ID       string  `json:"id"`
-	Name     string  `json:"name"`
-	Session  int64   `json:"session_bytes"`
-	Today    int64   `json:"today_bytes"`
-	Month    int64   `json:"month_bytes"`
-	Lifetime int64   `json:"lifetime_bytes"`
-	Share    float64 `json:"share"`
+	ID                      string  `json:"id"`
+	Name                    string  `json:"name"`
+	Session                 int64   `json:"session_bytes"`
+	Today                   int64   `json:"today_bytes"`
+	Month                   int64   `json:"month_bytes"`
+	Lifetime                int64   `json:"lifetime_bytes"`
+	Share                   float64 `json:"share"`
+	EffectiveDeliveredBytes int64   `json:"effective_delivered_bytes,omitempty"`
+	ProbeBytes              int64   `json:"probe_bytes,omitempty"`
+	ValidationBytes         int64   `json:"validation_bytes,omitempty"`
+	ContainerProbeBytes     int64   `json:"container_probe_bytes,omitempty"`
+	FailedRetryBytes        int64   `json:"failed_retry_bytes,omitempty"`
+	FailedAttempts          int64   `json:"failed_attempts,omitempty"`
+	FailedRetries           int64   `json:"failed_retries,omitempty"`
+	HedgeUnusedBytes        int64   `json:"hedge_unused_bytes,omitempty"`
+	UpstreamReadBytes       int64   `json:"upstream_read_bytes,omitempty"`
 }
 
 type TrafficState struct {
@@ -503,6 +513,7 @@ func (a *Admin) State() State {
 			EmbyURL:             fmt.Sprintf("http://%s:%d", a.d.LANIP, port),
 			Mode:                mode,
 			TargetMode:          cfg.TargetMode,
+			AllocationMode:      cfg.AllocationMode,
 			SafetyFactor:        cfg.SafetyFactor,
 			MaxTargetMbps:       cfg.MaxTargetMbps,
 			FallbackBitrateMbps: cfg.FallbackBitrateMbps,

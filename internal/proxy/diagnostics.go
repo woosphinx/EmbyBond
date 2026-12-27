@@ -234,6 +234,7 @@ func (s *Server) capturePlaybackInfoResponse(resp *http.Response, info reqInfo, 
 		if p.MediaSourceID == "" && info.mediaSourceReq != "" {
 			p.MediaSourceID = info.mediaSourceReq
 		}
+		p.AuthKey = info.authKey
 		if p.RunTimeTicks > 0 {
 			p.DurationSource = "playback-info"
 		}
@@ -261,6 +262,7 @@ func (s *Server) captureItemDetailResponse(resp *http.Response, info reqInfo, it
 		if p == nil {
 			continue
 		}
+		p.AuthKey = info.authKey
 		if p.RunTimeTicks > 0 {
 			p.DurationSource = "item-detail"
 		}

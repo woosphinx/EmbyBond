@@ -265,6 +265,7 @@ func TestAdaptivePriorityStrictOrderGapAndRecovery(t *testing.T) {
 	})
 	setProfile(sc, &MediaProfile{BitrateBps: 80_000_000, MediaSourceID: "ms1", ItemID: "item1"})
 	base := sc.started
+	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
 	rep := sc.evaluate(base)
 	if !exitActive(rep, "A") || exitActive(rep, "B") || exitActive(rep, "C") || exitActive(rep, "D") {
 		t.Fatalf("start should only activate P1: %+v", rep.Exits)
@@ -424,7 +425,11 @@ func TestAdaptiveDemandStatesDoNotUpgrade(t *testing.T) {
 	sc, srv, sess := newAdaptiveTestScheduler(t, 3, nil)
 	setProfile(sc, &MediaProfile{BitrateBps: 80_000_000, MediaSourceID: "ms1", ItemID: "item1"})
 	base := sc.started
-	// 1. Client backpressure: writer blocked >900ms while P1 is short.
+	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
+	// 1. Client backpressure: writer blocked >900ms with a full proxy window
+	// and no HOL wait while P1 is short.
+	win := int64(sc.cfg.WindowBytes())
+	sess.addBuffered(win)
 	for i := 0; i < 4; i++ {
 		tt := base.Add(1500*time.Millisecond + time.Duration(i)*1200*time.Millisecond)
 		setEffective(sc, "A", 35, tt)
@@ -439,6 +444,7 @@ func TestAdaptiveDemandStatesDoNotUpgrade(t *testing.T) {
 		}
 	}
 	sess.writerBusyNano.Store(0)
+	sess.addBuffered(-win)
 
 	// 2. Paused playback must not trigger upgrades.
 	paused := true

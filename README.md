@@ -4,14 +4,14 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 
 你只需要在原来的 Emby 客户端里，把服务器地址改成一个局域网地址，然后继续使用原来的账号和密码即可。
 
-> 当前版本：v0.5.1，运行在 **OpenWrt 路由器**上。v0.2.0 完成 ARM64 双线路聚合实机验证；v0.3.x 完成安全、内存、并发、VMess 与 LuCI 入口整改；v0.4.0 实现 1～4 条线路自适应优先级聚合；v0.5.0 引入 Demand-Aware Bonding（需求感知）；**v0.5.1 修复 STRM/外链媒体 API 缺时长导致的码率未知问题**：新增 Emby 条目时长补查与 MKV/MP4 容器头时长兜底、拿到时长后立即收敛线路、未知码率必须进度真实前进才允许升档，并把自适应状态评估改为独立后台循环，暂停/反压时报告不再陈旧。另提供 x86_64、ARMv7、MIPSel 构建。
+> 当前版本：v0.5.6，运行在 **OpenWrt 路由器**上。v0.2.0 完成 ARM64 双线路聚合实机验证；v0.3.x 完成安全、内存、并发、VMess 与 LuCI 入口整改；v0.4.0 实现 1～4 条线路自适应优先级聚合；v0.5.0 引入 Demand-Aware Bonding（需求感知）；v0.5.1 修复 STRM/外链媒体 API 缺时长导致的码率未知问题；**v0.5.2 可靠性整改与智能调度优化**：细化未知码率需求状态（起播/拖动/卡顿/暂停/反压/无进度）、按线路独立验证冷却并依次尝试下一优先级、时长补查授权按客户端/设备/令牌指纹隔离、STRM 在取得真实总长与可靠时长后可计算码率、MKV/MP4 容器解析安全加固与 Fuzz、智能模式仅按需验证待命线路、受 `MaxTargetMbps` 约束的动态余量、分线路流量分类统计及后台任务生命周期收敛；**v0.5.3 修复优先级倒挂**：调度器严格按 P1→P4 顺序占用并发槽位，低优先级线路仅补充剩余槽位与带宽缺口，不再出现低优先级令牌桶独占全部 worker 导致 P1 零交付；同时修复懒验证模式下 worker 数量仅按初始单线路计算、暂停恢复后“kept during paused”状态说明未刷新等问题；**v0.5.4 修复播放中误判反压导致降档与反复缓冲**：仅在本机窗口已填满且无队头等待时才视为客户端缓存充足/反压，顺序慢写不再误判为无需求；播放中不再因短暂写阻塞释放仍需要的低优先级线路，只有高优先级线路经恢复观察证明足够时才退出，并保留短暂满缓存期已累积的缺口判定；**v0.5.5 修复慢分块队头阻塞触发误加线**：慢线路分块在窗口已满时仍保留跨出口对冲（hedge）缓冲预算，避免单块 7.5 秒卡住队头后把短暂零交付误判为 P1/P2 容量不足；满窗口等待关键块或现有活动线路已满足目标容量时，不再启用 P3/P4，只有高优先级线路确实吃满且仍不足时才逐级加线；**v0.5.6 新增可选带宽分配方式 `allocation_mode`**：默认 `supplement`（优先级补足）：P1 不限速，P2/P3/P4 仅获得高优先级线路实测吞吐之后的剩余缺口配额，确保先把 P1、P2 等主力线路用满；`balanced`（均等分摊）：将目标带宽在当前已启用线路之间平均分配，并按 P1→P2→P3→P4 逐级加入，只有当现有线路都达到自身份额或已用满并发时才加入下一路，管理面板“带宽分配方式”可直接切换。另提供 x86_64、ARMv7、MIPSel 构建。
 > 在 v0.2.0 家庭网络实测中，两条线路合并后的单视频流速度约为单条较快线路的 **1.7–2.2 倍**；实际效果取决于你的宽带、上游 Emby 服务器和线路质量，不承诺固定倍数。v0.3.x 不把“能正常播放”当作聚合成功，必须同时看到两条线路交付数据且存在并行重叠；v0.4.0 起智能模式以实际码率/消耗、动态目标、有序交付、各优先级线路状态与交付字节作为判据，不以“能播放”代替聚合验证。
 
 ## 它能做什么
 
 - **原生客户端直接用**：手机、电脑、平板、电视上的 Emby 客户端不需要改动，照常登录、浏览媒体库和播放。
 - **1～4 条线路通用节点池**：在管理面板添加、移除、启用/停用或上下调整线路顺序；顺序即优先级，P1 最高，P4 最低。
-- **按需逐级启用与缺口补充**：P1 满足目标时 P2～P4 待命；只有存在真实下载需求且 P1 有效供给持续不足时，才按 P1→P4 顺序启用下一路，低优先级线路的令牌配额只等于高优先级线路剩余的带宽缺口，不会因为更快而抢占高优先级线路任务。
+- **按需逐级启用与缺口补充**：P1 满足目标时 P2～P4 待命；只有存在真实下载需求且 P1 有效供给持续不足时，才按 P1→P4 顺序启用下一路。默认的补足模式（`allocation_mode=supplement`）中 P1 不限速，低优先级线路的令牌配额只等于高优先级线路剩余的带宽缺口，不会因为更快而抢占高优先级线路任务；也可切换为均等分摊模式（`allocation_mode=balanced`），把目标带宽在已启用线路间平均分配。
 - **多层级媒体码率识别**：按优先级使用 Emby API 有效总码率 → API 文件大小/时长 → HTTP `Content-Range` 完整长度 + 时长（Emby `RunTimeTicks`；缺失时异步补查条目详情，仍缺失则通过小范围 Range 解析 MKV/MP4 容器时长，`duration_source=playback-info/item-detail/metadata-lookup/container-range`）→ 媒体轨道元数据 → 实际播放消耗自学习 → 未知码率自适应调度。支持 gzip/deflate 解码，不再因压缩的 PlaybackInfo/单片详情解析失败而直接落入固定兜底值；STRM 指针文件大小不会当作真实媒体大小。
 - **未知码率不再固定追 60/80 Mbps**：`fallback_bitrate_mbps` 在智能模式中仅作为非强制初始参考；未知码率下除持续供给缺口外，还要求播放进度真实前进才允许升档，暂停/反压/无进度不会升档。拿到时长后立即重算目标并收敛多余线路；固定目标模式仍保留原有强制目标语义。
 - **需求自学习与闭环调度**：只使用连续播放、进度可信、缓存量相近、排除暂停/拖动/倍速变化/起播预读/重复下载的有效样本，按 75～270 秒滑动窗口输出低/中/高置信度的估算值；未知码率下新增线路需通过验证窗口，无收益会回退并冷却，稳定后逐步排空并退出低优先级线路，高优先级恢复可及时接管。
@@ -285,6 +285,7 @@ http://<你的路由器局域网IP>:8099/
   "media_hosts": ["你的媒体域名.example.com"],
   "mode": "smart",
   "target_mode": "balanced",
+  "allocation_mode": "supplement",
   "fallback_bitrate_mbps": 80,
   "stats_file": "/var/lib/embybond/traffic-stats.json",
   "aggregate": true
@@ -323,6 +324,7 @@ http://<你的路由器局域网IP>:8098
 | `media_redirect_hosts` | 可选的额外跳转域名白名单，仅在你确认媒体会再次跳转时填写 |
 | `mode` | `smart`（智能码率感知优先级聚合，新安装推荐默认）、`fixed`（固定目标带宽）或 `legacy`（传统并行兼容旧行为）；**旧配置缺少该字段时默认 `legacy`，升级不会静默改变原有行为** |
 | `target_mode` | 智能模式安全系数预设：`moderate`=1.2、`balanced`=1.5（默认）、`fast`=2.0、`custom`=使用 `safety_factor` |
+| `allocation_mode` | 带宽分配方式：`supplement`（默认，优先级补足：P1 不限速，P2～P4 只补高优先级线路实测吞吐之后的剩余缺口，适合优先用满主力线路）、`balanced`（均等分摊：目标带宽在已启用线路间平均分配，仍按 P1→P4 逐级启用）；旧配置缺省按 `supplement` 处理 |
 | `safety_factor` | 自定义安全系数（0～20；为 0 时按预设 moderate=1.2 / balanced=1.5 / fast=2.0 回填，custom 留空按 1.5） |
 | `max_target_mbps` | 可选目标带宽上限（Mbps），0 表示不设用户上限；仍受实际硬件、连接与全局资源预算约束 |
 | `fallback_bitrate_mbps` | 无法可靠获取媒体码率时的初始参考带宽（默认 80 Mbps）。**v0.5.0 起在 `smart` 模式中它是非强制参考**，不是必须追满的目标；`fixed` 模式仍作为强制兜底/固定目标参考 |
@@ -393,6 +395,7 @@ embybond --reset-admin-password [--admin-auth-file 路径]
 - `legacy` 模式：`mode` 为 `aggregate`，必须同时满足 `dual_exit_delivered=true`（两条线路均有有效交付字节），且 `parallel_delivered=true`、`overlap_ms > 0`、`overlap_ratio > 0` 表示确实并行重叠；
 - `smart` / `fixed` 模式：查看 `latest_session.adaptive` / `active_sessions[].adaptive`（管理面板“当前/最近播放会话”）：`target_mbps` 与 `target_source` 是否合理、`bitrate_mbps` 与 `bitrate_source`（`emby-api` / `file-size-duration` / `http-range-duration` / `media-metadata` / `observed-consumption` / `unknown`）、`duration_seconds` 与 `duration_source`（`playback-info` / `item-detail` / `metadata-lookup` / `container-range`）与可信度、`target_mandatory`、`demand_state`（startup/demand/backpressure/paused/local_resource）、`supply_state`、`progress_state`、`progress_advancing`、`target_met`、`upgrade_state`、`validation_exit`、`effective_mbps`/`delivered_mbps`，以及各线路 `state`（working/standby/validating/cooldown/draining）、`gate_mbps`、`effective_mbps` 和 `exit_delivered_bytes`；
 - 智能模式验收规则：P1 单独满足目标时 P2～P4 应为 `standby` 且无媒体交付；P1 不足时按缺口逐级启用，低优先级线路的 `gate_mbps` 约等于目标减去所有更高优先级线路有效速率（`0`/不限表示当前最高优先级活跃线路）；高优先级恢复并持续满足目标达到 `recovery_observe_ms` 后低优先级线路按 P4→P3→P2 自动退出进入冷却；
+- v0.5.2 规则：未知码率不再把“进度前进”当作所有场景的必要条件，新增 `demand_detail` 区分 `startup_buffer`、`normal_playback`、`seek_buffer`、`probable_stall`、`no_progress`、`paused`、`backpressure`、`local_resource`；起播/拖动重缓冲依据持续关键块等待与实际下载需求受控验证下一条线路，暂停/反压/缓存充足/无真实供给缺口不增线，仍保留故障快切。验证失败只对该线路记录 `no_benefit_until/count/last_gain` 并跳过，继续按用户优先级验证下一条健康线路；所有候选都无收益时整体冷却（视为共同瓶颈），不修改优先级。smart/fixed 模式只先验证第一条健康线路，待命线路在需要时才做实体一致性（强 ETag/长度/Range/首中尾采样）验证并去重、缓存，未验证线路不参与分块重组。授权补查仅使用与该媒体映射绑定的令牌/用户/设备指纹，同 IP 多账户不会混用，无法可靠绑定时跳过 API 补查并继续安全容器探测。STRM 指针自身大小永不算码率；取得真实 `Content-Range` 总长与可靠时长后可计算码率。容器解析严格校验 EBML/MP4 Box 结构、版本与边界，随机/截断/伪造输入只回退未知。管理端流量统计区分有效交付、探测/验证、容器探测、失败重试、对冲未用与累计实际读取（应用层口径，不等同代理计费）；
 - v0.5.0/v0.5.1 未知码率规则：`bitrate_source=unknown` 时 `target_source=adaptive-reference` 且 `target_mandatory=false`，不因固定兜底目标未达成而升级；只有 `demand_state=demand`、持续供给不足达到等待窗口且 `progress_advancing=true`（20 秒内播放位置和更新时间都在前进），才逐级补线。新线路先进入 `validating`，按验证窗口确认有序交付是否改善，无收益会标记 `validate-fail` 并回退/冷却；稳定后用排空探测降低低优先级配额，确认高优先级可独立满足则退出。拿回真实时长后目标变为强制 `bitrate-aware`，若最高优先级活跃线路有效吞吐已达到目标 95%，立即释放其余线路；自适应评估由 300ms 独立后台循环驱动，客户端暂停/不读取时 `demand_state` 仍会及时更新为 `backpressure/no_demand`；
 - 速率口径：面板“客户端有序交付（近 3 秒）”是近 3 秒真正写给客户端的有序媒体字节速率，用于判断播放获得的有效吞吐；“累计平均交付”含起播/暂停/反压/等待，仅作参考；“上游线路合计速率”是各线路上游实测分块吞吐之和，不等于客户端实际交付，也不自动代表带宽叠加成功；
 - 客户端反压/暂停/本地缓冲受限时 `demand_state` 应为 `backpressure`/`paused`/`local_resource`，此时不应新增线路；无可靠样本时显示未知/待评估，不显示假精确值；

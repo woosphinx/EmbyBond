@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -179,6 +180,36 @@ func (s *Server) acquireBuffer(ctx context.Context, n int64, sess *sessionRun) (
 	}
 }
 
+// tryAcquireHedgeBuffer reserves one speculative chunk beyond the session's
+// normal window cap while still respecting the global memory budget. A hedge
+// must remain possible when the window is full and the head chunk is stalled;
+// otherwise a slow primary request blocks ordered delivery and can be mistaken
+// for a bandwidth shortage, causing lower-priority lines to be enabled even
+// though the higher-priority lines are not saturated.
+func (s *Server) tryAcquireHedgeBuffer(n int64, sess *sessionRun) *mediaBuffer {
+	if n <= 0 {
+		n = 1
+	}
+	s.bufMu.Lock()
+	if s.bufLimit < n {
+		s.bufLimit = n
+	}
+	if s.bufUsed+n > s.bufLimit {
+		s.bufMu.Unlock()
+		return nil
+	}
+	s.bufUsed += n
+	if s.bufUsed > s.bufPeak {
+		s.bufPeak = s.bufUsed
+	}
+	s.bufMu.Unlock()
+	if sess != nil {
+		sess.addBuffered(n)
+	}
+	ptr := s.getBuf(n)
+	return &mediaBuffer{ptr: ptr, data: (*ptr)[:n], size: n, srv: s, sess: sess}
+}
+
 // tryAcquireBuffer is the non-blocking variant used to decide whether a hedged
 // request fits inside both budgets.
 func (s *Server) tryAcquireBuffer(n int64, sess *sessionRun) *mediaBuffer {
@@ -282,12 +313,32 @@ type probeOutcome struct {
 	err    error
 }
 
+const ctxReqVerify ctxKey = 2
+
+func probeTrafficKind(ctx context.Context) string {
+	if ctx != nil {
+		if v, _ := ctx.Value(ctxReqVerify).(bool); v {
+			return "validation"
+		}
+	}
+	return "probe"
+}
+
+func (s *Server) noteProbeTraffic(ctx context.Context, e *Exit, n int64) {
+	if s == nil || e == nil || n <= 0 {
+		return
+	}
+	kind := probeTrafficKind(ctx)
+	s.traffic.addCategory(e.ID, kind, n, 0)
+}
+
 func (s *Server) probeOne(ctx context.Context, e *Exit, m *mapping, hdr http.Header) probeOutcome {
 	resp, err := s.mediaRoundTrip(ctx, e, m, http.MethodGet, hdr)
 	if err != nil {
 		return probeOutcome{exit: e, err: err}
 	}
 	e.recordProbe(1)
+	s.noteProbeTraffic(ctx, e, 1)
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusPartialContent {
 		_, _ = io.CopyN(io.Discard, resp.Body, 1024)
@@ -378,6 +429,7 @@ func (s *Server) sampleHashes(ctx context.Context, e *Exit, m *mapping, meta *me
 			return nil, errors.New("sample short read")
 		}
 		e.recordProbe(int64(n))
+		s.noteProbeTraffic(ctx, e, int64(n))
 		out = append(out, sha256.Sum256(buf))
 	}
 	return out, nil
@@ -430,6 +482,9 @@ func etagAcceptable(meta *mediaMeta, got string) bool {
 // probeMetadata probes every configured exit concurrently with a 1-byte range
 // and returns the exits whose response confirms the same entity/version.
 func (s *Server) probeMetadata(ctx context.Context, m *mapping, clientHdr http.Header) (*mediaMeta, []*Exit, error) {
+	if (s.cfg.Mode == "smart" || s.cfg.Mode == "fixed") && s.cfg.Aggregate {
+		return s.probeMetadataLazy(ctx, m, clientHdr)
+	}
 	m.probeMu.Lock()
 	defer m.probeMu.Unlock()
 	if m.meta != nil && len(m.active) > 0 && time.Since(m.meta.probedAt) < 2*time.Minute {
@@ -561,6 +616,276 @@ func (s *Server) probeMetadata(ctx context.Context, m *mapping, clientHdr http.H
 		Msg: verifyMsg, Bytes: int64(len(active)),
 	})
 	return &meta, active, nil
+}
+
+// probeMetadataLazy validates only the first healthy priority exit up front
+// and immediately allows playback delivery from it. Other exits stay
+// unverified and are never probed/sampled until the scheduler has sustained
+// demand shortage and selects them as candidates. This removes idle probe
+// traffic and keeps a slow low-priority exit from delaying first byte.
+func (s *Server) probeMetadataLazy(ctx context.Context, m *mapping, clientHdr http.Header) (*mediaMeta, []*Exit, error) {
+	m.probeMu.Lock()
+	defer m.probeMu.Unlock()
+	if m.meta != nil && len(m.active) > 0 && time.Since(m.meta.probedAt) < 2*time.Minute {
+		return m.meta, m.active, nil
+	}
+	pctx, cancel := context.WithTimeout(ctx, s.cfg.ProbeTimeout())
+	defer cancel()
+	hdr := externalHeaders(clientHdr, "bytes=0-0")
+	hdr.Del("If-Range")
+	pool := s.enabledExits()
+	if len(pool) == 0 {
+		return nil, nil, errProbeUnavailable
+	}
+	sort.SliceStable(pool, func(i, j int) bool {
+		if pool[i].Priority != pool[j].Priority {
+			return pool[i].Priority < pool[j].Priority
+		}
+		return pool[i].Name < pool[j].Name
+	})
+	var base *probeOutcome
+	var lastErr error
+	for _, e := range pool {
+		if !e.healthyNow() {
+			lastErr = fmt.Errorf("exit %s unhealthy", e.Name)
+			continue
+		}
+		o := s.probeOne(pctx, e, m, hdr)
+		if o.err == nil && o.meta != nil {
+			cp := o
+			base = &cp
+			break
+		}
+		if o.err != nil {
+			lastErr = o.err
+		} else {
+			lastErr = fmt.Errorf("status %d", o.status)
+		}
+		s.events.add(Event{Kind: "probe", Exit: e.Name, Status: o.status, Error: "lazy base probe failed; trying next exit"})
+	}
+	if base == nil {
+		s.events.add(Event{Kind: "probe", Msg: "no exit returned a valid 206", Error: sanitizeErr(lastErr)})
+		return nil, nil, errProbeUnavailable
+	}
+	meta := *base.meta
+	enforceStrong := isStrongETag(meta.etag) || s.cfg.EntityValidation == "sampled"
+	if isStrongETag(meta.etag) || s.cfg.EntityValidation == "sampled" {
+		if !isStrongETag(meta.etag) {
+			meta.sampled = true
+		}
+		baseSamples, sampleErr := s.sampleHashes(pctx, base.exit, m, &meta, clientHdr)
+		if sampleErr != nil {
+			meta.sampleFailed = true
+			s.events.add(Event{Kind: "probe", Exit: base.exit.Name, Status: base.status, Error: "base content sample failed; aggregation disabled"})
+		} else {
+			meta.baseSamples = baseSamples
+		}
+	} else if !enforceStrong {
+		meta.sampled = true
+	}
+	m.meta = &meta
+	m.active = []*Exit{base.exit}
+	m.lazyVerify = true
+	m.clientHdr = externalHeaders(clientHdr, "")
+	m.verifyMu.Lock()
+	if m.verifyingExits == nil {
+		m.verifyingExits = map[string]bool{}
+	}
+	if m.verifiedExits == nil {
+		m.verifiedExits = map[string]time.Time{}
+	}
+	m.verifiedExits[base.exit.Name] = time.Now()
+	m.verifyMu.Unlock()
+	s.events.add(Event{
+		Kind: "probe", Status: http.StatusPartialContent, Exit: base.exit.Name,
+		ContentRange: FormatContentRange(0, 0, meta.total),
+		Msg:          "base exit verified; standby exits will be verified lazily on demand", Bytes: 1,
+	})
+	return &meta, m.active, nil
+}
+
+// verifyExitForMapping checks one standby candidate against the already
+// verified base entity (metadata + strong ETag / sampled hashes), deduplicating
+// concurrent checks for the same media+exit and caching successful results.
+func (s *Server) verifyExitForMapping(ctx context.Context, m *mapping, e *Exit) (bool, string) {
+	if m == nil || e == nil {
+		return false, "missing mapping or exit"
+	}
+	m.probeMu.Lock()
+	if m.meta == nil {
+		m.probeMu.Unlock()
+		return false, "no base metadata"
+	}
+	meta := *m.meta
+	clientHdr := m.clientHdr
+	m.probeMu.Unlock()
+
+	m.verifyMu.Lock()
+	if t, ok := m.verifiedExits[e.Name]; ok && time.Since(t) < 2*time.Minute {
+		m.verifyMu.Unlock()
+		return true, ""
+	}
+	if m.verifyingExits[e.Name] {
+		m.verifyMu.Unlock()
+		return false, "verification already in progress"
+	}
+	if m.verifyingExits == nil {
+		m.verifyingExits = map[string]bool{}
+	}
+	if m.verifiedExits == nil {
+		m.verifiedExits = map[string]time.Time{}
+	}
+	m.verifyingExits[e.Name] = true
+	m.verifyMu.Unlock()
+	defer func() {
+		m.verifyMu.Lock()
+		delete(m.verifyingExits, e.Name)
+		m.verifyMu.Unlock()
+	}()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pctx, cancel := context.WithTimeout(ctx, s.cfg.ProbeTimeout())
+	defer cancel()
+	pctx = context.WithValue(pctx, ctxReqVerify, true)
+	// Strict mode without a strong ETag must never aggregate a second exit.
+	if !isStrongETag(meta.etag) && s.cfg.EntityValidation == "strict" {
+		return false, "no strong ETag in strict mode; exit excluded"
+	}
+	if meta.sampleFailed || len(meta.baseSamples) == 0 {
+		return false, "base content evidence unavailable; aggregation disabled"
+	}
+	hdr := externalHeaders(clientHdr, "bytes=0-0")
+	hdr.Del("If-Range")
+	o := s.probeOne(pctx, e, m, hdr)
+	if o.err != nil {
+		return false, "probe failed: " + sanitizeErr(o.err)
+	}
+	if o.meta == nil || o.status != http.StatusPartialContent {
+		return false, fmt.Sprintf("non-206 probe status %d", o.status)
+	}
+	if !metaConsistent(&meta, o.meta, meta.sampled) {
+		return false, "entity mismatch (length/validator/version differs)"
+	}
+	candSamples, err := s.sampleHashes(pctx, e, m, &meta, clientHdr)
+	if err != nil {
+		return false, "content sample failed: " + sanitizeErr(err)
+	}
+	if !hashesEqual(meta.baseSamples, candSamples) {
+		return false, "same length/validator but sampled bytes differ"
+	}
+	m.verifyMu.Lock()
+	m.verifiedExits[e.Name] = time.Now()
+	m.verifyMu.Unlock()
+	m.probeMu.Lock()
+	found := false
+	for _, a := range m.active {
+		if a == e {
+			found = true
+			break
+		}
+	}
+	if !found {
+		m.active = append(m.active, e)
+	}
+	m.probeMu.Unlock()
+	s.events.add(Event{Kind: "probe", Exit: e.Name, Status: http.StatusPartialContent, Msg: "standby exit verified on demand; aggregation allowed", Bytes: 1})
+	return true, ""
+}
+
+func (sc *adaptiveScheduler) startExitVerificationLocked(se *schedExit, now time.Time) bool {
+	if se == nil || sc.m == nil || se.verifyState == "verifying" {
+		return false
+	}
+	se.verifyState = "verifying"
+	se.reason = fmt.Sprintf("verifying: P%d standby candidate, checking entity/length/content consistency on demand", se.e.Priority)
+	sc.lastReason = fmt.Sprintf("P%d（%s）待命候选：按需验证内容一致性后才允许参与聚合", se.e.Priority, se.e.Name)
+	sc.emit("schedule-verify-start", sc.lastReason)
+	m, e, ctx, s := sc.m, se.e, sc.ctx, sc.s
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	go func() {
+		ok, reason := s.verifyExitForMapping(ctx, m, e)
+		sc.finishExitVerification(e, ok, reason)
+	}()
+	return true
+}
+
+func (sc *adaptiveScheduler) finishExitVerification(e *Exit, ok bool, reason string) {
+	now := time.Now()
+	sc.mu.Lock()
+	if sc.closed {
+		sc.mu.Unlock()
+		return
+	}
+	var se *schedExit
+	for _, x := range sc.order {
+		if x.e == e {
+			se = x
+			break
+		}
+	}
+	if se == nil {
+		sc.mu.Unlock()
+		return
+	}
+	se.verifyState = ""
+	if ok {
+		se.verified = true
+		se.reason = "standby-verified: lazy entity verification passed"
+		if sc.activeCountLocked() == 0 {
+			se.active = true
+			se.enabledAt = now
+			se.reason = "failover: lazily verified exit activated"
+			if se.gate != nil {
+				se.gate.resetForGap(now, true, 0)
+			}
+		}
+		sc.lastReason = fmt.Sprintf("P%d（%s）按需验证通过，允许参与聚合", se.e.Priority, se.e.Name)
+		sc.emit("schedule-verify-pass", sc.lastReason)
+	} else {
+		se.verifyState = "rejected"
+		se.reason = "excluded: " + reason
+		se.lastValidationTime = now
+		se.validationResult = "entity_mismatch"
+		cd := sc.cfg.Cooldown()
+		if cd < 5*time.Minute {
+			cd = 5 * time.Minute
+		}
+		se.noBenefitUntil = now.Add(cd)
+		sc.lastReason = fmt.Sprintf("P%d（%s）按需验证未通过（%s），不参与聚合并暂时排除", se.e.Priority, se.e.Name, reason)
+		sc.emit("schedule-verify-fail", sc.lastReason)
+	}
+	sc.shortageSince = time.Time{}
+	sc.wakeLocked()
+	sc.mu.Unlock()
+	sc.evaluate(now)
+}
+
+func (sc *adaptiveScheduler) setInitialActive(e *Exit) {
+	if sc == nil || e == nil {
+		return
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	for _, se := range sc.order {
+		if se.e == e {
+			se.active = true
+			se.verified = true
+			se.enabledAt = sc.started
+			se.reason = "initial base exit (lazily verified)"
+			if se.gate != nil {
+				se.gate.setUnlimited(true, sc.started)
+			}
+		} else if se.active {
+			se.active = false
+			se.reason = "standby-unverified: waiting for sustained shortage"
+			if se.gate != nil {
+				se.gate.resetForGap(sc.started, false, 0)
+			}
+		}
+	}
 }
 
 func (s *Server) serveMappedMedia(w http.ResponseWriter, r *http.Request, m *mapping) {
@@ -754,6 +1079,10 @@ func (s *Server) recordChunkFailure(tr *chunkTry, sess *sessionRun, sid string, 
 	sess.recordAttempt(tr.e.Name, tr.started, tr.ended, tr.upBytes, false)
 	tr.e.recordAttempt(tr.upBytes, elapsed, false)
 	tr.e.recordFailure(tr.err)
+	s.traffic.addCategory(tr.e.ID, "failed", tr.upBytes, 1)
+	if attempt > 1 {
+		s.traffic.addCategory(tr.e.ID, "failed_retry", 0, 1)
+	}
 	s.events.add(Event{Kind: "chunk", Session: sid, Exit: tr.e.Name, Status: tr.status, Range: fmt.Sprintf("%d-%d", cStart, cEnd), Attempt: attempt, MS: elapsed.Milliseconds(), Error: sanitizeErr(tr.err)})
 }
 
@@ -769,6 +1098,7 @@ func (s *Server) recordDiscarded(tr *chunkTry, sess *sessionRun, cStart, cEnd in
 	tr.buf = nil
 	sess.recordDiscarded(tr.e.Name, tr.started, tr.ended, tr.upBytes)
 	tr.e.recordDiscarded(tr.upBytes, elapsed)
+	s.traffic.addCategory(tr.e.ID, "hedge", tr.upBytes, 0)
 }
 
 // raceFirstAttempt runs the owner attempt and, once hedgeDelay elapses without
@@ -837,7 +1167,10 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 	}
 	var backupCh chan *chunkTry
 	if backup != nil {
-		if mb := s.tryAcquireBuffer(int64(expected), sess); mb != nil {
+		// A full session window must not suppress the hedge: the slow primary
+		// request is exactly what can hold the head of the window for seconds.
+		// Use the spare global-budget slack for this one speculative chunk.
+		if mb := s.tryAcquireHedgeBuffer(int64(expected), sess); mb != nil {
 			backupCh = make(chan *chunkTry, 1)
 			launch(backup, mb, nil, backupCh)
 		}
@@ -1046,6 +1379,25 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sc
 	return res
 }
 
+// aggregateWorkerCount sizes the download worker pool for the largest possible
+// active subset while never exceeding the configured memory-slot budget.
+func aggregateWorkerCount(poolSize, exitConcurrency, maxSlots int) int {
+	if poolSize < 1 || exitConcurrency < 1 || maxSlots < 1 {
+		return 1
+	}
+	if poolSize > maxSlots/exitConcurrency+1 {
+		return maxSlots
+	}
+	n := poolSize * exitConcurrency
+	if n > maxSlots {
+		n = maxSlots
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
 // aggregate streams [rangeStart, rangeEnd] as one ordered HTTP 206 response,
 // downloading disjoint chunks in parallel through the healthy exits. Memory
 // usage is bounded by the configured window instead of growing with the total
@@ -1085,16 +1437,6 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	if int64(maxSlots) > totalChunks {
 		maxSlots = int(totalChunks)
 	}
-	// Worker count is sized for the largest possible active subset of this
-	// verified pool, but the global slot/buffer budget still caps concurrency;
-	// activating more lines never multiplies total memory.
-	workerCount := len(active) * s.cfg.ExitConcurrency
-	if workerCount > maxSlots {
-		workerCount = maxSlots
-	}
-	if workerCount < 1 {
-		workerCount = 1
-	}
 	slotChs := make([]chan *chunkResult, maxSlots)
 	for i := range slotChs {
 		slotChs[i] = make(chan *chunkResult, 1)
@@ -1109,7 +1451,28 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	sess.onDelivered = s.noteTraffic
 	s.registerSession(sess)
 	clientIP := remoteIP(r.RemoteAddr)
-	sched := newScheduler(s, sess, m, active, hint, clientIP)
+	sess.adaptiveCtx = ctx
+	pool := active
+	if m.lazyVerify {
+		pool = append([]*Exit(nil), s.exits...)
+		kept := pool[:0]
+		for _, e := range pool {
+			if e != nil && e.Enabled {
+				kept = append(kept, e)
+			}
+		}
+		pool = kept
+	}
+	// Worker count must cover the whole possible exit pool (all enabled exits
+	// in lazy-verify mode), not just the initially active base exit. Otherwise
+	// P1's own concurrency cap of ExitConcurrency consumes every worker and the
+	// lower-priority gap-filling exits can never run in parallel with P1.
+	// maxSlots still caps total workers by the configured memory window.
+	workerCount := aggregateWorkerCount(len(pool), s.cfg.ExitConcurrency, maxSlots)
+	sched := newSchedulerWithContext(ctx, s, sess, m, pool, hint, clientIP)
+	if m.lazyVerify && len(active) > 0 {
+		sched.setInitialActive(active[0])
+	}
 	sched.setRangeTotal(meta.total)
 	sched.startBackground()
 	var probeExit *Exit

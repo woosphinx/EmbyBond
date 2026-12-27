@@ -36,6 +36,7 @@ type ApplyRequest struct {
 	Aggregate           *bool        `json:"aggregate"`
 	Mode                string       `json:"mode,omitempty"`
 	TargetMode          string       `json:"target_mode,omitempty"`
+	AllocationMode      string       `json:"allocation_mode,omitempty"`
 	SafetyFactor        *float64     `json:"safety_factor,omitempty"`
 	MaxTargetMbps       *float64     `json:"max_target_mbps,omitempty"`
 	FallbackBitrateMbps *float64     `json:"fallback_bitrate_mbps,omitempty"`
@@ -348,6 +349,9 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 		newCfg.Mode = mode
 	} else if newCfg.Mode == "" {
 		newCfg.Mode = "legacy"
+	}
+	if am := strings.ToLower(strings.TrimSpace(req.AllocationMode)); am != "" {
+		newCfg.AllocationMode = am
 	}
 	if tm := strings.ToLower(strings.TrimSpace(req.TargetMode)); tm != "" {
 		newCfg.TargetMode = tm

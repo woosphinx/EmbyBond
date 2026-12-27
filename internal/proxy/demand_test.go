@@ -154,6 +154,7 @@ func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
 	})
 	// No MediaProfile: unknown bitrate, fallback reference only.
 	base := sc.started
+	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
 	advanceProgress(sc, srv, 10)
 	sc.evaluate(base)
 	t1 := base.Add(1200 * time.Millisecond)
@@ -185,36 +186,36 @@ func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
 	if exitActive(rep, "B") {
 		t.Fatalf("P2 must roll back when validation shows no benefit: %+v", rep.Exits)
 	}
-	if rep.UpgradeState != "cooldown" {
-		t.Fatalf("upgrade state after no-benefit = %q want cooldown", rep.UpgradeState)
+	// v0.5.2: only P2 is skipped in cooldown; the next healthy priority tier
+	// (P3) is immediately selected for bounded validation instead of waiting out
+	// a global scheduler cooldown.
+	if !exitActive(rep, "C") {
+		t.Fatalf("P3 should be tried after P2 showed no benefit: %+v", rep.Exits)
 	}
-	// During the no-benefit cooldown P3 must not be tried either.
-	for i := 1; i <= 6; i++ {
-		tt := t3.Add(time.Duration(i) * 1200 * time.Millisecond)
-		advanceProgress(sc, srv, float64(13+i))
-		setEffective(sc, "A", 10, tt)
-		setOrdered(sess, 10, tt)
-		rep = advanceHeadWait(sess, sc, tt, 600*time.Millisecond, 1200*time.Millisecond)
-		if exitActive(rep, "B") || exitActive(rep, "C") {
-			t.Fatalf("upgrade must pause during no-benefit cooldown (step %d): %+v", i, rep.Exits)
-		}
+	p2 := schedExitByName(sc, "B")
+	if p2 == nil || p2.noBenefitCount != 1 || p2.validationResult != "no_benefit" || p2.noBenefitUntil.IsZero() {
+		t.Fatalf("P2 per-exit validation state missing: %+v", p2)
 	}
-	// After cooldown expires, sustained HOL wait can retry P2 (still from the
-	// priority order, never skipping straight to P3).
-	t4 := t3.Add(9 * time.Second)
-	advanceProgress(sc, srv, 20)
+	if exitState(rep, "B") != "cooldown" {
+		t.Fatalf("P2 state = %q want cooldown: %+v", exitState(rep, "B"), rep.Exits)
+	}
+	// Even if P3 also shows no benefit, the common-bottleneck cooldown keeps
+	// the scheduler from repeatedly adding lines; P2/P3 stay out temporarily.
+	t4 := t3.Add(2200 * time.Millisecond)
+	advanceProgress(sc, srv, 14)
 	setEffective(sc, "A", 10, t4)
+	setEffective(sc, "C", 0, t4)
 	setOrdered(sess, 10, t4)
-	rep = advanceHeadWait(sess, sc, t4, 600*time.Millisecond, 600*time.Millisecond)
-	if !exitActive(rep, "B") || exitActive(rep, "C") {
-		t.Fatalf("P2 should be eligible again after cooldown: %+v", rep.Exits)
+	rep = advanceHeadWait(sess, sc, t4, 500*time.Millisecond, 2200*time.Millisecond)
+	if exitActive(rep, "B") || exitActive(rep, "C") {
+		t.Fatalf("failed candidates must stay out during cooldown: %+v", rep.Exits)
 	}
 	kinds := map[string]int{}
 	for _, ev := range sc.s.events.recent() {
 		kinds[ev.Kind]++
 	}
-	if kinds["schedule-validate-fail"] != 1 || kinds["schedule-upgrade"] != 2 {
-		t.Fatalf("events = %+v, want one validation failure and two upgrades", kinds)
+	if kinds["schedule-validate-fail"] < 1 || kinds["schedule-upgrade"] < 2 {
+		t.Fatalf("events = %+v, want validation failure and at least two upgrades", kinds)
 	}
 }
 
@@ -236,6 +237,7 @@ func TestAdaptiveUnknownReferenceGrowsGateWhenStillShort(t *testing.T) {
 	t0 := base.Add(3 * time.Second)
 	advanceProgress(sc, srv, 11)
 	setEffective(sc, "A", 30, t0)
+	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
 	setOrdered(sess, 30, t0)
 	advanceHeadWait(sess, sc, t0, 600*time.Millisecond, time.Second)
 	t1 := t0.Add(1100 * time.Millisecond)
@@ -289,6 +291,7 @@ func TestAdaptiveDrainProbeFailureRestoresLowPriority(t *testing.T) {
 	})
 	setProfile(sc, &MediaProfile{BitrateBps: 80_000_000})
 	base := sc.started
+	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
 	// Bring up P2 as part of validation.
 	setEffective(sc, "A", 40, base.Add(2000*time.Millisecond))
 	setOrdered(sess, 40, base.Add(2000*time.Millisecond))
@@ -355,6 +358,7 @@ func TestAdaptiveNonDemandReleasesLowerPriorityAfterGrace(t *testing.T) {
 	})
 	setProfile(sc, &MediaProfile{BitrateBps: 80_000_000})
 	base := sc.started
+	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
 	// P1 short -> P2 enters validation.
 	tt := base.Add(2000 * time.Millisecond)
 	setEffective(sc, "A", 40, tt)

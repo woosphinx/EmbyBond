@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"os"
@@ -154,6 +155,7 @@ type sessionRun struct {
 
 	id               string
 	started          time.Time
+	adaptiveCtx      context.Context
 	status           string
 	mode             string
 	rangeHdr         string

@@ -10,6 +10,7 @@
   "media_redirect_hosts": [],
   "mode": "smart",
   "target_mode": "balanced",
+  "allocation_mode": "supplement",
   "fallback_bitrate_mbps": 80,
   "fixed_target_mbps": 80,
   "start_window_ms": 2500,

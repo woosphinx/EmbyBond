@@ -44,18 +44,24 @@ const (
 // MediaProfile is credential-free media metadata learned only from Emby API
 // traffic already passing through the proxy (PlaybackInfo or item detail).
 type MediaProfile struct {
-	ClientIP       string    `json:"-"`
-	ItemID         string    `json:"item_id,omitempty"`
-	MediaSourceID  string    `json:"media_source_id,omitempty"`
-	PlaySessionID  string    `json:"play_session_id,omitempty"`
-	BitrateBps     int64     `json:"bitrate_bps,omitempty"`
-	SizeBytes      int64     `json:"size_bytes,omitempty"`
-	RunTimeTicks   int64     `json:"run_time_ticks,omitempty"`
-	DurationSource string    `json:"duration_source,omitempty"`
-	StreamsBitrate int64     `json:"streams_bitrate,omitempty"`
-	Path           string    `json:"-"`
-	IsStrm         bool      `json:"is_strm,omitempty"`
-	UpdatedAt      time.Time `json:"-"`
+	ClientIP       string `json:"-"`
+	ItemID         string `json:"item_id,omitempty"`
+	MediaSourceID  string `json:"media_source_id,omitempty"`
+	PlaySessionID  string `json:"play_session_id,omitempty"`
+	BitrateBps     int64  `json:"bitrate_bps,omitempty"`
+	SizeBytes      int64  `json:"size_bytes,omitempty"`
+	RunTimeTicks   int64  `json:"run_time_ticks,omitempty"`
+	DurationSource string `json:"duration_source,omitempty"`
+	StreamsBitrate int64  `json:"streams_bitrate,omitempty"`
+	Path           string `json:"-"`
+	AuthKey        string `json:"-"`
+	IsStrm         bool   `json:"is_strm,omitempty"`
+	// ResourceLength is the verified full length of the actual media resource
+	// (for example Content-Range total), never the .strm pointer file size.
+	ResourceLength           int64     `json:"resource_length,omitempty"`
+	ResourceLengthSource     string    `json:"resource_length_source,omitempty"`
+	ResourceLengthConfidence float64   `json:"resource_length_confidence,omitempty"`
+	UpdatedAt                time.Time `json:"-"`
 }
 
 // MediaHint links one mapped media URL to the actual selected MediaSource when
@@ -66,6 +72,10 @@ type MediaHint struct {
 	MediaSourceID string
 	PlaySessionID string
 	Profile       *MediaProfile
+	// AuthKey is a one-way digest binding this media mapping to the exact
+	// successful API credential context that produced it (empty if unknown).
+	AuthKey string
+	UserID  string
 }
 
 // TargetInfo is the resolved bandwidth target and where its bitrate came from.
@@ -84,6 +94,11 @@ type TargetInfo struct {
 	RangeTotalBytes int64   `json:"range_total_bytes,omitempty"`
 	DurationSeconds int64   `json:"duration_seconds,omitempty"`
 	DurationSource  string  `json:"duration_source,omitempty"`
+	// Resource length provenance (kept separate from duration provenance so
+	// .strm pointers and real media lengths can never be conflated).
+	ResourceLength           int64   `json:"resource_length,omitempty"`
+	ResourceLengthSource     string  `json:"resource_length_source,omitempty"`
+	ResourceLengthConfidence float64 `json:"resource_length_confidence,omitempty"`
 }
 
 // ProgressUpdate is the parsed, credential-free subset of Emby playback
@@ -333,6 +348,16 @@ func (st *mediaProfileStore) putProfile(p *MediaProfile) {
 		if p.Path != "" {
 			merged.Path = p.Path
 			merged.IsStrm = p.IsStrm
+		}
+		if p.AuthKey != "" {
+			merged.AuthKey = p.AuthKey
+		}
+		if p.ResourceLength > 0 {
+			merged.ResourceLength = p.ResourceLength
+			if p.ResourceLengthSource != "" {
+				merged.ResourceLengthSource = p.ResourceLengthSource
+			}
+			merged.ResourceLengthConfidence = p.ResourceLengthConfidence
 		}
 		merged.UpdatedAt = now
 		p = &merged

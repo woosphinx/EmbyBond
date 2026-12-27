@@ -72,7 +72,14 @@ type Config struct {
 
 	// TargetMode selects the smart target multiplier: moderate (1.2),
 	// balanced (1.5), fast (2.0) or custom (SafetyFactor).
-	TargetMode          string  `json:"target_mode,omitempty"`
+	TargetMode string `json:"target_mode,omitempty"`
+	// AllocationMode controls how the target bandwidth is shared among the
+	// currently active exits:
+	//   "supplement" (default) - P1 is unlimited; every lower active line is
+	//                            capped only to the remaining gap after higher
+	//                            priority lines' measured throughput;
+	//   "balanced"             - the target is split equally among active lines.
+	AllocationMode      string  `json:"allocation_mode,omitempty"`
 	SafetyFactor        float64 `json:"safety_factor,omitempty"`
 	MaxTargetMbps       float64 `json:"max_target_mbps,omitempty"`
 	FallbackBitrateMbps float64 `json:"fallback_bitrate_mbps,omitempty"`
@@ -111,6 +118,7 @@ func Default() *Config {
 		EntityValidation:    "strict",
 		Mode:                "legacy",
 		TargetMode:          "balanced",
+		AllocationMode:      "supplement",
 		FallbackBitrateMbps: 80,
 		StartWindowMS:       2500,
 		UpgradeWaitMS:       3500,
@@ -197,6 +205,13 @@ func (c *Config) Finalize() error {
 	case "moderate", "balanced", "fast", "custom":
 	default:
 		return fmt.Errorf("target_mode must be moderate, balanced, fast or custom")
+	}
+	c.AllocationMode = strings.ToLower(strings.TrimSpace(c.AllocationMode))
+	if c.AllocationMode == "" {
+		c.AllocationMode = "supplement"
+	}
+	if c.AllocationMode != "supplement" && c.AllocationMode != "balanced" {
+		return fmt.Errorf("allocation_mode must be supplement or balanced")
 	}
 	if c.FallbackBitrateMbps == 0 {
 		c.FallbackBitrateMbps = 80

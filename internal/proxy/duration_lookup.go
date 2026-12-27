@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -11,23 +13,29 @@ import (
 )
 
 const (
-	embyAuthTTL           = 30 * time.Minute
-	maxEmbyAuthEntries    = 64
-	durationLookupTimeout = 1500 * time.Millisecond
-	durationLookupMaxBody = 1 << 20
-	durationSuccessTTL    = 30 * time.Minute
-	durationFailureTTL    = 10 * time.Minute
-	durationLookupCap     = 128
+	embyAuthTTL                  = 30 * time.Minute
+	maxEmbyAuthEntries           = 64
+	durationLookupTimeout        = 1500 * time.Millisecond
+	durationLookupMaxBody        = 1 << 20
+	durationSuccessTTL           = 30 * time.Minute
+	durationFailureTTL           = 10 * time.Minute
+	durationLookupCap            = 128
+	maxConcurrentDurationLookups = 4
 )
 
 // embyClientAuth lives only in memory. It is captured from the client's own
 // authenticated Emby API traffic and used solely for the targeted duration
 // lookup; it is never written to logs, status payloads or disk.
 type embyClientAuth struct {
-	UserID        string
-	Token         string
-	Authorization string
-	UpdatedAt     time.Time
+	Key              string
+	ClientIP         string
+	Origin           string
+	DeviceID         string
+	UserID           string
+	Token            string
+	Authorization    string
+	TokenFingerprint string
+	UpdatedAt        time.Time
 }
 
 type durationLookupEntry struct {
@@ -111,8 +119,63 @@ func userIDFromPathOrQuery(p string, q url.Values) string {
 	return ""
 }
 
-func (s *Server) rememberEmbyAuth(clientIP, userID, token, authHeader string) {
-	if clientIP == "" || (userID == "" && token == "" && authHeader == "") {
+func tokenFingerprint(token, authHeader string) string {
+	secret := strings.TrimSpace(token)
+	if secret == "" {
+		secret = strings.TrimSpace(authHeader)
+	}
+	if secret == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(secret))
+	return hex.EncodeToString(sum[:16])
+}
+
+// embyAuthKey binds a captured credential to its client origin and device.
+// It is a one-way digest (never reversible to the raw token) and is the only
+// identifier stored in mapping hints or dedupe keys.
+func embyAuthKey(clientIP, origin, deviceID, token, authHeader string) string {
+	fp := tokenFingerprint(token, authHeader)
+	if fp == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.Join([]string{clientIP, origin, deviceID, fp}, "|")))
+	return hex.EncodeToString(sum[:16])
+}
+
+func deviceIDFromHeaders(h http.Header, authHeader string) string {
+	if v := firstNonEmpty(h.Get("X-Emby-Device-Id"), h.Get("X-Emby-DeviceId"), h.Get("X-MediaBrowser-DeviceId")); v != "" {
+		return v
+	}
+	lower := strings.ToLower(authHeader)
+	for _, key := range []string{"deviceid=", "device-id="} {
+		i := strings.Index(lower, key)
+		if i < 0 {
+			continue
+		}
+		rest := strings.TrimSpace(authHeader[i+len(key):])
+		if strings.HasPrefix(rest, `"`) {
+			rest = rest[1:]
+			if j := strings.IndexByte(rest, '"'); j >= 0 {
+				rest = rest[:j]
+			}
+		} else if j := strings.IndexAny(rest, ",; "); j >= 0 {
+			rest = rest[:j]
+		}
+		if rest != "" {
+			return rest
+		}
+	}
+	return ""
+}
+
+// rememberEmbyAuth stores a credential only after the upstream API accepted
+// the request. Entries are keyed by client+origin+device+token fingerprint, so
+// two Emby accounts or two clients sharing one LAN IP never overwrite or lend
+// credentials to each other.
+func (s *Server) rememberEmbyAuth(info reqInfo) {
+	key := embyAuthKey(info.clientIP, info.origin, info.deviceID, info.authToken, info.authHeader)
+	if key == "" || info.clientIP == "" {
 		return
 	}
 	now := time.Now()
@@ -126,45 +189,95 @@ func (s *Server) rememberEmbyAuth(clientIP, userID, token, authHeader string) {
 			delete(s.authCache, k)
 		}
 	}
-	cur := s.authCache[clientIP]
-	if userID != "" {
-		cur.UserID = userID
+	cur := s.authCache[key]
+	cur.Key = key
+	cur.ClientIP = info.clientIP
+	cur.Origin = info.origin
+	cur.DeviceID = info.deviceID
+	if info.userID != "" {
+		cur.UserID = info.userID
 	}
-	if token != "" {
-		cur.Token = token
+	if info.authToken != "" {
+		cur.Token = info.authToken
 	}
-	if authHeader != "" {
-		cur.Authorization = authHeader
+	if info.authHeader != "" {
+		cur.Authorization = info.authHeader
 	}
+	cur.TokenFingerprint = tokenFingerprint(cur.Token, cur.Authorization)
 	cur.UpdatedAt = now
 	// Bound memory even if a misbehaving source presents many client IPs.
 	for len(s.authCache) >= maxEmbyAuthEntries {
+		if _, exists := s.authCache[key]; exists && len(s.authCache) == maxEmbyAuthEntries {
+			break
+		}
 		var oldestKey string
 		var oldest time.Time
 		for k, v := range s.authCache {
+			if k == key {
+				continue
+			}
 			if oldestKey == "" || v.UpdatedAt.Before(oldest) {
 				oldestKey, oldest = k, v.UpdatedAt
 			}
 		}
-		if oldestKey == "" || oldestKey == clientIP {
+		if oldestKey == "" {
 			break
 		}
 		delete(s.authCache, oldestKey)
 	}
-	s.authCache[clientIP] = cur
+	s.authCache[key] = cur
 }
 
-func (s *Server) getEmbyAuth(clientIP string) (embyClientAuth, bool) {
+func (s *Server) forgetEmbyAuth(info reqInfo) {
+	key := embyAuthKey(info.clientIP, info.origin, info.deviceID, info.authToken, info.authHeader)
+	if key == "" {
+		return
+	}
+	s.authMu.Lock()
+	delete(s.authCache, key)
+	s.authMu.Unlock()
+}
+
+// getEmbyAuth resolves a credential for a media request. When the mapping has
+// a reliable auth key, only that exact entry is eligible. The legacy fallback
+// is accepted only when the client IP has exactly one unambiguous entry (used
+// by older callers/tests); multiple accounts under one IP require a binding.
+func (s *Server) getEmbyAuth(clientIP, authKey, userID string) (embyClientAuth, bool) {
+	now := time.Now()
 	s.authMu.Lock()
 	defer s.authMu.Unlock()
-	v, ok := s.authCache[clientIP]
-	if !ok || time.Since(v.UpdatedAt) > embyAuthTTL {
-		return embyClientAuth{}, false
+	valid := func(v embyClientAuth) bool {
+		if now.Sub(v.UpdatedAt) > embyAuthTTL {
+			return false
+		}
+		if v.Token == "" && v.Authorization == "" {
+			return false
+		}
+		if userID != "" && v.UserID != "" && v.UserID != userID {
+			return false
+		}
+		return true
 	}
-	if v.Token == "" && v.Authorization == "" {
-		return v, false
+	if authKey != "" {
+		v, ok := s.authCache[authKey]
+		if !ok || v.ClientIP != clientIP || !valid(v) {
+			return embyClientAuth{}, false
+		}
+		return v, true
 	}
-	return v, true
+	var match embyClientAuth
+	count := 0
+	for _, v := range s.authCache {
+		if v.ClientIP != clientIP || !valid(v) {
+			continue
+		}
+		match = v
+		count++
+	}
+	if count == 1 {
+		return match, true
+	}
+	return embyClientAuth{}, false
 }
 
 func (s *Server) beginDurationLookup(key string) bool {
@@ -248,7 +361,7 @@ func (s *Server) needsDurationLookup(hint MediaHint, clientIP string, rangeTotal
 		msid = p.MediaSourceID
 	}
 	if p != nil {
-		if p.IsStrm || p.BitrateBps > 0 || p.StreamsBitrate > 0 || p.RunTimeTicks > 0 {
+		if p.BitrateBps > 0 || p.StreamsBitrate > 0 || p.RunTimeTicks > 0 {
 			return "", "", false
 		}
 	}
@@ -275,14 +388,38 @@ func (s *Server) maybeLookupDurationWithMedia(sc *adaptiveScheduler, hint MediaH
 	if !ok {
 		return
 	}
-	key := clientIP + "|" + itemID + "|" + msid
+	authKey := strings.TrimSpace(hint.AuthKey)
+	if authKey == "" && m != nil {
+		authKey = strings.TrimSpace(m.hint.AuthKey)
+	}
+	key := clientIP + "|" + authKey + "|" + itemID + "|" + msid
+	// Global in-flight budget: bounded metadata requests across all sessions.
+	if s.lookupSem != nil {
+		select {
+		case s.lookupSem <- struct{}{}:
+		default:
+			return
+		}
+	}
 	if !s.beginDurationLookup(key) {
+		if s.lookupSem != nil {
+			<-s.lookupSem
+		}
 		return
 	}
-	go s.runDurationLookup(sc, key, itemID, msid, clientIP, rangeTotal, m, exit, clientHdr)
+	parent := context.Background()
+	if sc != nil && sc.ctx != nil {
+		parent = sc.ctx
+	}
+	go func() {
+		if s.lookupSem != nil {
+			defer func() { <-s.lookupSem }()
+		}
+		s.runDurationLookup(sc, parent, key, itemID, msid, clientIP, authKey, hint.UserID, rangeTotal, m, exit, clientHdr)
+	}()
 }
 
-func (s *Server) runDurationLookup(sc *adaptiveScheduler, key, itemID, msid, clientIP string, rangeTotal int64,
+func (s *Server) runDurationLookup(sc *adaptiveScheduler, parent context.Context, key, itemID, msid, clientIP, authKey, hintUserID string, rangeTotal int64,
 	m *mapping, exit *Exit, clientHdr http.Header) {
 	s.diagDurationStart()
 	apiErr := func(status, rawBytes int, encoding string, decodedBytes, parsed int, errMsg string) {
@@ -291,6 +428,7 @@ func (s *Server) runDurationLookup(sc *adaptiveScheduler, key, itemID, msid, cli
 	applyProfile := func(p *MediaProfile) {
 		now := time.Now()
 		p.ClientIP = clientIP
+		p.AuthKey = authKey
 		p.ItemID = itemID
 		if msid != "" {
 			p.MediaSourceID = msid
@@ -305,10 +443,18 @@ func (s *Server) runDurationLookup(sc *adaptiveScheduler, key, itemID, msid, cli
 			sc.onDurationResolved(p, secs)
 		}
 	}
-	// Stage 1: targeted item-detail API lookup using the client's own token
-	// captured from proxy traffic (never logged or persisted).
-	if auth, ok := s.getEmbyAuth(clientIP); !ok {
-		apiErr(0, 0, "", 0, 0, "未捕获到可用的 Emby 授权")
+	if parent == nil {
+		parent = context.Background()
+	}
+	if parent.Err() != nil {
+		s.finishDurationLookup(key, false)
+		return
+	}
+	// Stage 1: targeted item-detail API lookup using only the credential bound
+	// to this media session. If the mapping has no reliable binding, never
+	// borrow another account's token; fall through to safe container probing.
+	if auth, ok := s.getEmbyAuth(clientIP, authKey, hintUserID); !ok {
+		apiErr(0, 0, "", 0, 0, "未捕获到与该媒体会话绑定的 Emby 授权")
 	} else {
 		u := *s.cfg.OriginURL
 		basePath := strings.TrimRight(u.Path, "/")
@@ -320,7 +466,7 @@ func (s *Server) runDurationLookup(sc *adaptiveScheduler, key, itemID, msid, cli
 		q := u.Query()
 		q.Set("Fields", "RunTimeTicks,MediaSources")
 		u.RawQuery = q.Encode()
-		ctx, cancel := context.WithTimeout(context.Background(), durationLookupTimeout)
+		ctx, cancel := context.WithTimeout(parent, durationLookupTimeout)
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 		if err == nil {
 			req.Header.Set("Accept", "application/json")
@@ -393,8 +539,8 @@ func (s *Server) runDurationLookup(sc *adaptiveScheduler, key, itemID, msid, cli
 	// item metadata was never probed). Read only the first 256 KiB of the
 	// already-signed media URL through one working exit and parse the MKV/MP4
 	// container header; for MP4 with moov at the end, read the trailing 256 KiB.
-	if m != nil && exit != nil && rangeTotal > 0 {
-		dur, kind, status, rawBytes, err := s.probeContainerDuration(m, exit, clientHdr, rangeTotal)
+	if m != nil && exit != nil && rangeTotal > 0 && parent.Err() == nil {
+		dur, kind, status, rawBytes, err := s.probeContainerDuration(parent, m, exit, clientHdr, rangeTotal)
 		if err == nil && dur > 0 {
 			ticks := dur.Nanoseconds() / 100
 			p := &MediaProfile{
@@ -421,11 +567,14 @@ func (s *Server) runDurationLookup(sc *adaptiveScheduler, key, itemID, msid, cli
 // without spending an extra 256 KiB+ of upstream range traffic.
 const containerProbeMinTotal = 16 << 20
 
-func (s *Server) probeContainerDuration(m *mapping, exit *Exit, clientHdr http.Header, total int64) (time.Duration, string, int, int, error) {
+func (s *Server) probeContainerDuration(parent context.Context, m *mapping, exit *Exit, clientHdr http.Header, total int64) (time.Duration, string, int, int, error) {
 	if total < containerProbeMinTotal {
 		return 0, "", 0, 0, fmt.Errorf("媒体长度不足 %d MiB，跳过容器探测", containerProbeMinTotal>>20)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), containerProbeMax)
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, containerProbeMax)
 	defer cancel()
 	readRange := func(start, end int64) ([]byte, int, error) {
 		hdr := externalHeaders(clientHdr, fmt.Sprintf("bytes=%d-%d", start, end))
@@ -453,6 +602,7 @@ func (s *Server) probeContainerDuration(m *mapping, exit *Exit, clientHdr http.H
 			return nil, resp.StatusCode, fmt.Errorf("容器 Range 读取不完整")
 		}
 		_, _ = io.CopyN(io.Discard, resp.Body, 1)
+		s.traffic.addCategory(exit.ID, "container_probe", int64(expected), 0)
 		return buf, resp.StatusCode, nil
 	}
 	headLen := int64(containerProbeBytes)

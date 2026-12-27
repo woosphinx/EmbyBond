@@ -17,6 +17,17 @@ type TrafficCounter struct {
 	Lifetime int64  `json:"lifetime"`
 	Day      string `json:"day,omitempty"`
 	MonthKey string `json:"month_key,omitempty"`
+	// v0.5.2 per-category accounting (application-layer bytes only; protocol
+	// overhead/retransmission/provider billing are not observable here).
+	ProbeBytes          int64 `json:"probe_bytes,omitempty"`           // metadata/entity samples (1-byte + 64KiB windows)
+	ValidationBytes     int64 `json:"validation_bytes,omitempty"`      // on-demand standby consistency verification
+	ContainerProbeBytes int64 `json:"container_probe_bytes,omitempty"` // MKV/MP4 head/tail duration probes
+	FailedRetryBytes    int64 `json:"failed_retry_bytes,omitempty"`    // bytes read by failed upstream attempts
+	FailedAttempts      int64 `json:"failed_attempts,omitempty"`
+	FailedRetries       int64 `json:"failed_retries,omitempty"`
+	HedgeUnusedBytes    int64 `json:"hedge_unused_bytes,omitempty"`  // hedged attempts that lost/were canceled
+	UpstreamReadBytes   int64 `json:"upstream_read_bytes,omitempty"` // cumulative actual media reads
+	DeliveredBytes      int64 `json:"delivered_bytes,omitempty"`     // effective ordered bytes written to clients
 }
 
 type TrafficExitSnapshot struct {
@@ -27,6 +38,16 @@ type TrafficExitSnapshot struct {
 	Month    int64   `json:"month_bytes"`
 	Lifetime int64   `json:"lifetime_bytes"`
 	Share    float64 `json:"share"` // lifetime share of all nodes
+	// v0.5.2 categories (lifetime)
+	EffectiveDeliveredBytes int64 `json:"effective_delivered_bytes"`
+	ProbeBytes              int64 `json:"probe_bytes"`
+	ValidationBytes         int64 `json:"validation_bytes"`
+	ContainerProbeBytes     int64 `json:"container_probe_bytes"`
+	FailedRetryBytes        int64 `json:"failed_retry_bytes"`
+	FailedAttempts          int64 `json:"failed_attempts"`
+	FailedRetries           int64 `json:"failed_retries"`
+	HedgeUnusedBytes        int64 `json:"hedge_unused_bytes"`
+	UpstreamReadBytes       int64 `json:"upstream_read_bytes"`
 }
 
 type TrafficSnapshot struct {
@@ -135,6 +156,65 @@ func (t *trafficStore) add(id string, n int64) {
 	c.Today += n
 	c.Month += n
 	c.Lifetime += n
+	c.DeliveredBytes += n
+	c.UpstreamReadBytes += n
+	t.dirty = true
+	t.mu.Unlock()
+}
+
+// addCategory records application-layer bytes under one non-overlapping
+// category. UpstreamReadBytes is the sum of delivered + probes + validation +
+// container probes + failed retries + hedge-unused; DeliveredBytes is reported
+// separately by noteTraffic and must not be added twice.
+func (t *trafficStore) addCategory(id, kind string, n int64, attempts int64) {
+	if (n <= 0 && attempts <= 0) || id == "" {
+		return
+	}
+	now := time.Now()
+	dk, mk := dayKey(now), monthKey(now)
+	t.mu.Lock()
+	c := t.counters[id]
+	if c == nil {
+		c = &TrafficCounter{Day: dk, MonthKey: mk}
+		t.counters[id] = c
+		t.order = append(t.order, id)
+	}
+	if c.Day != dk {
+		c.Today, c.Day = 0, dk
+	}
+	if c.MonthKey != mk {
+		c.Month, c.MonthKey = 0, mk
+	}
+	if n > 0 {
+		switch kind {
+		case "probe":
+			c.ProbeBytes += n
+		case "validation":
+			c.ValidationBytes += n
+		case "container_probe":
+			c.ContainerProbeBytes += n
+		case "failed":
+			c.FailedRetryBytes += n
+		case "hedge":
+			c.HedgeUnusedBytes += n
+		case "delivered":
+			c.DeliveredBytes += n
+		}
+		if kind != "delivered" && kind != "validation" {
+			// validation is category-tracked but still actual upstream reads
+		}
+		if kind != "" {
+			c.UpstreamReadBytes += n
+		}
+	}
+	if attempts > 0 {
+		if kind == "failed" {
+			c.FailedAttempts += attempts
+		}
+		if kind == "failed_retry" {
+			c.FailedRetries += attempts
+		}
+	}
 	t.dirty = true
 	t.mu.Unlock()
 }
@@ -162,6 +242,9 @@ func (t *trafficStore) reset(nodeID, scope string) {
 			c.Lifetime = 0
 		case "all":
 			c.Session, c.Today, c.Month, c.Lifetime = 0, 0, 0, 0
+			c.DeliveredBytes, c.ProbeBytes, c.ValidationBytes, c.ContainerProbeBytes = 0, 0, 0, 0
+			c.FailedRetryBytes, c.FailedAttempts, c.FailedRetries = 0, 0, 0
+			c.HedgeUnusedBytes, c.UpstreamReadBytes = 0, 0
 		}
 	}
 	t.dirty = true
@@ -188,7 +271,13 @@ func (t *trafficStore) snapshot() TrafficSnapshot {
 			c.MonthKey = mk
 		}
 		total += c.Lifetime
-		rows = append(rows, TrafficExitSnapshot{ID: id, Name: t.names[id], Session: c.Session, Today: c.Today, Month: c.Month, Lifetime: c.Lifetime})
+		rows = append(rows, TrafficExitSnapshot{
+			ID: id, Name: t.names[id], Session: c.Session, Today: c.Today, Month: c.Month, Lifetime: c.Lifetime,
+			EffectiveDeliveredBytes: c.DeliveredBytes, ProbeBytes: c.ProbeBytes, ValidationBytes: c.ValidationBytes,
+			ContainerProbeBytes: c.ContainerProbeBytes, FailedRetryBytes: c.FailedRetryBytes,
+			FailedAttempts: c.FailedAttempts, FailedRetries: c.FailedRetries,
+			HedgeUnusedBytes: c.HedgeUnusedBytes, UpstreamReadBytes: c.UpstreamReadBytes,
+		})
 	}
 	for i := range rows {
 		if total > 0 {
@@ -197,7 +286,7 @@ func (t *trafficStore) snapshot() TrafficSnapshot {
 	}
 	return TrafficSnapshot{
 		Since: t.started.UTC().Format(time.RFC3339), Exits: rows, Total: total,
-		Persisted: t.path != "", Note: "session=since process start; today/month/lifetime persist; reset is independent per node",
+		Persisted: t.path != "", Note: "application-layer byte categories only; excludes proxy protocol overhead/retransmission and provider billing; delivered=effective ordered bytes, upstream_read=cumulative media reads",
 	}
 }
 
