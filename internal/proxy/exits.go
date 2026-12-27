@@ -117,12 +117,17 @@ func socks5DialContext(socksAddr string, dialTimeout time.Duration) func(ctx con
 
 // Exit is one fixed upstream SOCKS5 exit with its own keep-alive HTTPS pool.
 type Exit struct {
-	Name   string
-	Socks  string
-	tr     *http.Transport
-	Client *http.Client
+	ID       string
+	Name     string
+	Socks    string
+	Priority int
+	Enabled  bool
+	tr       *http.Transport
+	Client   *http.Client
 
 	mu             sync.Mutex
+	inFlight       int
+	cooldownUntil  time.Time
 	ewmaBps        float64
 	okChunks       uint64
 	failChunks     uint64
@@ -160,9 +165,12 @@ func NewExit(cfg config.ExitConfig, insecure bool) *Exit {
 	dial := socks5DialContext(cfg.Socks, 8*time.Second)
 	tr := newHTTPTransport(dial, insecure)
 	return &Exit{
-		Name:  cfg.Name,
-		Socks: cfg.Socks,
-		tr:    tr,
+		ID:       cfg.ID,
+		Name:     cfg.Name,
+		Socks:    cfg.Socks,
+		Priority: cfg.Priority,
+		Enabled:  !cfg.Disabled,
+		tr:       tr,
 		Client: &http.Client{
 			Transport: tr,
 			CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -173,6 +181,46 @@ func NewExit(cfg config.ExitConfig, insecure bool) *Exit {
 }
 
 func (e *Exit) CloseIdle() { e.tr.CloseIdleConnections() }
+
+func (e *Exit) beginRequest() {
+	e.mu.Lock()
+	e.inFlight++
+	e.mu.Unlock()
+}
+
+func (e *Exit) endRequest() {
+	e.mu.Lock()
+	if e.inFlight > 0 {
+		e.inFlight--
+	}
+	e.mu.Unlock()
+}
+
+func (e *Exit) markCooldown(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	e.mu.Lock()
+	e.cooldownUntil = time.Now().Add(d)
+	e.mu.Unlock()
+}
+
+func (e *Exit) inCooldown() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return time.Now().Before(e.cooldownUntil)
+}
+
+func (e *Exit) healthyNow() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.Enabled || time.Now().Before(e.cooldownUntil) {
+		return false
+	}
+	staleFailure := !e.lastErrAt.IsZero() && time.Since(e.lastErrAt) < 8*time.Second &&
+		e.failChunks > 0 && e.lastErrAt.After(e.lastOKAt)
+	return !staleFailure
+}
 
 func (e *Exit) recordAttempt(bytes int64, elapsed time.Duration, ok bool) {
 	e.mu.Lock()
@@ -194,6 +242,16 @@ func (e *Exit) recordAttempt(bytes int64, elapsed time.Duration, ok bool) {
 	} else {
 		e.failChunks++
 	}
+}
+
+func (e *Exit) noteError(err error) {
+	if err == nil {
+		return
+	}
+	e.mu.Lock()
+	e.lastErr = sanitizeErr(err)
+	e.lastErrAt = time.Now()
+	e.mu.Unlock()
 }
 
 func (e *Exit) recordFailure(err error) {
@@ -236,6 +294,11 @@ func (e *Exit) recordRequest() {}
 
 type ExitSnapshot struct {
 	Name          string  `json:"name"`
+	ID            string  `json:"id,omitempty"`
+	Priority      int     `json:"priority"`
+	Enabled       bool    `json:"enabled"`
+	Cooldown      bool    `json:"cooldown,omitempty"`
+	InFlight      int     `json:"in_flight,omitempty"`
 	Socks         string  `json:"socks"`
 	State         string  `json:"state"`
 	EWMA_Mbps     float64 `json:"ewma_mbps"`
@@ -263,8 +326,19 @@ func (e *Exit) Snapshot() ExitSnapshot {
 	if degraded {
 		state = "degraded"
 	}
+	cooldown := time.Now().Before(e.cooldownUntil)
+	if !e.Enabled {
+		state = "disabled"
+	} else if cooldown {
+		state = "cooldown"
+	}
 	return ExitSnapshot{
 		Name:          e.Name,
+		ID:            e.ID,
+		Priority:      e.Priority,
+		Enabled:       e.Enabled,
+		Cooldown:      cooldown,
+		InFlight:      e.inFlight,
 		Socks:         e.Socks,
 		State:         state,
 		EWMA_Mbps:     float64(e.ewmaBps*8) / 1e6,

@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -127,6 +128,7 @@ type SessionSummary struct {
 	ChunkSizeKB         int                   `json:"chunk_size_kb,omitempty"`
 	PeakBufferedBytes   int64                 `json:"peak_buffered_bytes,omitempty"`
 	ChunkLog            []ChunkRecord         `json:"chunk_log,omitempty"`
+	Adaptive            *AdaptiveReport       `json:"adaptive,omitempty"`
 }
 
 // ChunkRecord is a compact audit record for one successfully delivered chunk.
@@ -169,6 +171,14 @@ type sessionRun struct {
 	upstreamExtra  int64
 	chunkLog       []ChunkRecord
 	recordChunks   bool
+	adaptive       *AdaptiveReport
+	onDelivered    func(exitName string, n int64)
+
+	// writerBusyNano is non-zero while the downstream ResponseWriter.Write is
+	// blocked/in progress; a long duration is client backpressure, not upstream
+	// bandwidth shortage.
+	writerBusyNano      atomic.Int64
+	writeBusyTotalNanos atomic.Int64
 }
 
 func newSessionRun(id, mode, rangeHdr string, started time.Time, exits []string, chunkSize int64, recordChunks bool) *sessionRun {
@@ -349,6 +359,11 @@ func (s *sessionRun) snapshotLocked() SessionSummary {
 	}
 	if s.recordChunks {
 		ss.ChunkLog = append([]ChunkRecord(nil), s.chunkLog...)
+	}
+	if s.adaptive != nil {
+		cp := *s.adaptive
+		cp.Exits = append([]AdaptiveExitReport(nil), s.adaptive.Exits...)
+		ss.Adaptive = &cp
 	}
 	return ss
 }

@@ -258,4 +258,75 @@ http://<你的路由器局域网IP>:8098/__embybond/status
 - 使用合成节点生成的 Xray VMess WS+TLS / gRPC 配置与 sing-box VMess WS+TLS / HTTPUpgrade 配置，均通过对应引擎的官方配置校验。
 - 验证结束后临时配置与临时进程已全部清理；未修改 PassWall、默认路由、防火墙或生产 8098 代理。
 
+
+
+## 十三、v0.4.0 Adaptive Priority Bonding 验证
+
+### 13.1 自动化验证
+
+- `gofmt -l cmd internal` 无输出；`go vet ./...` 无输出；`go test ./... -count=1` 全部通过：`internal/admin` 6.209s、`internal/config` 0.180s、`internal/passwall` 6.017s、`internal/proxy` 48.408s（`cmd/embybond`、`internal/version` 无测试文件）；管理面板内嵌 JavaScript 通过 `node --check`。
+- 新增/扩展自动化测试覆盖：
+  - 目标带宽解析：API 码率、按文件大小与时长估算、按流码率估算、STRM、缺失兜底、目标上限、fixed、legacy；
+  - PlaybackInfo 多版本按 MediaSourceId 严格匹配、暂停隔离、播放会话 ID 回填；
+  - 1～4 路调度模拟：只从 P1 起播、持续缺口逐级启用 P2→P3→P4、每路配额等于目标扣除所有更高优先级有效供给的缺口、低优先级高速不抢占、P1 恢复后先退 P3 再退 P2 并进入冷却、故障切换与冷却后回归原优先级并重新限流；
+  - 反压、暂停、本地缓冲压力不升档，恢复真实需求后按缺口升档；
+  - 按 NodeID 的会话/今日/本月/累计流量、单节点与全节点重置、持久化、跨日跨月清零、节点改名保留统计、持久化文件不含节点名称；
+  - 真实 HTTP 端到端 `smart` 缺口补位（P1 限速 80 KiB/s 拉取 1 MiB Range，P1/P2 均实际交付且 P2 进入 active）、`BuildPool` 1～4 路混合与纯 Xray 组合及超过 4 路/重复/无效配置拒绝。
+
+### 13.2 OpenWrt 实机升级与安装结果
+
+- 设备：Redmi AX6S（MT7622 双核，aarch64，Linux 5.15.147），总内存 244,280 KiB，overlay 66.6 MB 级别（升级后剩余约 5.8 MB，使用率 91%），`/tmp` 为 122 MB tmpfs。
+- 升级前基线：`/root/embybond-rollback-v0.3.4/baseline.tar.gz`（2,717,119 字节，包含 v0.3.4 程序、配置、init 脚本与 LuCI 菜单/JS，不含 `admin-auth.json`）及 `rollback.sh`；基线 SHA-256：`4b5d9a4b18b1a6c3c06927adb1dc38ce0e24721de82968ab25c808477b23f76c`。**回滚包已创建并校验，未在本轮实机演练切换。**
+- 通过安装包 `install.sh` 从 v0.3.4 升级到 v0.4.0：保留原 `/etc/embybond/config.json`、线路配置、管理认证；`/usr/bin/embybond --version` 输出 `embybond 0.4.0`；升级后三服务 running，`/__embybond/healthz` 返回 `ok`，管理面板 `/api/session` 返回 `configured=true`；初始配置兼容为 `mode=legacy exits=2`。
+- 升级后通过 v0.4 管理端“应用”将生产切换为 `mode=smart`、`target_mode=balanced`、安全系数 1.5、`fallback_bitrate_mbps=80`、4 条启用线路（P1/P2 为 VLESS Reality，P3 为 Hysteria2，P4 为 TUIC，混合池由单个 sing-box 进程承载），线路服务、代理服务启动成功；最终 `--check` 输出 `mode=smart exits=4 aggregate=true chunk=512KiB window=8MiB`，健康检查 `ok`，生产管理端正常响应。
+- 验证完成后已调用管理端流量重置接口清空测试期间的会话/今日/本月/累计统计，持久化文件 `/var/lib/embybond/traffic-stats.json` 中各节点计数归零；临时测试管理进程与 `/tmp` 测试包已清理。最终路由器总可用内存约 54 MB、swap 使用约 54 MB（包含 PassWall 等既有进程，空闲值随系统与缓存波动）。
+
+### 13.3 管理端真实“测试”结果（1～4 路）
+
+使用 v0.4 管理端测试接口在路由器上一次性启动 1～4 条临时线路（不影响正在运行的生产配置），测试同一媒体源（媒体域名发现一致、媒体文件长度 4,812,197,272 字节）：
+
+| 线路数 | 节点组合 | 实体校验 | 结果 | 耗时 | 短时并行拉取 |
+| --- | --- | --- | --- | --- | --- |
+| 1 | VLESS Reality | strict | 通过 | 12.01 s | 每路 256 KiB，合计约 1.9 Mbps |
+| 2 | VLESS Reality ×2 | strict | 被安全策略阻止 | 13.11 s | 源站无强 ETag，`strict` 拒绝多线路；符合预期 |
+| 2 | VLESS Reality ×2 | sampled | 通过 | 17.26 s | 每路 256 KiB，合计约 4.5 Mbps |
+| 3 | VLESS Reality ×2 + Hysteria2 | sampled | 通过 | 19.33 s | 每路 256 KiB，合计约 6.5 Mbps |
+| 4 | VLESS Reality ×2 + Hysteria2 + TUIC | sampled | 通过 | 20.40 s | 每路 256 KiB，合计约 9.4 Mbps |
+
+- 2/3/4 路测试步骤均显示：全部线路 HTTP 200、账号验证成功、媒体域名发现成功、全部线路返回 206 且文件长度一致、全部线路各读取 64 KiB SHA-256 一致、无强 ETag 时首/中/尾 64 KiB 采样 SHA-256 一致、并行拉取各线路均交付 256 KiB。
+- 上述拉取为每条 256 KiB 的短时校验，耗时包含认证、探测与建连开销，**不能当作持续吞吐或带宽叠加倍数**。
+
+### 13.4 真实播放会话与调度观测
+
+测试使用真实 Emby 账号经生产 8098 代理发起播放：媒体项“吃吃的爱”，PlaybackInfo 码率 7,329,406 bps（7.3 Mbps，`bitrate_source=api`），媒体大小 4,812,197,272 字节；客户端持续读取并通过 SSH 读取路由器本机 `/__embybond/status` 采样。播放结束后客户端关闭被记录为 `client_canceled`，不是网络错误。
+
+1. **正常 `smart/balanced`（生产最终配置）：仅 P1 工作**
+   - 目标 `11.0 Mbps`（7.3 × 1.5，`target_source=smart`），30.2 秒读取 114,360,320 字节，客户端平均 30.28 Mbps；
+   - `adaptive.effective_mbps` 稳定在 32.2–37.7 Mbps，`target_met=true`、`demand_state=demand`、`backpressure=false`、`local_resource_limited=false`；
+   - P1 为 `working` 并交付 116,238,044 字节（234 个数据块，`chunks_failed=0`、`retries=0`），P2/P3/P4 全程 `standby`、交付 0 字节；
+   - 缓冲峰值 8.5 MiB（上限 12 MiB），代理进程 RSS 观测 20,212–29,540 KiB，`MemAvailable` 最低 23,292 KiB（约 22.7 MiB）；`reason=起播从 P1 开始`，超后的线路没有被无谓启用。
+   - 恢复生产配置后再次 15.7 秒验证：读取 48,300,032 字节，平均 24.63 Mbps，目标 11 Mbps，P1 有效 33.6 Mbps、P2～P4 `standby`。
+
+2. **临时高目标 `smart/custom=14`：真实逐级启用 P1→P2→P3→P4（测试后已恢复 balanced）**
+   - 目标 `102.6 Mbps`（7.3 × 14），55.0 秒读取 316,473,344 字节，客户端平均 46.0 Mbps；
+   - 采样时间线：约 4.8 s 启用 P2（`有效吞吐不足，启用 P2 补缺口`），约 9.5 s 启用 P3，约 14.0 s 启用 P4；此前每步都只新启用下一个优先级线路，没有越过优先级；
+   - 结束时 4 路均为 `working`；最终各线路 `gate_mbps`：P1 不限、P2=90、P3=76、P4=62.1，与“目标减去所有更高优先级有效供给”一致（例如 P3 门限 ≈ 102.6 − 12.6 − 14 = 76）；
+   - 各线路实际交付字节：P1=113,770,496（217 块）、P2=74,448,896（142 块）、P3=74,448,896（144 块）、P4=55,574,528（108 块）；4 路均实际参与同一播放流，`chunks_failed=0`、`retries=0`，有少量对冲读取（P1 9 次、P2 4 次、P3 3 次、P4 2 次）；
+   - 目标未达成（有效供给约 54.5 Mbps < 102.6 Mbps，受所选节点/源站并发能力限制），调度器保持 4 路工作状态；
+   - 缓冲峰值 9,437,184 字节（9 MiB，上限 12 MiB），代理进程 RSS 14,844–33,584 KiB，生产 sing-box 进程 RSS 最高 25,944 KiB，`MemAvailable` 最低 21,228 KiB（约 20.7 MiB）；无 OOM、服务保持 healthy。
+   - 对比：P1 单路会话客户端平均 30.28 Mbps，4 路测试平均 46.0 Mbps；两者为不同时段独立会话且节点负载会变化，仅作本次实测对比，不构成固定加速倍数承诺。
+
+3. **慢读反压测试（临时高目标仍为 102.6 Mbps，客户端限速约 800 KiB/s ≈ 6.6 Mbps）**
+   - 22 秒内读取 18,022,400 字节，客户端平均 6.58 Mbps；
+   - 约 4.7 s 时在起播爬升阶段已启用 P2；约 7.1 s 起识别 `demand_state=backpressure`、`backpressure=true`，此后直至结束 P3/P4 一直 `standby`、交付 0 字节；
+   - 最终 P1/P2 为 `working`（各交付 17,585,256 / 4,194,304 字节），P3/P4 未启用，验证反压期间不再继续升档。该结果同时表明反压识别前约 2 秒内可能已触发一次升级，随后不再扩展。
+
+### 13.5 本轮实机未完成项与风险
+
+- 未执行 4 小时连续播放长测，也未做多轮反复启停后的长期 RSS/内存碎片观测；当前内存数据仅覆盖 15～55 秒真实播放会话。
+- 高优先级线路真实断流→冷却→下一线路补位→高优先级恢复→低优先级自动退出的完整实机演练未单独执行；对应行为由自动化调度测试与真实反压测试部分覆盖。生产实测只验证了真实逐级升档和 P1 满足时不升档。
+- `paused` 与 `local_resource` 状态只在自动化测试中覆盖，未在实机播放器中触发验证。
+- 仅 ARM64 路由器做了实机测试；amd64/armv7/mipsle 仅交叉编译与发布，未在对应硬件实机运行。
+- 源站无强 ETag 时依赖 `sampled` 首/中/尾采样一致性，仍无法发现播放期间源文件被原位替换；追求强一致性应使用提供强 ETag/Last-Modified 的源站与 `strict`。
+- overlay 仅剩约 5.8 MB，后续继续增加大体积文件需先清理旧基线；`/root/embybond-rollback-v0.3.3` 与更早的 `/root/embybond-rollback` 未删除，待确认 v0.4.0 长期稳定后再决定是否清理。
 > 本文所有数据均为特定测试环境下的实测结果，网络状况、服务器负载和客户端行为都会影响最终体验，不构成长期速度保证或服务等级承诺。

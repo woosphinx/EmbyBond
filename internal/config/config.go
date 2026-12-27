@@ -12,8 +12,15 @@ import (
 // ExitConfig describes one fixed upstream exit (a dedicated SOCKS5 listener bound
 // to a single Reality node, e.g. via a separate Xray instance).
 type ExitConfig struct {
-	Name  string `json:"name"`
-	Socks string `json:"socks"`
+	// ID is the stable, credential-free identity of the user's PassWall node.
+	// It is used for per-node long-term traffic accounting; Name is display only.
+	ID       string `json:"id,omitempty"`
+	Name     string `json:"name"`
+	Socks    string `json:"socks"`
+	Disabled bool   `json:"disabled,omitempty"`
+	// Priority is derived from array order by Finalize (1..4) and is never
+	// persisted as an independent user-editable value.
+	Priority int `json:"-"`
 }
 
 type Config struct {
@@ -56,6 +63,30 @@ type Config struct {
 	// provides no ETag/Last-Modified; its limitation is documented in README.
 	EntityValidation string `json:"entity_validation,omitempty"`
 
+	// Mode controls the aggregation scheduler:
+	//   "smart"  - bitrate-aware, user-priority-driven adaptive bonding;
+	//   "fixed"  - priority bonding against a fixed target Mbps;
+	//   "legacy" - historical static round-robin over all enabled exits.
+	// A missing value (old config) means legacy, so upgrades never silently change behavior.
+	Mode string `json:"mode,omitempty"`
+
+	// TargetMode selects the smart target multiplier: moderate (1.2),
+	// balanced (1.5), fast (2.0) or custom (SafetyFactor).
+	TargetMode          string  `json:"target_mode,omitempty"`
+	SafetyFactor        float64 `json:"safety_factor,omitempty"`
+	MaxTargetMbps       float64 `json:"max_target_mbps,omitempty"`
+	FallbackBitrateMbps float64 `json:"fallback_bitrate_mbps,omitempty"`
+	// FixedTargetMbps is used by mode=fixed.
+	FixedTargetMbps float64 `json:"fixed_target_mbps,omitempty"`
+	// Adaptive timing controls are advanced settings (milliseconds).
+	StartWindowMS     int `json:"start_window_ms,omitempty"`
+	UpgradeWaitMS     int `json:"upgrade_wait_ms,omitempty"`
+	RecoveryObserveMS int `json:"recovery_observe_ms,omitempty"`
+	CooldownMS        int `json:"cooldown_ms,omitempty"`
+	// StatsFile optionally enables low-frequency atomic persistence of per-node
+	// traffic totals. Empty disables disk persistence.
+	StatsFile string `json:"stats_file,omitempty"`
+
 	// TLSInsecureSkipVerify is for local automated tests only. Never enable in production.
 	TLSInsecureSkipVerify bool `json:"tls_insecure_skip_verify,omitempty"`
 
@@ -65,19 +96,26 @@ type Config struct {
 
 func Default() *Config {
 	return &Config{
-		Listen:            "127.0.0.1:8098",
-		Aggregate:         true,
-		ChunkSizeKB:       1024,
-		WindowMB:          8,
-		ExitConcurrency:   1,
-		ChunkTimeoutSec:   45,
-		ProbeTimeoutSec:   25,
-		MappingTTLSec:     10800,
-		MaxMappings:       512,
-		LogLevel:          "info",
-		GlobalBufferMB:    12,
-		MaxActiveSessions: 2,
-		EntityValidation:  "strict",
+		Listen:              "127.0.0.1:8098",
+		Aggregate:           true,
+		ChunkSizeKB:         1024,
+		WindowMB:            8,
+		ExitConcurrency:     1,
+		ChunkTimeoutSec:     45,
+		ProbeTimeoutSec:     25,
+		MappingTTLSec:       10800,
+		MaxMappings:         512,
+		LogLevel:            "info",
+		GlobalBufferMB:      12,
+		MaxActiveSessions:   2,
+		EntityValidation:    "strict",
+		Mode:                "legacy",
+		TargetMode:          "balanced",
+		FallbackBitrateMbps: 80,
+		StartWindowMS:       2500,
+		UpgradeWaitMS:       3500,
+		RecoveryObserveMS:   18000,
+		CooldownMS:          20000,
 	}
 }
 
@@ -112,15 +150,98 @@ func (c *Config) Finalize() error {
 	if len(c.Exits) == 0 {
 		return fmt.Errorf("at least one exit is required")
 	}
+	if len(c.Exits) > 4 {
+		return fmt.Errorf("at most 4 exits are supported")
+	}
+	seenName := map[string]bool{}
 	for i := range c.Exits {
+		c.Exits[i].Priority = i + 1
+		c.Exits[i].ID = strings.TrimSpace(c.Exits[i].ID)
 		c.Exits[i].Name = strings.TrimSpace(c.Exits[i].Name)
 		c.Exits[i].Socks = strings.TrimSpace(c.Exits[i].Socks)
 		if c.Exits[i].Name == "" {
 			c.Exits[i].Name = fmt.Sprintf("E%d", i+1)
 		}
+		if seenName[c.Exits[i].Name] {
+			return fmt.Errorf("duplicate exit name %q", c.Exits[i].Name)
+		}
+		seenName[c.Exits[i].Name] = true
+		if c.Exits[i].ID == "" {
+			c.Exits[i].ID = c.Exits[i].Name
+		}
 		if c.Exits[i].Socks == "" {
 			return fmt.Errorf("exit %q has no socks address", c.Exits[i].Name)
 		}
+	}
+	enabledCount := 0
+	for _, ex := range c.Exits {
+		if !ex.Disabled {
+			enabledCount++
+		}
+	}
+	if enabledCount == 0 {
+		return fmt.Errorf("at least one exit must be enabled")
+	}
+	c.Mode = strings.ToLower(strings.TrimSpace(c.Mode))
+	if c.Mode == "" {
+		c.Mode = "legacy"
+	}
+	if c.Mode != "smart" && c.Mode != "fixed" && c.Mode != "legacy" {
+		return fmt.Errorf("mode must be smart, fixed or legacy")
+	}
+	c.TargetMode = strings.ToLower(strings.TrimSpace(c.TargetMode))
+	if c.TargetMode == "" {
+		c.TargetMode = "balanced"
+	}
+	switch c.TargetMode {
+	case "moderate", "balanced", "fast", "custom":
+	default:
+		return fmt.Errorf("target_mode must be moderate, balanced, fast or custom")
+	}
+	if c.FallbackBitrateMbps == 0 {
+		c.FallbackBitrateMbps = 80
+	}
+	if c.FallbackBitrateMbps < 1 || c.FallbackBitrateMbps > 100000 {
+		return fmt.Errorf("fallback_bitrate_mbps must be between 1 and 100000")
+	}
+	if c.MaxTargetMbps < 0 || c.MaxTargetMbps > 100000 {
+		return fmt.Errorf("max_target_mbps must be between 0 and 100000")
+	}
+	if c.FixedTargetMbps < 0 || c.FixedTargetMbps > 100000 {
+		return fmt.Errorf("fixed_target_mbps must be between 0 and 100000")
+	}
+	// Resolve the chosen preset to an explicit safety factor; custom mode keeps
+	// the user's factor (defaulting to 1.5 if left empty).
+	if c.SafetyFactor < 0 || c.SafetyFactor > 20 {
+		return fmt.Errorf("safety_factor must be between 0 and 20")
+	}
+	if c.SafetyFactor == 0 {
+		switch c.TargetMode {
+		case "moderate":
+			c.SafetyFactor = 1.2
+		case "fast":
+			c.SafetyFactor = 2.0
+		default:
+			c.SafetyFactor = 1.5
+		}
+	}
+	if c.StartWindowMS == 0 {
+		c.StartWindowMS = 2500
+	}
+	if c.UpgradeWaitMS == 0 {
+		c.UpgradeWaitMS = 3500
+	}
+	if c.RecoveryObserveMS == 0 {
+		c.RecoveryObserveMS = 18000
+	}
+	if c.CooldownMS == 0 {
+		c.CooldownMS = 20000
+	}
+	if c.StartWindowMS < 1000 || c.StartWindowMS > 30000 ||
+		c.UpgradeWaitMS < 1000 || c.UpgradeWaitMS > 60000 ||
+		c.RecoveryObserveMS < 10000 || c.RecoveryObserveMS > 120000 ||
+		c.CooldownMS < 1000 || c.CooldownMS > 120000 {
+		return fmt.Errorf("adaptive timing is out of range")
 	}
 	if strings.TrimSpace(c.APIExit) == "" {
 		c.APIExit = c.Exits[0].Socks
@@ -213,6 +334,27 @@ func (c *Config) ChunkTimeout() time.Duration { return time.Duration(c.ChunkTime
 func (c *Config) HedgeDelay() time.Duration   { return time.Duration(c.HedgeDelayMS) * time.Millisecond }
 func (c *Config) ProbeTimeout() time.Duration { return time.Duration(c.ProbeTimeoutSec) * time.Second }
 func (c *Config) MappingTTL() time.Duration   { return time.Duration(c.MappingTTLSec) * time.Second }
+func (c *Config) StartWindow() time.Duration {
+	return time.Duration(c.StartWindowMS) * time.Millisecond
+}
+func (c *Config) UpgradeWait() time.Duration {
+	return time.Duration(c.UpgradeWaitMS) * time.Millisecond
+}
+func (c *Config) RecoveryObserve() time.Duration {
+	return time.Duration(c.RecoveryObserveMS) * time.Millisecond
+}
+func (c *Config) Cooldown() time.Duration { return time.Duration(c.CooldownMS) * time.Millisecond }
+
+// EnabledExits returns configured exits in user priority order (P1..P4).
+func (c *Config) EnabledExits() []ExitConfig {
+	out := make([]ExitConfig, 0, len(c.Exits))
+	for _, ex := range c.Exits {
+		if !ex.Disabled {
+			out = append(out, ex)
+		}
+	}
+	return out
+}
 
 // IsMediaHost reports whether host is explicitly allowed as an external media origin.
 func (c *Config) IsMediaHost(host string) bool {

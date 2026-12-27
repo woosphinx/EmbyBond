@@ -23,8 +23,8 @@ func main() {
 	var (
 		configPath    = flag.String("config", "", "path to config JSON")
 		listen        = flag.String("listen", "", "override listen address")
-		exitsFlag     = flag.String("exits", "", "comma-separated subset of exit names to enable (e.g. A,B or A)")
-		aggregate     = flag.Bool("aggregate", true, "enable dual-exit range aggregation")
+		exitsFlag     = flag.String("exits", "", "comma-separated subset of exit names to enable (1-4 exits, e.g. A,B or A)")
+		aggregate     = flag.Bool("aggregate", true, "enable range aggregation (legacy compatibility flag)")
 		checkOnly     = flag.Bool("check", false, "validate config and exit")
 		showVersion   = flag.Bool("version", false, "print version")
 		adminMode     = flag.Bool("admin", false, "run the local web management server")
@@ -140,8 +140,8 @@ func main() {
 		log.Fatalf("embybond: %v", err)
 	}
 	if *checkOnly {
-		fmt.Printf("config ok: listen=%s origin=%s exits=%d aggregate=%v chunk=%dKiB window=%dMiB\n",
-			cfg.Listen, cfg.OriginURL.Host, len(cfg.Exits), cfg.Aggregate, cfg.ChunkSizeKB, cfg.WindowMB)
+		fmt.Printf("config ok: listen=%s origin=%s mode=%s exits=%d aggregate=%v chunk=%dKiB window=%dMiB\n",
+			cfg.Listen, cfg.OriginURL.Host, cfg.Mode, len(cfg.Exits), cfg.Aggregate, cfg.ChunkSizeKB, cfg.WindowMB)
 		return
 	}
 

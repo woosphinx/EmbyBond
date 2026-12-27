@@ -259,44 +259,61 @@ func Find(nodes []Node, id string) *Node {
 	return nil
 }
 
-type PairPlan struct {
+type PoolPlan struct {
 	Engine     string
-	Nodes      [2]Node
-	SocksPorts [2]int
+	Nodes      []Node
+	SocksPorts []int
 	Config     []byte
 }
 
-// BuildPlan generates a standalone exit configuration for two PassWall nodes.
-// Pairs whose PassWall nodes both use the Xray engine (VLESS Reality and/or
-// VMess) use Xray; any sing-box node (or a mixed pair) uses sing-box, which
-// supports VLESS Reality, VMess, Hysteria2 and TUIC together.
-func BuildPlan(a, b Node, socksA, socksB int) (*PairPlan, error) {
-	if a.ID == "" || b.ID == "" {
-		return nil, fmt.Errorf("请选择两条线路")
+func poolSuffix(i int) string {
+	return string(rune('A' + i))
+}
+
+// BuildPool generates a standalone exit configuration for 1..4 PassWall nodes
+// in user priority order. Xray is used only when every selected node uses the
+// Xray engine; otherwise sing-box handles the whole pool.
+func BuildPool(nodes []Node, ports []int) (*PoolPlan, error) {
+	if len(nodes) < 1 || len(nodes) > 4 {
+		return nil, fmt.Errorf("需要 1 到 4 条线路")
 	}
-	if a.ID == b.ID {
-		return nil, fmt.Errorf("两条线路不能选择同一个节点")
+	if len(ports) != len(nodes) {
+		return nil, fmt.Errorf("内部 SOCKS 端口数量不匹配")
 	}
-	if !a.Supported {
-		return nil, fmt.Errorf("线路 A 节点不可用：%s", a.Reason)
-	}
-	if !b.Supported {
-		return nil, fmt.Errorf("线路 B 节点不可用：%s", b.Reason)
-	}
-	if socksA < 1 || socksA > 65535 || socksB < 1 || socksB > 65535 || socksA == socksB {
-		return nil, fmt.Errorf("内部 SOCKS 端口无效")
+	seenID := map[string]bool{}
+	seenPort := map[int]bool{}
+	allXray := true
+	for i, n := range nodes {
+		if n.ID == "" {
+			return nil, fmt.Errorf("请选择第 %d 条线路", i+1)
+		}
+		if seenID[n.ID] {
+			return nil, fmt.Errorf("线路不能重复选择同一个节点")
+		}
+		seenID[n.ID] = true
+		if !n.Supported {
+			return nil, fmt.Errorf("线路 %s 节点不可用：%s", poolSuffix(i), n.Reason)
+		}
+		p := ports[i]
+		if p < 1 || p > 65535 || seenPort[p] {
+			return nil, fmt.Errorf("内部 SOCKS 端口无效")
+		}
+		seenPort[p] = true
+		if n.Engine != "xray" {
+			allXray = false
+		}
 	}
 	engine := "sing-box"
-	if a.Engine == "xray" && b.Engine == "xray" {
+	if allXray {
 		engine = "xray"
 	}
-	plan := &PairPlan{Engine: engine, Nodes: [2]Node{a, b}, SocksPorts: [2]int{socksA, socksB}}
+	plan := &PoolPlan{Engine: engine, Nodes: append([]Node(nil), nodes...), SocksPorts: append([]int(nil), ports...)}
 	var cfg any
 	var err error
 	if engine == "xray" {
-		cfg, err = buildXray(plan)
+		cfg, err = buildXrayPool(plan)
 	} else {
-		cfg, err = buildSingbox(plan)
+		cfg, err = buildSingboxPool(plan)
 	}
 	if err != nil {
 		return nil, err
@@ -309,15 +326,29 @@ func BuildPlan(a, b Node, socksA, socksB int) (*PairPlan, error) {
 	return plan, nil
 }
 
-func buildXray(plan *PairPlan) (any, error) {
-	outA, err := xrayOutbound(plan.Nodes[0], "out-A")
+type PairPlan struct {
+	Engine     string
+	Nodes      [2]Node
+	SocksPorts [2]int
+	Config     []byte
+}
+
+// BuildPlan preserves the historical two-node API used by existing tests and
+// callers; new code should use BuildPool.
+func BuildPlan(a, b Node, socksA, socksB int) (*PairPlan, error) {
+	pp, err := BuildPool([]Node{a, b}, []int{socksA, socksB})
 	if err != nil {
 		return nil, err
 	}
-	outB, err := xrayOutbound(plan.Nodes[1], "out-B")
-	if err != nil {
-		return nil, err
-	}
+	return &PairPlan{
+		Engine: pp.Engine, Nodes: [2]Node{a, b}, SocksPorts: [2]int{socksA, socksB}, Config: pp.Config,
+	}, nil
+}
+
+func buildXrayPool(plan *PoolPlan) (any, error) {
+	inbounds := make([]any, 0, len(plan.Nodes))
+	outbounds := make([]any, 0, len(plan.Nodes)+1)
+	rules := make([]any, 0, len(plan.Nodes))
 	inbound := func(tag string, port int) map[string]any {
 		return map[string]any{
 			"tag": tag, "listen": "127.0.0.1", "port": port, "protocol": "socks",
@@ -325,22 +356,24 @@ func buildXray(plan *PairPlan) (any, error) {
 			"sniffing": map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true},
 		}
 	}
+	for i, n := range plan.Nodes {
+		suf := poolSuffix(i)
+		out, err := xrayOutbound(n, "out-"+suf)
+		if err != nil {
+			return nil, err
+		}
+		inbounds = append(inbounds, inbound("in-"+suf, plan.SocksPorts[i]))
+		outbounds = append(outbounds, out)
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{"in-" + suf}, "outboundTag": "out-" + suf})
+	}
+	outbounds = append(outbounds, map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{}})
 	return map[string]any{
-		"log": map[string]any{"loglevel": "warning"},
-		"inbounds": []any{
-			inbound("in-A", plan.SocksPorts[0]),
-			inbound("in-B", plan.SocksPorts[1]),
-		},
-		"outbounds": []any{
-			outA, outB,
-			map[string]any{"tag": "direct", "protocol": "freedom", "settings": map[string]any{}},
-		},
+		"log":       map[string]any{"loglevel": "warning"},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
 		"routing": map[string]any{
 			"domainStrategy": "AsIs",
-			"rules": []any{
-				map[string]any{"type": "field", "inboundTag": []string{"in-A"}, "outboundTag": "out-A"},
-				map[string]any{"type": "field", "inboundTag": []string{"in-B"}, "outboundTag": "out-B"},
-			},
+			"rules":          rules,
 		},
 	}, nil
 }
@@ -556,35 +589,32 @@ func singboxOutbound(n Node, tag string) (map[string]any, error) {
 	}
 }
 
-func buildSingbox(plan *PairPlan) (any, error) {
-	outA, err := singboxOutbound(plan.Nodes[0], "out-A")
-	if err != nil {
-		return nil, err
-	}
-	outB, err := singboxOutbound(plan.Nodes[1], "out-B")
-	if err != nil {
-		return nil, err
-	}
+func buildSingboxPool(plan *PoolPlan) (any, error) {
+	inbounds := make([]any, 0, len(plan.Nodes))
+	outbounds := make([]any, 0, len(plan.Nodes)+1)
+	rules := make([]any, 0, len(plan.Nodes))
 	inbound := func(tag string, port int) map[string]any {
 		return map[string]any{
 			"type": "socks", "tag": tag, "listen": "127.0.0.1", "listen_port": port,
 		}
 	}
+	for i, n := range plan.Nodes {
+		suf := poolSuffix(i)
+		out, err := singboxOutbound(n, "out-"+suf)
+		if err != nil {
+			return nil, err
+		}
+		inbounds = append(inbounds, inbound("in-"+suf, plan.SocksPorts[i]))
+		outbounds = append(outbounds, out)
+		rules = append(rules, map[string]any{"inbound": []string{"in-" + suf}, "outbound": "out-" + suf})
+	}
+	outbounds = append(outbounds, map[string]any{"type": "direct", "tag": "direct"})
 	return map[string]any{
-		"log": map[string]any{"level": "warn"},
-		"inbounds": []any{
-			inbound("in-A", plan.SocksPorts[0]),
-			inbound("in-B", plan.SocksPorts[1]),
-		},
-		"outbounds": []any{
-			outA, outB,
-			map[string]any{"type": "direct", "tag": "direct"},
-		},
+		"log":       map[string]any{"level": "warn"},
+		"inbounds":  inbounds,
+		"outbounds": outbounds,
 		"route": map[string]any{
-			"rules": []any{
-				map[string]any{"inbound": []string{"in-A"}, "outbound": "out-A"},
-				map[string]any{"inbound": []string{"in-B"}, "outbound": "out-B"},
-			},
+			"rules": rules,
 			"final": "direct",
 		},
 	}, nil

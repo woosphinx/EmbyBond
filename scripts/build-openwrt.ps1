@@ -5,7 +5,8 @@ param(
     [string]$GoExe = "",
     [string]$OutDir = "dist",
     [ValidateSet("all", "arm64", "amd64", "armv7", "mipsle")]
-    [string]$Arch = "all"
+    [string]$Arch = "all",
+    [string]$ConfigPath = ""
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
@@ -16,7 +17,7 @@ if (-not $GoExe) {
 }
 if (-not $GoExe) { throw "Go toolchain not found; install Go 1.23+ or pass -GoExe" }
 
-$Config = Join-Path $Root "config\openwrt.json"
+if ($ConfigPath) { $Config = $ConfigPath } else { $Config = Join-Path $Root "config\openwrt.json" }
 if (-not (Test-Path $Config)) { $Config = Join-Path $Root "config\openwrt.example.json" }
 if (-not (Test-Path $Config)) { throw "No config/openwrt.json or config/openwrt.example.json found" }
 

@@ -60,6 +60,18 @@ func exitNames(exits []*Exit) []string {
 	return out
 }
 
+func (s *Server) noteTraffic(exitName string, n int64) {
+	if n <= 0 {
+		return
+	}
+	for _, e := range s.exits {
+		if e.Name == exitName {
+			s.traffic.add(e.ID, n)
+			return
+		}
+	}
+}
+
 func (s *Server) getBuf(n int64) *[]byte {
 	v := s.bufPool.Get()
 	if v == nil {
@@ -420,12 +432,16 @@ func (s *Server) probeMetadata(ctx context.Context, m *mapping, clientHdr http.H
 	defer cancel()
 	hdr := externalHeaders(clientHdr, "bytes=0-0")
 	hdr.Del("If-Range")
-	outs := make([]probeOutcome, len(s.exits))
-	// Probe the necessary entity metadata on each exit once. Extra keep-alive
-	// prewarming is intentionally not allowed to block first-byte delivery.
+	srcExits := s.enabledExits()
+	if len(srcExits) == 0 {
+		return nil, nil, errProbeUnavailable
+	}
+	outs := make([]probeOutcome, len(srcExits))
+	// Probe the necessary entity metadata on each enabled exit once. Extra
+	// keep-alive prewarming is intentionally not allowed to block first-byte delivery.
 	warm := 1
 	var wg sync.WaitGroup
-	for i, e := range s.exits {
+	for i, e := range srcExits {
 		for k := 0; k < warm; k++ {
 			wg.Add(1)
 			go func(i int, e *Exit, primary bool) {
@@ -511,6 +527,21 @@ func (s *Server) probeMetadata(ctx context.Context, m *mapping, clientHdr http.H
 		active = []*Exit{base.exit}
 		s.events.add(Event{Kind: "probe", Exit: base.exit.Name, Status: base.status, Error: "base content sample failed; aggregation disabled"})
 	}
+	// A single-exit pool needs no cross-exit entity comparison. For adaptive
+	// one-line operation allow it even when the origin has no strong ETag; the
+	// per-chunk validator checks still require ETag/Last-Modified when present.
+	if len(srcExits) == 1 && !isStrongETag(meta.etag) && s.cfg.EntityValidation != "strict" {
+		meta.sampled = true
+	}
+	if len(srcExits) == 1 && (s.cfg.Mode == "smart" || s.cfg.Mode == "fixed") && !isStrongETag(meta.etag) && s.cfg.EntityValidation == "strict" {
+		meta.sampled = true
+	}
+	if len(active) == 1 {
+		// No cross-exit comparison is needed when only one verified line is
+		// available; accept identity-encoding 206 responses with validator
+		// checks whenever the origin provides them.
+		meta.sampled = true
+	}
 	m.meta = &meta
 	m.active = active
 	verifyMsg := "entity verified"
@@ -538,7 +569,12 @@ func (s *Server) serveMappedMedia(w http.ResponseWriter, r *http.Request, m *map
 
 	// Only a single explicit byte range is aggregated. Everything else is
 	// transparently passed through on one fixed exit.
-	if !s.cfg.Aggregate || len(s.exits) < 2 {
+	enabled := s.enabledExits()
+	minExits := 1
+	if s.cfg.Mode == "" || s.cfg.Mode == "legacy" {
+		minExits = 2
+	}
+	if !s.cfg.Aggregate || len(enabled) < minExits {
 		fallback("aggregation disabled", nil)
 		return
 	}
@@ -551,8 +587,8 @@ func (s *Server) serveMappedMedia(w http.ResponseWriter, r *http.Request, m *map
 		return
 	}
 	meta, active, err := s.probeMetadata(r.Context(), m, r.Header)
-	if err != nil || meta == nil || len(active) < 2 {
-		fallback("metadata probe failed or single exit", active)
+	if err != nil || meta == nil || len(active) < minExits {
+		fallback("metadata probe failed or insufficient verified exits", active)
 		return
 	}
 	rangeStart, rangeEnd, ok := spec.Resolve(meta.total)
@@ -591,7 +627,7 @@ func (s *Server) serveMappedMedia(w http.ResponseWriter, r *http.Request, m *map
 		fallback("max active aggregation sessions reached", active)
 		return
 	}
-	wroteAny, err := s.aggregate(w, r, m, meta, active, sid, started, rangeHdr, rangeStart, rangeEnd)
+	wroteAny, err := s.aggregate(w, r, m, meta, active, m.hint, sid, started, rangeHdr, rangeStart, rangeEnd)
 	if err != nil && !wroteAny {
 		s.events.add(Event{Kind: "media-route", Session: sid, Error: sanitizeErr(err), Msg: "aggregate failed before first byte; passthrough"})
 		s.passThrough(w, r, m, sid, started, "passthrough", rangeHdr, active)
@@ -892,23 +928,13 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 // fetchChunk downloads and validates one chunk, preferring owner and retrying
 // on the other healthy exit when the preferred one fails. Ownership of the
 // returned buffer transfers to the caller via chunkResult.buf.
-func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, active []*Exit, owner *Exit,
+func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, sched *adaptiveScheduler, owner *Exit,
 	idx int64, cStart, cEnd int64, expected int, sess *sessionRun, clientHdr http.Header, sid string) *chunkResult {
 
 	res := &chunkResult{idx: idx, start: cStart, end: cEnd, owner: owner.Name, firstStarted: time.Now()}
 	const maxAttempts = 4
 	hedgeDelay := s.cfg.HedgeDelay()
-	choose := func(attempt int) *Exit {
-		if attempt%2 == 1 {
-			return owner
-		}
-		for _, cand := range active {
-			if cand != owner {
-				return cand
-			}
-		}
-		return owner
-	}
+	current := owner
 	for attempt := 1; attempt <= maxAttempts; {
 		if ctx.Err() != nil {
 			res.err = ctx.Err()
@@ -917,17 +943,20 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, ac
 		var tr *chunkTry
 		var extraFailed, extraDiscarded []*chunkTry
 		tries := 1
-		if attempt == 1 && hedgeDelay > 0 && len(active) >= 2 {
-			tr, extraFailed, extraDiscarded = s.raceFirstAttempt(ctx, m, meta, active, owner, cStart, cEnd, expected, clientHdr, sess, hedgeDelay)
+		activeNow := sched.activeExits()
+		if len(activeNow) == 0 {
+			activeNow = []*Exit{current}
+		}
+		if attempt == 1 && hedgeDelay > 0 && len(activeNow) >= 2 {
+			tr, extraFailed, extraDiscarded = s.raceFirstAttempt(ctx, m, meta, activeNow, current, cStart, cEnd, expected, clientHdr, sess, hedgeDelay)
 			tries += len(extraFailed) + len(extraDiscarded)
 		} else {
-			e := choose(attempt)
 			mb, aerr := s.acquireBuffer(ctx, int64(expected), sess)
 			if aerr != nil {
 				res.err = aerr
 				return res
 			}
-			tr = s.tryChunk(ctx, m, meta, e, cStart, cEnd, expected, clientHdr, mb)
+			tr = s.tryChunk(ctx, m, meta, current, cStart, cEnd, expected, clientHdr, mb)
 		}
 		res.attempts += tries
 		for i, ft := range extraFailed {
@@ -951,6 +980,7 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, ac
 		sess.recordAttempt(tr.e.Name, tr.started, tr.ended, tr.upBytes, tr.ok)
 		tr.e.recordAttempt(tr.upBytes, elapsed, tr.ok)
 		if tr.ok {
+			sched.observe(tr.e, tr.upBytes, tr.ended)
 			res.data = tr.data
 			res.buf = tr.buf
 			tr.buf = nil
@@ -970,8 +1000,10 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, ac
 		tr.buf.release()
 		tr.buf = nil
 		res.permanent = tr.permanent
+		tr.e.noteError(failErr)
 		s.events.add(Event{Kind: "chunk", Session: sid, Exit: tr.e.Name, Status: tr.status, Range: fmt.Sprintf("%d-%d", cStart, cEnd), Attempt: res.attempts, MS: elapsed.Milliseconds(), Error: sanitizeErr(failErr)})
 		if res.permanent {
+			sched.onExitFailure(tr.e, true)
 			res.err = failErr
 			return res
 		}
@@ -981,6 +1013,7 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, ac
 		}
 		sess.addRetry()
 		tr.e.recordRetry()
+		current = sched.selectRetryExit(tr.e, false)
 		select {
 		case <-time.After(time.Duration(res.attempts*100) * time.Millisecond):
 		case <-ctx.Done():
@@ -997,7 +1030,7 @@ func (s *Server) fetchChunk(ctx context.Context, m *mapping, meta *mediaMeta, ac
 // usage is bounded by the configured window instead of growing with the total
 // number of chunks in the video file.
 func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, meta *mediaMeta, active []*Exit,
-	sid string, started time.Time, rangeHdr string, rangeStart, rangeEnd int64) (wroteAny bool, retErr error) {
+	hint MediaHint, sid string, started time.Time, rangeHdr string, rangeStart, rangeEnd int64) (wroteAny bool, retErr error) {
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -1015,9 +1048,6 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 		return false, errors.New("empty range")
 	}
 	maxSlots := int(s.cfg.WindowBytes() / chunkSize)
-	// Never allow more in-flight chunk slots than the global buffer budget can
-	// hold. Otherwise a slow head-of-line chunk can find every buffer pinned by
-	// later chunks waiting behind it in their result slots, which is a deadlock.
 	budgetSlots := int(s.cfg.GlobalBufferBytes() / chunkSize)
 	if budgetSlots < 1 {
 		budgetSlots = 1
@@ -1034,23 +1064,16 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	if int64(maxSlots) > totalChunks {
 		maxSlots = int(totalChunks)
 	}
-	// Match worker count to the fixed slot count (and never exceed the
-	// configured per-exit concurrency). Each worker can always obtain one
-	// buffer because slots <= budget chunks.
-	needWorkers := len(active) * s.cfg.ExitConcurrency
-	workerCount := needWorkers
+	// Worker count is sized for the largest possible active subset of this
+	// verified pool, but the global slot/buffer budget still caps concurrency;
+	// activating more lines never multiplies total memory.
+	workerCount := len(active) * s.cfg.ExitConcurrency
 	if workerCount > maxSlots {
 		workerCount = maxSlots
 	}
 	if workerCount < 1 {
 		workerCount = 1
 	}
-	workerOwners := make([]*Exit, 0, workerCount)
-	for i := 0; i < workerCount; i++ {
-		workerOwners = append(workerOwners, active[i%len(active)])
-	}
-	// Fixed-size ring: only maxSlots result slots exist regardless of whether
-	// the file is 10 MiB or 100 GiB.
 	slotChs := make([]chan *chunkResult, maxSlots)
 	for i := range slotChs {
 		slotChs[i] = make(chan *chunkResult, 1)
@@ -1061,11 +1084,17 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	sess := newSessionRun(sid, "aggregate", compactRange(rangeHdr), started, exitNames(active), chunkSize, true)
 	sess.setMeta(meta.total, totalLen)
 	sess.setTotalChunks(int(totalChunks))
+	sess.onDelivered = s.noteTraffic
 	s.registerSession(sess)
+	sched := newScheduler(s, sess, m, active, hint, remoteIP(r.RemoteAddr))
 	finished := false
+	stopAll := func() {
+		sched.stop()
+	}
 	defer func() {
 		if !finished {
 			cancel()
+			stopAll()
 			sess.finish("aborted")
 			s.finishSession(sess)
 		}
@@ -1074,9 +1103,9 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	var nextIdx atomic.Int64
 	nextIdx.Store(-1)
 	var wg sync.WaitGroup
-	for _, owner := range workerOwners {
+	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
-		go func(owner *Exit) {
+		go func() {
 			defer wg.Done()
 			for {
 				select {
@@ -1095,10 +1124,16 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 					cEnd = rangeEnd
 				}
 				expected := int(cEnd - cStart + 1)
-				res := s.fetchChunk(ctx, m, meta, active, owner, idx, cStart, cEnd, expected, sess, clientHdr, sid)
+				owner, cerr := sched.chooseExit(ctx, expected)
+				if cerr != nil {
+					<-slots
+					return
+				}
+				res := s.fetchChunk(ctx, m, meta, sched, owner, idx, cStart, cEnd, expected, sess, clientHdr, sid)
+				sched.doneExit(owner)
 				slotChs[idx%int64(maxSlots)] <- res
 			}
-		}(owner)
+		}()
 	}
 
 	drainSlots := func() {
@@ -1106,7 +1141,7 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 			for {
 				select {
 				case res := <-ch:
-					if res != nil {
+					if res != nil && res.buf != nil {
 						res.buf.release()
 					}
 				default:
@@ -1119,85 +1154,101 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 
 	headerSent := false
 	var nextWrite int64
+	tick := time.NewTicker(300 * time.Millisecond)
+	defer tick.Stop()
 	for ; nextWrite < totalChunks; nextWrite++ {
-		select {
-		case res := <-slotChs[nextWrite%int64(maxSlots)]:
-			<-slots
-			if res.err != nil {
-				res.buf.release()
+		var res *chunkResult
+		for res == nil {
+			select {
+			case res = <-slotChs[nextWrite%int64(maxSlots)]:
+				<-slots
+			case <-tick.C:
+				sched.evaluate(time.Now())
+			case <-ctx.Done():
 				cancel()
 				wg.Wait()
 				drainSlots()
+				stopAll()
+				st := "error"
+				if r.Context().Err() != nil {
+					st = "client_canceled"
+				}
+				sess.finish(st)
+				finished = true
+				s.finishSession(sess)
 				if !headerSent {
-					sess.finish("error")
-					finished = true
-					s.finishSession(sess)
-					return false, res.err
+					return false, ctx.Err()
 				}
-				sess.finish("aborted")
-				finished = true
-				s.finishSession(sess)
-				s.events.add(Event{Kind: "media-abort", Session: sid, Error: sanitizeErr(res.err), Msg: "response truncated; client must retry"})
-				panic(http.ErrAbortHandler)
+				return true, ctx.Err()
 			}
-			if !headerSent {
-				h := w.Header()
-				if meta.contentType != "" {
-					h.Set("Content-Type", meta.contentType)
-				}
-				if meta.etag != "" {
-					h.Set("ETag", meta.etag)
-				}
-				if meta.lastModified != "" {
-					h.Set("Last-Modified", meta.lastModified)
-				}
-				h.Set("Accept-Ranges", "bytes")
-				h.Set("Content-Range", FormatContentRange(rangeStart, rangeEnd, meta.total))
-				h.Set("Content-Length", strconv.FormatInt(totalLen, 10))
-				w.WriteHeader(http.StatusPartialContent)
-				headerSent = true
-				wroteAny = true
-				sess.setFirstByte(time.Since(started))
+		}
+		if res.err != nil {
+			if res.buf != nil {
+				res.buf.release()
 			}
-			n, werr := w.Write(res.data)
-			if n > 0 {
-				rec := ChunkRecord{
-					Idx: res.idx, Start: res.start, End: res.end, Exit: res.exitName,
-					Attempts: res.attempts,
-					StartMS:  res.firstStarted.Sub(started).Milliseconds(),
-					EndMS:    res.ended.Sub(started).Milliseconds(),
-				}
-				sess.recordDeliveredChunk(res.exitName, int64(n), rec)
-			}
-			res.buf.release()
-			if werr != nil {
-				cancel()
-				wg.Wait()
-				drainSlots()
-				sess.finish("client_canceled")
-				finished = true
-				s.finishSession(sess)
-				return true, werr
-			}
-		case <-ctx.Done():
 			cancel()
 			wg.Wait()
 			drainSlots()
-			st := "error"
-			if r.Context().Err() != nil {
-				st = "client_canceled"
+			stopAll()
+			if !headerSent {
+				sess.finish("error")
+				finished = true
+				s.finishSession(sess)
+				return false, res.err
 			}
-			sess.finish(st)
+			sess.finish("aborted")
 			finished = true
 			s.finishSession(sess)
-			if !headerSent {
-				return false, ctx.Err()
+			s.events.add(Event{Kind: "media-abort", Session: sid, Error: sanitizeErr(res.err), Msg: "response truncated; client must retry"})
+			panic(http.ErrAbortHandler)
+		}
+		if !headerSent {
+			h := w.Header()
+			if meta.contentType != "" {
+				h.Set("Content-Type", meta.contentType)
 			}
-			return true, ctx.Err()
+			if meta.etag != "" {
+				h.Set("ETag", meta.etag)
+			}
+			if meta.lastModified != "" {
+				h.Set("Last-Modified", meta.lastModified)
+			}
+			h.Set("Accept-Ranges", "bytes")
+			h.Set("Content-Range", FormatContentRange(rangeStart, rangeEnd, meta.total))
+			h.Set("Content-Length", strconv.FormatInt(totalLen, 10))
+			w.WriteHeader(http.StatusPartialContent)
+			headerSent = true
+			wroteAny = true
+			sess.setFirstByte(time.Since(started))
+		}
+		sess.setWriterBusy(true)
+		n, werr := w.Write(res.data)
+		sess.setWriterBusy(false)
+		if n > 0 {
+			rec := ChunkRecord{
+				Idx: res.idx, Start: res.start, End: res.end, Exit: res.exitName,
+				Attempts: res.attempts,
+				StartMS:  res.firstStarted.Sub(started).Milliseconds(),
+				EndMS:    res.ended.Sub(started).Milliseconds(),
+			}
+			sess.recordDeliveredChunk(res.exitName, int64(n), rec)
+		}
+		res.buf.release()
+		if werr != nil {
+			cancel()
+			wg.Wait()
+			drainSlots()
+			stopAll()
+			sess.finish("client_canceled")
+			finished = true
+			s.finishSession(sess)
+			return true, werr
 		}
 	}
 	wg.Wait()
 	drainSlots()
+	sched.evaluate(time.Now())
+	stopAll()
 	sess.mu.Lock()
 	sess.deliveredRange = FormatContentRange(rangeStart, rangeEnd, meta.total)
 	sess.mu.Unlock()
@@ -1229,13 +1280,13 @@ func (s *Server) passThrough(w http.ResponseWriter, r *http.Request, m *mapping,
 	ordered := make([]*Exit, 0, len(s.exits))
 	seen := map[*Exit]bool{}
 	for _, e := range preferred {
-		if e != nil && !seen[e] {
+		if e != nil && e.Enabled && !seen[e] {
 			seen[e] = true
 			ordered = append(ordered, e)
 		}
 	}
 	for _, e := range s.exits {
-		if !seen[e] {
+		if e.Enabled && !seen[e] {
 			seen[e] = true
 			ordered = append(ordered, e)
 		}
@@ -1259,6 +1310,7 @@ func (s *Server) passThrough(w http.ResponseWriter, r *http.Request, m *mapping,
 			continue
 		}
 		sess := newSessionRun(sid, "passthrough", compactRange(rangeHdr), started, []string{e.Name}, 0, false)
+		sess.onDelivered = s.noteTraffic
 		if crs, cre, tot, ok := ParseContentRange(resp.Header.Get("Content-Range")); ok && crs >= 0 {
 			sess.setMeta(tot, cre-crs+1)
 			sess.mu.Lock()

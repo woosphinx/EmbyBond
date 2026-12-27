@@ -1,0 +1,234 @@
+package proxy
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+)
+
+// TrafficCounter holds per-stable-node accounting. "Session" is since the
+// EmbyBond process started, Today/Month/Lifetime persist across restarts.
+type TrafficCounter struct {
+	Session  int64  `json:"session"`
+	Today    int64  `json:"today"`
+	Month    int64  `json:"month"`
+	Lifetime int64  `json:"lifetime"`
+	Day      string `json:"day,omitempty"`
+	MonthKey string `json:"month_key,omitempty"`
+}
+
+type TrafficExitSnapshot struct {
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	Session  int64   `json:"session_bytes"`
+	Today    int64   `json:"today_bytes"`
+	Month    int64   `json:"month_bytes"`
+	Lifetime int64   `json:"lifetime_bytes"`
+	Share    float64 `json:"share"` // lifetime share of all nodes
+}
+
+type TrafficSnapshot struct {
+	Since     string                `json:"since"`
+	Exits     []TrafficExitSnapshot `json:"exits"`
+	Total     int64                 `json:"lifetime_total_bytes"`
+	Persisted bool                  `json:"persisted"`
+	Note      string                `json:"reset_note"`
+}
+
+type trafficStore struct {
+	mu       sync.Mutex
+	started  time.Time
+	path     string
+	dirty    bool
+	order    []string
+	counters map[string]*TrafficCounter
+	names    map[string]string
+}
+
+func newTrafficStore(path string) *trafficStore {
+	t := &trafficStore{
+		started: time.Now(), path: path,
+		counters: map[string]*TrafficCounter{}, names: map[string]string{},
+	}
+	t.loadLocked()
+	return t
+}
+
+func dayKey(t time.Time) string   { return t.Format("2006-01-02") }
+func monthKey(t time.Time) string { return t.Format("2006-01") }
+
+func (t *trafficStore) loadLocked() {
+	if t.path == "" {
+		return
+	}
+	b, err := os.ReadFile(t.path)
+	if err != nil {
+		return
+	}
+	var disk struct {
+		Exits map[string]*TrafficCounter `json:"exits"`
+	}
+	if json.Unmarshal(b, &disk) != nil {
+		return
+	}
+	now := time.Now()
+	dk, mk := dayKey(now), monthKey(now)
+	for id, c := range disk.Exits {
+		if c == nil {
+			continue
+		}
+		if c.Day != dk {
+			c.Today = 0
+			c.Day = dk
+		}
+		if c.MonthKey != mk {
+			c.Month = 0
+			c.MonthKey = mk
+		}
+		c.Session = 0
+		t.counters[id] = c
+		t.order = append(t.order, id)
+	}
+}
+
+func (t *trafficStore) register(id, name string) {
+	if id == "" {
+		return
+	}
+	t.mu.Lock()
+	if t.names == nil {
+		t.names = map[string]string{}
+	}
+	t.names[id] = name
+	if _, ok := t.counters[id]; !ok {
+		now := time.Now()
+		t.counters[id] = &TrafficCounter{Day: dayKey(now), MonthKey: monthKey(now)}
+		t.order = append(t.order, id)
+	}
+	t.mu.Unlock()
+}
+
+func (t *trafficStore) add(id string, n int64) {
+	if n <= 0 || id == "" {
+		return
+	}
+	now := time.Now()
+	dk, mk := dayKey(now), monthKey(now)
+	t.mu.Lock()
+	c := t.counters[id]
+	if c == nil {
+		c = &TrafficCounter{Day: dk, MonthKey: mk}
+		t.counters[id] = c
+		t.order = append(t.order, id)
+	}
+	if c.Day != dk {
+		c.Today = 0
+		c.Day = dk
+	}
+	if c.MonthKey != mk {
+		c.Month = 0
+		c.MonthKey = mk
+	}
+	c.Session += n
+	c.Today += n
+	c.Month += n
+	c.Lifetime += n
+	t.dirty = true
+	t.mu.Unlock()
+}
+
+func (t *trafficStore) reset(nodeID, scope string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	targets := t.order
+	if nodeID != "" && nodeID != "*" {
+		targets = []string{nodeID}
+	}
+	for _, id := range targets {
+		c := t.counters[id]
+		if c == nil {
+			continue
+		}
+		switch scope {
+		case "session":
+			c.Session = 0
+		case "today":
+			c.Today = 0
+		case "month":
+			c.Month = 0
+		case "lifetime":
+			c.Lifetime = 0
+		case "all":
+			c.Session, c.Today, c.Month, c.Lifetime = 0, 0, 0, 0
+		}
+	}
+	t.dirty = true
+}
+
+func (t *trafficStore) snapshot() TrafficSnapshot {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	now := time.Now()
+	dk, mk := dayKey(now), monthKey(now)
+	var total int64
+	rows := make([]TrafficExitSnapshot, 0, len(t.order))
+	for _, id := range t.order {
+		c := t.counters[id]
+		if c == nil {
+			continue
+		}
+		if c.Day != dk {
+			c.Today = 0
+			c.Day = dk
+		}
+		if c.MonthKey != mk {
+			c.Month = 0
+			c.MonthKey = mk
+		}
+		total += c.Lifetime
+		rows = append(rows, TrafficExitSnapshot{ID: id, Name: t.names[id], Session: c.Session, Today: c.Today, Month: c.Month, Lifetime: c.Lifetime})
+	}
+	for i := range rows {
+		if total > 0 {
+			rows[i].Share = float64(rows[i].Lifetime) / float64(total)
+		}
+	}
+	return TrafficSnapshot{
+		Since: t.started.UTC().Format(time.RFC3339), Exits: rows, Total: total,
+		Persisted: t.path != "", Note: "session=since process start; today/month/lifetime persist; reset is independent per node",
+	}
+}
+
+func (t *trafficStore) flush(force bool) error {
+	t.mu.Lock()
+	if t.path == "" || (!t.dirty && !force) {
+		t.mu.Unlock()
+		return nil
+	}
+	body := struct {
+		Version int                        `json:"version"`
+		SavedAt string                     `json:"saved_at"`
+		Exits   map[string]*TrafficCounter `json:"exits"`
+	}{Version: 1, SavedAt: time.Now().UTC().Format(time.RFC3339), Exits: map[string]*TrafficCounter{}}
+	for id, c := range t.counters {
+		cp := *c
+		cp.Session = 0 // session counters are intentionally process-local
+		// Never write credentials or names; key is stable credential-free node ID.
+		body.Exits[id] = &cp
+	}
+	b, _ := json.MarshalIndent(&body, "", "  ")
+	b = append(b, '\n')
+	t.dirty = false
+	t.mu.Unlock()
+	dir := filepath.Dir(t.path)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return err
+	}
+	tmp := t.path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, t.path)
+}

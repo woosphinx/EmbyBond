@@ -194,14 +194,23 @@ type Admin struct {
 	loginFails map[string]*loginFailState
 }
 
+type exitMetaEntry struct {
+	NodeID string `json:"node_id"`
+	Name   string `json:"name,omitempty"`
+	Socks  string `json:"socks"`
+}
+
 type exitMeta struct {
 	Engine string `json:"engine"`
+	// Legacy two-exit fields are still written for backward compatibility.
 	NodeA  string `json:"node_a"`
 	NodeB  string `json:"node_b"`
 	NameA  string `json:"name_a,omitempty"`
 	NameB  string `json:"name_b,omitempty"`
 	SocksA string `json:"socks_a"`
 	SocksB string `json:"socks_b"`
+	// Exits is the ordered 1..4 priority pool (index 0 = P1).
+	Exits []exitMetaEntry `json:"exits,omitempty"`
 }
 
 func (a *Admin) readMeta() exitMeta {
@@ -222,6 +231,14 @@ func (a *Admin) readMeta() exitMeta {
 	}
 	if m.SocksB == "" {
 		m.SocksB = "127.0.0.1:10902"
+	}
+	if len(m.Exits) == 0 && (m.NodeA != "" || m.NodeB != "") {
+		if m.NodeA != "" {
+			m.Exits = append(m.Exits, exitMetaEntry{NodeID: m.NodeA, Name: m.NameA, Socks: m.SocksA})
+		}
+		if m.NodeB != "" {
+			m.Exits = append(m.Exits, exitMetaEntry{NodeID: m.NodeB, Name: m.NameB, Socks: m.SocksB})
+		}
 	}
 	return m
 }
@@ -245,8 +262,26 @@ type ProxyState struct {
 	MediaHosts []string `json:"media_hosts"`
 	Aggregate  bool     `json:"aggregate"`
 	// EntityValidation is "strict" (default; needs strong ETag) or "sampled".
-	EntityValidation string `json:"entity_validation"`
-	EmbyURL          string `json:"emby_url"`
+	EntityValidation    string  `json:"entity_validation"`
+	EmbyURL             string  `json:"emby_url"`
+	Mode                string  `json:"mode"`
+	TargetMode          string  `json:"target_mode"`
+	SafetyFactor        float64 `json:"safety_factor"`
+	MaxTargetMbps       float64 `json:"max_target_mbps"`
+	FallbackBitrateMbps float64 `json:"fallback_bitrate_mbps"`
+	FixedTargetMbps     float64 `json:"fixed_target_mbps"`
+	StartWindowMS       int     `json:"start_window_ms"`
+	UpgradeWaitMS       int     `json:"upgrade_wait_ms"`
+	RecoveryObserveMS   int     `json:"recovery_observe_ms"`
+	CooldownMS          int     `json:"cooldown_ms"`
+}
+
+type ExitSlotState struct {
+	Priority int    `json:"priority"`
+	NodeID   string `json:"node_id"`
+	Name     string `json:"name"`
+	Socks    string `json:"socks"`
+	Enabled  bool   `json:"enabled"`
 }
 
 type ExitsState struct {
@@ -256,6 +291,8 @@ type ExitsState struct {
 	NameA  string   `json:"name_a"`
 	NameB  string   `json:"name_b"`
 	Socks  []string `json:"socks"`
+	// Exits is the complete ordered pool including disabled slots.
+	Exits []ExitSlotState `json:"exits"`
 }
 
 type ServiceState struct {
@@ -264,29 +301,78 @@ type ServiceState struct {
 	Admin bool `json:"admin"`
 }
 
+type AdminAdaptiveExit struct {
+	Name          string  `json:"name"`
+	ID            string  `json:"id,omitempty"`
+	Priority      int     `json:"priority"`
+	Active        bool    `json:"active"`
+	State         string  `json:"state"`
+	InFlight      int     `json:"in_flight"`
+	GateMbps      float64 `json:"gate_mbps,omitempty"`
+	EffectiveMbps float64 `json:"effective_mbps"`
+	Reason        string  `json:"reason,omitempty"`
+}
+
+type AdminAdaptive struct {
+	Mode                 string              `json:"mode"`
+	TargetMbps           float64             `json:"target_mbps"`
+	TargetSource         string              `json:"target_source"`
+	BitrateMbps          float64             `json:"bitrate_mbps,omitempty"`
+	BitrateSource        string              `json:"bitrate_source"`
+	MediaSourceKind      string              `json:"media_source_kind,omitempty"`
+	EffectiveMbps        float64             `json:"effective_mbps"`
+	DeliveredMbps        float64             `json:"delivered_mbps"`
+	DemandState          string              `json:"demand_state"`
+	TargetMet            bool                `json:"target_met"`
+	Backpressure         bool                `json:"backpressure"`
+	LocalResourceLimited bool                `json:"local_resource_limited"`
+	Reason               string              `json:"reason"`
+	Exits                []AdminAdaptiveExit `json:"exits"`
+}
+
+type TrafficExitRow struct {
+	ID       string  `json:"id"`
+	Name     string  `json:"name"`
+	Session  int64   `json:"session_bytes"`
+	Today    int64   `json:"today_bytes"`
+	Month    int64   `json:"month_bytes"`
+	Lifetime int64   `json:"lifetime_bytes"`
+	Share    float64 `json:"share"`
+}
+
+type TrafficState struct {
+	Since string           `json:"since"`
+	Total int64            `json:"lifetime_total_bytes"`
+	Exits []TrafficExitRow `json:"exits"`
+	Note  string           `json:"note,omitempty"`
+}
+
 type LatestSession struct {
-	Mode                string  `json:"mode"`
-	Status              string  `json:"status"`
-	DeliveredMbps       float64 `json:"delivered_mbps"`
-	DeliveredBytes      int64   `json:"delivered_bytes"`
-	ChunksOK            int     `json:"chunks_ok"`
-	ChunksFailed        int     `json:"chunks_failed"`
-	Retries             int     `json:"retries"`
-	OverlapMS           int64   `json:"overlap_ms"`
-	OverlapRatio        float64 `json:"overlap_ratio"`
-	ExitABytes          int64   `json:"exit_a_bytes"`
-	ExitBBytes          int64   `json:"exit_b_bytes"`
-	ExitAUpstream       int64   `json:"exit_a_upstream_bytes"`
-	ExitBUpstream       int64   `json:"exit_b_upstream_bytes"`
-	UpstreamBytes       int64   `json:"upstream_bytes"`
-	RedundantBytes      int64   `json:"redundant_bytes"`
-	HedgeBytes          int64   `json:"hedge_bytes"`
-	ErrorBytes          int64   `json:"error_bytes"`
-	ConfiguredAggregate bool    `json:"configured_aggregate"`
-	ActualAggregate     bool    `json:"actual_aggregate"`
-	DualExitDelivered   bool    `json:"dual_exit_delivered"`
-	ParallelDelivered   bool    `json:"parallel_delivered"`
-	TTFBMS              int64   `json:"ttfb_ms"`
+	Mode                string           `json:"mode"`
+	Status              string           `json:"status"`
+	DeliveredMbps       float64          `json:"delivered_mbps"`
+	DeliveredBytes      int64            `json:"delivered_bytes"`
+	ChunksOK            int              `json:"chunks_ok"`
+	ChunksFailed        int              `json:"chunks_failed"`
+	Retries             int              `json:"retries"`
+	OverlapMS           int64            `json:"overlap_ms"`
+	OverlapRatio        float64          `json:"overlap_ratio"`
+	ExitABytes          int64            `json:"exit_a_bytes"`
+	ExitBBytes          int64            `json:"exit_b_bytes"`
+	ExitAUpstream       int64            `json:"exit_a_upstream_bytes"`
+	ExitBUpstream       int64            `json:"exit_b_upstream_bytes"`
+	UpstreamBytes       int64            `json:"upstream_bytes"`
+	RedundantBytes      int64            `json:"redundant_bytes"`
+	HedgeBytes          int64            `json:"hedge_bytes"`
+	ErrorBytes          int64            `json:"error_bytes"`
+	ConfiguredAggregate bool             `json:"configured_aggregate"`
+	ActualAggregate     bool             `json:"actual_aggregate"`
+	DualExitDelivered   bool             `json:"dual_exit_delivered"`
+	ParallelDelivered   bool             `json:"parallel_delivered"`
+	TTFBMS              int64            `json:"ttfb_ms"`
+	Active              bool             `json:"active,omitempty"`
+	Adaptive            *AdminAdaptive   `json:"adaptive,omitempty"`
+	ExitDelivered       map[string]int64 `json:"exit_delivered_bytes,omitempty"`
 }
 
 type State struct {
@@ -302,6 +388,7 @@ type State struct {
 	SuggestedPort int            `json:"suggested_port"`
 	Services      ServiceState   `json:"services"`
 	LatestSession *LatestSession `json:"latest_session,omitempty"`
+	Traffic       TrafficState   `json:"traffic"`
 	Errors        []string       `json:"errors,omitempty"`
 }
 
@@ -322,47 +409,91 @@ func (a *Admin) State() State {
 		LANIP: a.d.LANIP, AdminListen: a.d.AdminListen,
 		AdminURL: "http://" + a.d.AdminListen,
 		Nodes:    []NodeView{},
+		Traffic:  TrafficState{Exits: []TrafficExitRow{}},
 	}
-	cfg, err := config.Load(a.d.ConfigPath)
-	if err != nil {
-		st.Errors = append(st.Errors, "读取代理配置失败："+err.Error())
-	} else {
+	cfg, cfgErr := config.Load(a.d.ConfigPath)
+	if cfgErr != nil {
+		st.Errors = append(st.Errors, "读取代理配置失败："+cfgErr.Error())
+	}
+	if cfg != nil {
 		host, port := splitListen(cfg.Listen, a.d.LANIP)
 		originPath := ""
 		if cfg.OriginURL != nil {
 			originPath = cfg.OriginURL.Path
 		}
+		mode := cfg.Mode
+		if mode == "" {
+			mode = "legacy"
+		}
 		st.Proxy = ProxyState{
 			Listen: cfg.Listen, Host: host, Port: port,
 			Origin: cfg.Origin, Path: originPath, MediaHosts: append([]string{}, cfg.MediaHosts...),
-			Aggregate:        cfg.Aggregate,
-			EntityValidation: cfg.EntityValidation,
-			EmbyURL:          fmt.Sprintf("http://%s:%d", a.d.LANIP, port),
-		}
-		if len(cfg.Exits) >= 2 {
-			st.Exits.Socks = []string{cfg.Exits[0].Socks, cfg.Exits[1].Socks}
+			Aggregate:           cfg.Aggregate,
+			EntityValidation:    cfg.EntityValidation,
+			EmbyURL:             fmt.Sprintf("http://%s:%d", a.d.LANIP, port),
+			Mode:                mode,
+			TargetMode:          cfg.TargetMode,
+			SafetyFactor:        cfg.SafetyFactor,
+			MaxTargetMbps:       cfg.MaxTargetMbps,
+			FallbackBitrateMbps: cfg.FallbackBitrateMbps,
+			FixedTargetMbps:     cfg.FixedTargetMbps,
+			StartWindowMS:       cfg.StartWindowMS,
+			UpgradeWaitMS:       cfg.UpgradeWaitMS,
+			RecoveryObserveMS:   cfg.RecoveryObserveMS,
+			CooldownMS:          cfg.CooldownMS,
 		}
 	}
 	meta := a.readMeta()
 	st.Exits.Engine = meta.Engine
-	st.Exits.NodeA = meta.NodeA
-	st.Exits.NodeB = meta.NodeB
-	st.Exits.NameA = meta.NameA
-	st.Exits.NameB = meta.NameB
+	st.Exits.Exits = []ExitSlotState{}
+	if cfg != nil && len(cfg.Exits) > 0 {
+		for i, ex := range cfg.Exits {
+			name := ex.Name
+			nodeID := ex.ID
+			if i < len(meta.Exits) {
+				if nodeID == "" {
+					nodeID = meta.Exits[i].NodeID
+				}
+				if meta.Exits[i].Name != "" {
+					name = meta.Exits[i].Name
+				}
+				if nodeID == meta.Exits[i].NodeID && meta.Exits[i].Name != "" {
+					name = meta.Exits[i].Name
+				}
+			}
+			slot := ExitSlotState{Priority: i + 1, NodeID: nodeID, Name: name, Socks: ex.Socks, Enabled: !ex.Disabled}
+			st.Exits.Exits = append(st.Exits.Exits, slot)
+			if slot.Enabled {
+				st.Exits.Socks = append(st.Exits.Socks, ex.Socks)
+			}
+		}
+	} else {
+		// Legacy meta without a readable config: expose the two stored exits.
+		for i, me := range meta.Exits {
+			st.Exits.Exits = append(st.Exits.Exits, ExitSlotState{Priority: i + 1, NodeID: me.NodeID, Name: me.Name, Socks: me.Socks, Enabled: true})
+			st.Exits.Socks = append(st.Exits.Socks, me.Socks)
+		}
+	}
+	if len(st.Exits.Exits) > 0 {
+		st.Exits.NodeA, st.Exits.NameA = st.Exits.Exits[0].NodeID, st.Exits.Exits[0].Name
+	}
+	if len(st.Exits.Exits) > 1 {
+		st.Exits.NodeB, st.Exits.NameB = st.Exits.Exits[1].NodeID, st.Exits.Exits[1].Name
+	}
 	if len(st.Exits.Socks) == 0 {
-		st.Exits.Socks = []string{meta.SocksA, meta.SocksB}
+		for _, se := range st.Exits.Exits {
+			if se.Enabled {
+				st.Exits.Socks = append(st.Exits.Socks, se.Socks)
+			}
+		}
 	}
 
 	if nodes, err := a.nodes(); err != nil {
 		st.Errors = append(st.Errors, err.Error())
 	} else {
+		nameByID := map[string]string{}
 		for _, n := range nodes {
-			if n.ID == meta.NodeA && n.Name != "" {
-				st.Exits.NameA = n.Name
-			}
-			if n.ID == meta.NodeB && n.Name != "" {
-				st.Exits.NameB = n.Name
-			}
+			nameByID[n.ID] = n.Name
 			if !n.Supported {
 				st.Unsupported++
 				continue
@@ -371,6 +502,17 @@ func (a *Admin) State() State {
 				ID: n.ID, Name: n.Name, Family: n.Family, Protocol: n.Protocol,
 				Engine: n.Engine, Supported: true,
 			})
+		}
+		for i := range st.Exits.Exits {
+			if nm := nameByID[st.Exits.Exits[i].NodeID]; nm != "" {
+				st.Exits.Exits[i].Name = nm
+			}
+		}
+		if len(st.Exits.Exits) > 0 {
+			st.Exits.NameA = st.Exits.Exits[0].Name
+		}
+		if len(st.Exits.Exits) > 1 {
+			st.Exits.NameB = st.Exits.Exits[1].Name
 		}
 		sort.SliceStable(st.Nodes, func(i, j int) bool {
 			if st.Nodes[i].Family != st.Nodes[j].Family {
@@ -383,10 +525,45 @@ func (a *Admin) State() State {
 	if st.Proxy.Port > 0 {
 		st.Services.Proxy = portReachable(hostDial(st.Proxy.Host), st.Proxy.Port)
 	}
-	st.Services.Exits = portReachable("127.0.0.1", 10901) && portReachable("127.0.0.1", 10902)
+	// Exits service is healthy when every enabled slot's dedicated listener is up.
+	enabledSlots := 0
+	allUp := true
+	for _, se := range st.Exits.Exits {
+		if !se.Enabled {
+			continue
+		}
+		enabledSlots++
+		_, portStr, err := net.SplitHostPort(se.Socks)
+		if err != nil {
+			allUp = false
+			continue
+		}
+		p, _ := strconv.Atoi(portStr)
+		if p <= 0 || !portReachable("127.0.0.1", p) {
+			allUp = false
+		}
+	}
+	st.Services.Exits = enabledSlots > 0 && allUp
 	st.Services.Admin = true
 	if st.Proxy.Port > 0 {
-		st.LatestSession = a.fetchLatestSession(st.Proxy.Host, st.Proxy.Port)
+		st.LatestSession, st.Traffic = a.fetchStatus(st.Proxy.Host, st.Proxy.Port)
+	}
+	// Proxy counters are keyed by stable NodeID only; fill display names from
+	// the configured exit slots (including disabled slots after restart).
+	nameByID := map[string]string{}
+	for _, slot := range st.Exits.Exits {
+		if slot.NodeID != "" && slot.Name != "" {
+			nameByID[slot.NodeID] = slot.Name
+		}
+	}
+	for i := range st.Traffic.Exits {
+		if st.Traffic.Exits[i].Name == "" {
+			if n, ok := nameByID[st.Traffic.Exits[i].ID]; ok {
+				st.Traffic.Exits[i].Name = n
+			} else if st.Traffic.Exits[i].ID == "" {
+				st.Traffic.Exits[i].Name = "未知节点"
+			}
+		}
 	}
 	return st
 }
@@ -480,69 +657,143 @@ func (a *Admin) checkPort(port int, current int) (bool, string) {
 	return true, "端口可用"
 }
 
-func (a *Admin) fetchLatestSession(host string, port int) *LatestSession {
+type statusSessionRaw struct {
+	ID                  string         `json:"id"`
+	Mode                string         `json:"mode"`
+	Status              string         `json:"status"`
+	Active              bool           `json:"active"`
+	DeliveredMbps       float64        `json:"delivered_mbps"`
+	DeliveredBytes      int64          `json:"delivered_bytes"`
+	ChunksOK            int            `json:"chunks_ok"`
+	ChunksFailed        int            `json:"chunks_failed"`
+	Retries             int            `json:"retries"`
+	OverlapMS           int64          `json:"overlap_ms"`
+	OverlapRatio        float64        `json:"overlap_ratio"`
+	UpstreamBytes       int64          `json:"upstream_bytes"`
+	RedundantBytes      int64          `json:"redundant_bytes"`
+	HedgeBytes          int64          `json:"hedge_bytes"`
+	ErrorBytes          int64          `json:"error_bytes"`
+	ConfiguredAggregate bool           `json:"configured_aggregate"`
+	ActualAggregate     bool           `json:"actual_aggregate"`
+	DualExitDelivered   bool           `json:"dual_exit_delivered"`
+	ParallelDelivered   bool           `json:"parallel_delivered"`
+	TTFBMS              int64          `json:"ttfb_ms"`
+	Adaptive            *AdminAdaptive `json:"adaptive"`
+	Exits               map[string]struct {
+		DeliveredBytes int64 `json:"delivered_bytes"`
+		UpstreamBytes  int64 `json:"upstream_bytes"`
+	} `json:"exits"`
+}
+
+func (a *Admin) fetchStatus(host string, port int) (*LatestSession, TrafficState) {
+	traffic := TrafficState{Exits: []TrafficExitRow{}}
 	u := fmt.Sprintf("http://%s:%d/__embybond/status", hostDial(host), port)
 	c := &http.Client{Timeout: 900 * time.Millisecond}
 	resp, err := c.Get(u)
 	if err != nil {
-		return nil
+		return nil, traffic
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
-		return nil
+		return nil, traffic
 	}
 	b, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return nil
+		return nil, traffic
 	}
 	var raw struct {
-		RecentSessions []struct {
-			Mode                string  `json:"mode"`
-			Status              string  `json:"status"`
-			DeliveredMbps       float64 `json:"delivered_mbps"`
-			DeliveredBytes      int64   `json:"delivered_bytes"`
-			ChunksOK            int     `json:"chunks_ok"`
-			ChunksFailed        int     `json:"chunks_failed"`
-			Retries             int     `json:"retries"`
-			OverlapMS           int64   `json:"overlap_ms"`
-			OverlapRatio        float64 `json:"overlap_ratio"`
-			UpstreamBytes       int64   `json:"upstream_bytes"`
-			RedundantBytes      int64   `json:"redundant_bytes"`
-			HedgeBytes          int64   `json:"hedge_bytes"`
-			ErrorBytes          int64   `json:"error_bytes"`
-			ConfiguredAggregate bool    `json:"configured_aggregate"`
-			ActualAggregate     bool    `json:"actual_aggregate"`
-			DualExitDelivered   bool    `json:"dual_exit_delivered"`
-			ParallelDelivered   bool    `json:"parallel_delivered"`
-			TTFBMS              int64   `json:"ttfb_ms"`
-			Exits               map[string]struct {
-				DeliveredBytes int64 `json:"delivered_bytes"`
-				UpstreamBytes  int64 `json:"upstream_bytes"`
-			} `json:"exits"`
-		} `json:"recent_sessions"`
+		ActiveSessions []statusSessionRaw `json:"active_sessions"`
+		RecentSessions []statusSessionRaw `json:"recent_sessions"`
+		Traffic        struct {
+			Since string           `json:"since"`
+			Total int64            `json:"lifetime_total_bytes"`
+			Note  string           `json:"reset_note"`
+			Exits []TrafficExitRow `json:"exits"`
+		} `json:"traffic"`
 	}
-	if json.Unmarshal(b, &raw) != nil || len(raw.RecentSessions) == 0 {
-		return nil
+	if json.Unmarshal(b, &raw) != nil {
+		return nil, traffic
 	}
-	last := raw.RecentSessions[len(raw.RecentSessions)-1]
+	if raw.Traffic.Exits != nil {
+		traffic.Exits = raw.Traffic.Exits
+	}
+	traffic.Since = raw.Traffic.Since
+	traffic.Total = raw.Traffic.Total
+	traffic.Note = raw.Traffic.Note
+	var last *statusSessionRaw
+	if len(raw.ActiveSessions) > 0 {
+		last = &raw.ActiveSessions[len(raw.ActiveSessions)-1]
+	} else if len(raw.RecentSessions) > 0 {
+		last = &raw.RecentSessions[len(raw.RecentSessions)-1]
+	}
+	if last == nil {
+		return nil, traffic
+	}
 	ls := &LatestSession{
-		Mode: last.Mode, Status: last.Status, DeliveredMbps: last.DeliveredMbps,
-		DeliveredBytes: last.DeliveredBytes, ChunksOK: last.ChunksOK,
-		ChunksFailed: last.ChunksFailed, Retries: last.Retries, OverlapMS: last.OverlapMS,
-		OverlapRatio: last.OverlapRatio, UpstreamBytes: last.UpstreamBytes,
-		RedundantBytes: last.RedundantBytes, HedgeBytes: last.HedgeBytes, ErrorBytes: last.ErrorBytes,
+		Mode: last.Mode, Status: last.Status, Active: last.Active,
+		DeliveredMbps: last.DeliveredMbps, DeliveredBytes: last.DeliveredBytes,
+		ChunksOK: last.ChunksOK, ChunksFailed: last.ChunksFailed, Retries: last.Retries,
+		OverlapMS: last.OverlapMS, OverlapRatio: last.OverlapRatio,
+		UpstreamBytes: last.UpstreamBytes, RedundantBytes: last.RedundantBytes,
+		HedgeBytes: last.HedgeBytes, ErrorBytes: last.ErrorBytes,
 		ConfiguredAggregate: last.ConfiguredAggregate, ActualAggregate: last.ActualAggregate,
-		DualExitDelivered: last.DualExitDelivered, ParallelDelivered: last.ParallelDelivered, TTFBMS: last.TTFBMS,
+		DualExitDelivered: last.DualExitDelivered, ParallelDelivered: last.ParallelDelivered,
+		TTFBMS: last.TTFBMS, Adaptive: last.Adaptive, ExitDelivered: map[string]int64{},
 	}
-	if v, ok := last.Exits["A"]; ok {
-		ls.ExitABytes = v.DeliveredBytes
-		ls.ExitAUpstream = v.UpstreamBytes
+	for name, v := range last.Exits {
+		ls.ExitDelivered[name] = v.DeliveredBytes
+		if name == "A" {
+			ls.ExitABytes, ls.ExitAUpstream = v.DeliveredBytes, v.UpstreamBytes
+		}
+		if name == "B" {
+			ls.ExitBBytes, ls.ExitBUpstream = v.DeliveredBytes, v.UpstreamBytes
+		}
 	}
-	if v, ok := last.Exits["B"]; ok {
-		ls.ExitBBytes = v.DeliveredBytes
-		ls.ExitBUpstream = v.UpstreamBytes
+	return ls, traffic
+}
+
+// ResetTraffic forwards a reset request to the local-only proxy stats endpoint.
+func (a *Admin) ResetTraffic(node, scope string) (TrafficState, error) {
+	cfg, err := config.Load(a.d.ConfigPath)
+	if err != nil {
+		return TrafficState{Exits: []TrafficExitRow{}}, err
 	}
-	return ls
+	host, port := splitListen(cfg.Listen, a.d.LANIP)
+	if port <= 0 {
+		return TrafficState{Exits: []TrafficExitRow{}}, fmt.Errorf("代理监听端口无效")
+	}
+	if scope == "" {
+		scope = "session"
+	}
+	if node == "" {
+		node = "*"
+	}
+	body, _ := json.Marshal(map[string]string{"node": node, "scope": scope})
+	u := fmt.Sprintf("http://%s:%d/__embybond/stats/reset", hostDial(host), port)
+	req, err := http.NewRequest(http.MethodPost, u, strings.NewReader(string(body)))
+	if err != nil {
+		return TrafficState{Exits: []TrafficExitRow{}}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c := &http.Client{Timeout: 1500 * time.Millisecond}
+	resp, err := c.Do(req)
+	if err != nil {
+		return TrafficState{Exits: []TrafficExitRow{}}, fmt.Errorf("代理统计服务不可达，请确认 EmbyBond 正在运行")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return TrafficState{Exits: []TrafficExitRow{}}, fmt.Errorf("统计重置失败（HTTP %d）", resp.StatusCode)
+	}
+	var ts struct {
+		Since string           `json:"since"`
+		Total int64            `json:"lifetime_total_bytes"`
+		Note  string           `json:"reset_note"`
+		Exits []TrafficExitRow `json:"exits"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&ts) != nil {
+		return TrafficState{Exits: []TrafficExitRow{}}, fmt.Errorf("统计响应格式异常")
+	}
+	return TrafficState{Since: ts.Since, Total: ts.Total, Note: ts.Note, Exits: ts.Exits}, nil
 }
 
 // normalizeOrigin accepts a host/port/path separator form and returns an https origin.

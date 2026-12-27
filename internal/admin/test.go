@@ -18,21 +18,23 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"embybond/internal/passwall"
 )
 
 type TestRequest struct {
-	NodeA            string `json:"node_a"`
-	NodeB            string `json:"node_b"`
-	ServerHost       string `json:"server_host"`
-	ServerPort       int    `json:"server_port"`
-	ServerPath       string `json:"server_path"`
-	Origin           string `json:"origin"`
-	EntityValidation string `json:"entity_validation,omitempty"`
-	Username         string `json:"username"`
-	Password         string `json:"password"`
+	NodeA            string       `json:"node_a"`
+	NodeB            string       `json:"node_b"`
+	Exits            []ExitChoice `json:"exits,omitempty"`
+	ServerHost       string       `json:"server_host"`
+	ServerPort       int          `json:"server_port"`
+	ServerPath       string       `json:"server_path"`
+	Origin           string       `json:"origin"`
+	EntityValidation string       `json:"entity_validation,omitempty"`
+	Username         string       `json:"username"`
+	Password         string       `json:"password"`
 }
 
 type TestStep struct {
@@ -244,7 +246,7 @@ func (p *exitPairProcess) stop() {
 	}
 }
 
-func (a *Admin) startTempExits(plan *passwall.PairPlan) (*exitPairProcess, error) {
+func (a *Admin) startTempExits(plan *passwall.PoolPlan) (*exitPairProcess, error) {
 	dir, err := os.MkdirTemp(a.d.TempDir, "embybond-test-*")
 	if err != nil {
 		return nil, err
@@ -276,7 +278,14 @@ func (a *Admin) startTempExits(plan *passwall.PairPlan) (*exitPairProcess, error
 
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		if portReachable("127.0.0.1", plan.SocksPorts[0]) && portReachable("127.0.0.1", plan.SocksPorts[1]) {
+		allUp := len(plan.SocksPorts) > 0
+		for _, p := range plan.SocksPorts {
+			if !portReachable("127.0.0.1", p) {
+				allUp = false
+				break
+			}
+		}
+		if allUp {
 			return p, nil
 		}
 		select {
@@ -287,7 +296,7 @@ func (a *Admin) startTempExits(plan *passwall.PairPlan) (*exitPairProcess, error
 			if msg == "" {
 				msg = "进程提前退出"
 			}
-			return nil, fmt.Errorf("临时线路进程启动失败：%s", stripSecrets(msg, *plan))
+			return nil, fmt.Errorf("临时线路进程启动失败：%s", stripSecrets(msg, *plan)) // compile-time checked below
 		default:
 		}
 		time.Sleep(120 * time.Millisecond)
@@ -312,8 +321,19 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 func (b *limitedBuffer) String() string { return b.buf.String() }
 
-func stripSecrets(s string, plan passwall.PairPlan) string {
-	for _, n := range plan.Nodes {
+func stripSecrets(s string, plan any) string {
+	var nodes []passwall.Node
+	switch p := plan.(type) {
+	case passwall.PoolPlan:
+		nodes = p.Nodes
+	case *passwall.PoolPlan:
+		nodes = p.Nodes
+	case passwall.PairPlan:
+		nodes = p.Nodes[:]
+	case *passwall.PairPlan:
+		nodes = p.Nodes[:]
+	}
+	for _, n := range nodes {
 		for _, secret := range []string{n.Password, n.UUID, n.PublicKey, n.ShortID, n.Address} {
 			if secret != "" {
 				s = strings.ReplaceAll(s, secret, "<redacted>")
@@ -365,19 +385,66 @@ func (a *Admin) testLocked(req TestRequest) TestResult {
 		addStep("config", "读取 PassWall 节点", false, err.Error())
 		return fail(err)
 	}
-	na := passwall.Find(nodes, req.NodeA)
-	nb := passwall.Find(nodes, req.NodeB)
-	if na == nil || nb == nil {
-		err := fmt.Errorf("选择的 PassWall 节点不存在，请刷新页面")
+	choices := req.Exits
+	if len(choices) == 0 {
+		if req.NodeA != "" {
+			choices = append(choices, ExitChoice{NodeID: req.NodeA})
+		}
+		if req.NodeB != "" {
+			choices = append(choices, ExitChoice{NodeID: req.NodeB})
+		}
+	}
+	var selected []passwall.Node
+	var labels []string
+	seen := map[string]bool{}
+	for _, ch := range choices {
+		if ch.Enabled != nil && !*ch.Enabled {
+			continue
+		}
+		n := passwall.Find(nodes, strings.TrimSpace(ch.NodeID))
+		if n == nil {
+			err := fmt.Errorf("选择的 PassWall 节点不存在，请刷新页面")
+			addStep("config", "选择线路", false, err.Error())
+			return fail(err)
+		}
+		if seen[n.ID] {
+			err := fmt.Errorf("不能重复选择同一个节点")
+			addStep("config", "选择线路", false, err.Error())
+			return fail(err)
+		}
+		seen[n.ID] = true
+		if !n.Supported {
+			err := fmt.Errorf("节点不可用：%s", n.Reason)
+			addStep("config", "选择线路", false, err.Error())
+			return fail(err)
+		}
+		selected = append(selected, *n)
+		labels = append(labels, n.Name+"（"+n.Family+"）")
+	}
+	if len(selected) < 1 || len(selected) > 4 {
+		err := fmt.Errorf("请选择 1 到 4 条启用线路")
 		addStep("config", "选择线路", false, err.Error())
 		return fail(err)
 	}
-	pa, pb, err := freeLoopbackPair()
-	if err != nil {
-		addStep("config", "分配测试端口", false, err.Error())
-		return fail(err)
+	ports := make([]int, len(selected))
+	usedPort := map[int]bool{}
+	for i := range selected {
+		p, e := freeLoopbackPort()
+		for tries := 0; e == nil && usedPort[p]; tries++ {
+			if tries > 20 {
+				e = fmt.Errorf("无法分配本地测试端口")
+				break
+			}
+			p, e = freeLoopbackPort()
+		}
+		if e != nil {
+			addStep("config", "分配测试端口", false, e.Error())
+			return fail(e)
+		}
+		usedPort[p] = true
+		ports[i] = p
 	}
-	plan, err := passwall.BuildPlan(*na, *nb, pa, pb)
+	plan, err := passwall.BuildPool(selected, ports)
 	if err != nil {
 		addStep("config", "生成测试配置", false, err.Error())
 		return fail(err)
@@ -394,37 +461,39 @@ func (a *Admin) testLocked(req TestRequest) TestResult {
 		return fail(err)
 	}
 	defer proc.stop()
-	addStep("engine", "临时线路进程", true, fmt.Sprintf("%s 已启动（临时端口，不影响当前播放）", plan.Engine))
+	addStep("engine", "临时线路进程", true, fmt.Sprintf("%s 已启动，共 %d 条临时线路（不影响当前播放）", plan.Engine, len(selected)))
 
-	clients := []*http.Client{
-		newSocksClient("127.0.0.1:"+strconv.Itoa(pa), 20*time.Second),
-		newSocksClient("127.0.0.1:"+strconv.Itoa(pb), 20*time.Second),
+	clients := make([]*http.Client, len(selected))
+	for i := range selected {
+		clients[i] = newSocksClient("127.0.0.1:"+strconv.Itoa(ports[i]), 20*time.Second)
 	}
-	nodeLabels := []string{na.Name + "（" + na.Family + "）", nb.Name + "（" + nb.Family + "）"}
-	nodeOK := [2]bool{}
+	nodeOK := make([]bool, len(selected))
 	var apiClient *http.Client
-	for i := 0; i < 2; i++ {
+	allNodesOK := true
+	for i := range selected {
 		start := time.Now()
 		status, errText := probePublicInfo(clients[i], origin)
 		elapsed := time.Since(start).Milliseconds()
+		suffix := string(rune('A' + i))
 		if errText == "" && status == 200 {
 			nodeOK[i] = true
 			if apiClient == nil {
 				apiClient = clients[i]
 			}
-			addStep(fmt.Sprintf("node%d", i+1), "线路 "+string(rune('A'+i))+" 连通", true,
-				fmt.Sprintf("%s · HTTP 200 · %d ms", nodeLabels[i], elapsed))
+			addStep(fmt.Sprintf("node%d", i+1), "线路 "+suffix+" 连通", true,
+				fmt.Sprintf("%s · HTTP 200 · %d ms", labels[i], elapsed))
 		} else {
-			detail := nodeLabels[i] + " · "
+			allNodesOK = false
+			detail := labels[i] + " · "
 			if errText != "" {
 				detail += errText
 			} else {
 				detail += fmt.Sprintf("HTTP %d", status)
 			}
-			addStep(fmt.Sprintf("node%d", i+1), "线路 "+string(rune('A'+i))+" 连通", false, detail)
+			addStep(fmt.Sprintf("node%d", i+1), "线路 "+suffix+" 连通", false, detail)
 		}
 	}
-	if !nodeOK[0] || !nodeOK[1] {
+	if !allNodesOK || apiClient == nil {
 		res.OK = false
 		res.Supported = boolPtr(false)
 		res.Error = "至少有一条线路无法访问该 Emby 服务器，请检查节点或服务器地址"
@@ -433,7 +502,7 @@ func (a *Admin) testLocked(req TestRequest) TestResult {
 	if strings.TrimSpace(req.Username) == "" || req.Password == "" {
 		res.OK = true
 		res.NeedsCredentials = true
-		addStep("login", "Emby 登录与媒体测试", false, "请填写 Emby 用户名和密码后重新测试，以验证视频流是否支持双线路聚合")
+		addStep("login", "Emby 登录与媒体测试", false, "请填写 Emby 用户名和密码后重新测试，以验证视频流是否支持多线路聚合")
 		return res
 	}
 
@@ -450,10 +519,7 @@ func (a *Admin) testLocked(req TestRequest) TestResult {
 		addStep("discover", "查找可测试视频", false, err.Error())
 		return fail(err)
 	}
-	// Libraries often contain a few stale or access-restricted STRM entries;
-	// try several items so one dead source does not fail the whole check.
 	var (
-		itemID     string
 		streamURL  string
 		mediaURL   string
 		hosts      []string
@@ -480,16 +546,16 @@ func (a *Admin) testLocked(req TestRequest) TestResult {
 			continue
 		}
 		if len(mhosts) == 0 {
-			lastErr = fmt.Errorf("媒体请求没有跳转到外部媒体域名，当前版本无法启用双线路聚合")
+			lastErr = fmt.Errorf("媒体请求没有跳转到外部媒体域名，当前版本无法启用多线路聚合")
 			continue
 		}
-		itemID, streamURL, mediaURL, hosts = id, surl, murl, mhosts
+		streamURL, mediaURL, hosts = surl, murl, mhosts
 		_ = streamURL
 		break
 	}
 	if mediaURL == "" {
 		if sawDirect {
-			addStep("discover", "媒体地址发现", false, "播放接口直接返回视频内容而非外部重定向，当前版本无法对它启用双线路聚合")
+			addStep("discover", "媒体地址发现", false, "播放接口直接返回视频内容而非外部重定向，当前版本无法对它启用多线路聚合")
 			return fail(fmt.Errorf("该 Emby 服务器的视频请求未返回外部媒体重定向，无法进行聚合测试"))
 		}
 		if lastErr == nil {
@@ -498,57 +564,66 @@ func (a *Admin) testLocked(req TestRequest) TestResult {
 		addStep("discover", "媒体地址发现", false, testErrText(lastErr))
 		return fail(lastErr)
 	}
-	_ = itemID
 	addStep("discover", "媒体地址发现", true, "检测到媒体域名："+strings.Join(hosts, "、"))
 	res.MediaHosts = hosts
 
-	// --- Dual-exit probe: both must return consistent 206 ---
-	probeA, err := probeRange(clients[0], mediaURL, "bytes=0-0")
-	if err != nil {
-		addStep("probe", "线路 A 媒体探测", false, testErrText(err))
-		return fail(fmt.Errorf("线路 A 无法访问媒体地址：%s", testErrText(err)))
+	// --- Every selected exit must return consistent 206 ---
+	probes := make([]*rangeProbe, len(clients))
+	for i, c := range clients {
+		pr, err := probeRange(c, mediaURL, "bytes=0-0")
+		suffix := string(rune('A' + i))
+		if err != nil {
+			addStep("probe", "线路 "+suffix+" 媒体探测", false, testErrText(err))
+			return fail(fmt.Errorf("线路 %s 无法访问媒体地址：%s", suffix, testErrText(err)))
+		}
+		probes[i] = pr
 	}
-	probeB, err := probeRange(clients[1], mediaURL, "bytes=0-0")
-	if err != nil {
-		addStep("probe", "线路 B 媒体探测", false, testErrText(err))
-		return fail(fmt.Errorf("线路 B 无法访问媒体地址：%s", testErrText(err)))
+	for i, pr := range probes {
+		if pr.status != 206 {
+			detail := fmt.Sprintf("线路 %s HTTP %d", string(rune('A'+i)), pr.status)
+			addStep("probe", "多线路媒体 Range 支持", false, detail+"；媒体服务器可能不支持分段")
+			res.OK = false
+			res.Supported = boolPtr(false)
+			res.Error = "媒体服务器未对所有线路返回 206，无法进行带宽叠加"
+			return res
+		}
 	}
-	if probeA.status != 206 || probeB.status != 206 {
-		detail := fmt.Sprintf("线路 A HTTP %d，线路 B HTTP %d", probeA.status, probeB.status)
-		addStep("probe", "双线路媒体 Range 支持", false, detail+"；媒体服务器可能不支持分段")
-		res.OK = false
-		res.Supported = boolPtr(false)
-		res.Error = "媒体服务器未对两条线路都返回 206，无法进行带宽叠加"
-		return res
+	totalA, errA := parseTotal(probes[0].contentRange)
+	if errA != nil || totalA <= 0 {
+		addStep("probe", "媒体文件长度一致性", false, "Content-Range 无效")
+		return fail(fmt.Errorf("媒体返回的文件长度信息无效"))
 	}
-	totalA, errA := parseTotal(probeA.contentRange)
-	totalB, errB := parseTotal(probeB.contentRange)
-	if errA != nil || errB != nil || totalA <= 0 || totalA != totalB {
-		addStep("probe", "媒体文件长度一致性", false, "两路返回的文件长度或 Content-Range 不一致")
-		return fail(fmt.Errorf("两条线路返回的媒体信息不一致"))
+	for i := 1; i < len(probes); i++ {
+		t, e := parseTotal(probes[i].contentRange)
+		if e != nil || t != totalA {
+			addStep("probe", "媒体文件长度一致性", false, fmt.Sprintf("线路 A 与线路 %s 返回的文件长度不一致", string(rune('A'+i))))
+			return fail(fmt.Errorf("各线路返回的媒体信息不一致"))
+		}
 	}
-	if probeA.etag != probeB.etag || probeA.lastModified != probeB.lastModified {
-		addStep("probe", "媒体文件版本一致性", false, "两路 ETag 或修改时间不一致，可能命中了不同版本")
-		res.OK = false
-		res.Supported = boolPtr(false)
-		res.Error = "两条线路获取到的媒体版本不一致，不能安全合并"
-		return res
+	for i := 1; i < len(probes); i++ {
+		if probes[i].etag != probes[0].etag || probes[i].lastModified != probes[0].lastModified {
+			addStep("probe", "媒体文件版本一致性", false, "各线路 ETag 或修改时间不一致，可能命中了不同版本")
+			res.OK = false
+			res.Supported = boolPtr(false)
+			res.Error = "各线路获取到的媒体版本不一致，不能安全合并"
+			return res
+		}
 	}
-	sampledMode := !strongETag(probeA.etag)
-	if sampledMode && entityValidation == "strict" {
-		addStep("probe", "媒体文件版本标识", false, "媒体源未提供强 ETag；严格模式下只走单线路，不会启用双线路聚合")
+	sampledMode := !strongETag(probes[0].etag)
+	if sampledMode && entityValidation == "strict" && len(probes) > 1 {
+		addStep("probe", "媒体文件版本标识", false, "媒体源未提供强 ETag；严格模式下只走单线路，不会启用多线路聚合")
 		res.OK = false
 		res.Supported = boolPtr(false)
 		res.Error = "媒体源没有强 ETag；请把高级设置中的“无 ETag 校验方式”改为采样校验后再测试和应用"
 		return res
 	}
-	supportDetail := fmt.Sprintf("两路均返回 HTTP 206，文件长度 %d 字节，版本信息一致", totalA)
-	if sampledMode {
-		supportDetail = fmt.Sprintf("两路均返回 HTTP 206，文件长度 %d 字节；源站无强 ETag，将使用采样校验", totalA)
+	supportDetail := fmt.Sprintf("全部 %d 条线路均返回 HTTP 206，文件长度 %d 字节，版本信息一致", len(probes), totalA)
+	if sampledMode && len(probes) > 1 {
+		supportDetail = fmt.Sprintf("全部 %d 条线路均返回 HTTP 206，文件长度 %d 字节；源站无强 ETag，将使用采样校验", len(probes), totalA)
 	}
-	addStep("probe", "双线路媒体 Range 支持", true, supportDetail)
+	addStep("probe", "多线路媒体 Range 支持", true, supportDetail)
 
-	// --- Same range through both exits must have identical bytes ---
+	// --- Same range through every exit must have identical bytes ---
 	overlap := int64(64 * 1024)
 	if totalA < overlap {
 		overlap = totalA
@@ -557,36 +632,34 @@ func (a *Admin) testLocked(req TestRequest) TestResult {
 		return fail(fmt.Errorf("媒体文件为空，无法测试"))
 	}
 	rng := fmt.Sprintf("bytes=0-%d", overlap-1)
-	var ba, bb []byte
-	var errBa, errBb error
-	done := make(chan struct{}, 2)
-	go func() {
-		var e error
-		ba, e = fetchExact(clients[0], mediaURL, rng, int(overlap))
-		errBa = e
-		done <- struct{}{}
-	}()
-	go func() {
-		var e error
-		bb, e = fetchExact(clients[1], mediaURL, rng, int(overlap))
-		errBb = e
-		done <- struct{}{}
-	}()
-	<-done
-	<-done
-	if errBa != nil || errBb != nil || len(ba) != int(overlap) || len(bb) != int(overlap) {
-		addStep("consistency", "双线路内容一致性", false, "同一区间的并行读取未完整成功")
-		return fail(fmt.Errorf("双线路同一区间读取失败"))
+	baseBytes, err := fetchExact(clients[0], mediaURL, rng, int(overlap))
+	if err != nil || len(baseBytes) != int(overlap) {
+		addStep("consistency", "多线路内容一致性", false, "首条线路区间读取失败")
+		return fail(fmt.Errorf("多线路同一区间读取失败"))
 	}
-	if sha256.Sum256(ba) != sha256.Sum256(bb) {
-		addStep("consistency", "双线路内容一致性", false, "两条线路同一区间的字节哈希不一致")
-		return fail(fmt.Errorf("两条线路返回的媒体内容不一致，不能合并"))
+	if len(clients) > 1 {
+		results := make([][]byte, len(clients))
+		errs := make([]error, len(clients))
+		var wg sync.WaitGroup
+		for i := 1; i < len(clients); i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				results[i], errs[i] = fetchExact(clients[i], mediaURL, rng, int(overlap))
+			}(i)
+		}
+		wg.Wait()
+		baseHash := sha256.Sum256(baseBytes)
+		for i := 1; i < len(clients); i++ {
+			if errs[i] != nil || len(results[i]) != int(overlap) || sha256.Sum256(results[i]) != baseHash {
+				addStep("consistency", "多线路内容一致性", false, "同一区间的并行读取失败或字节哈希不一致")
+				return fail(fmt.Errorf("各线路返回的媒体内容不一致，不能合并"))
+			}
+		}
 	}
-	addStep("consistency", "双线路内容一致性", true, fmt.Sprintf("两路各读取 %d KiB，SHA-256 完全一致", overlap/1024))
+	addStep("consistency", "多线路内容一致性", true, fmt.Sprintf("全部 %d 条线路各读取 %d KiB，SHA-256 完全一致", len(clients), overlap/1024))
 
-	// Without a strong ETag, compare additional prefix/middle/suffix windows
-	// (same sampling model the proxy uses) before claiming aggregation support.
-	if sampledMode {
+	if sampledMode && len(clients) > 1 {
 		sampleSize := int64(64 * 1024)
 		if sampleSize > totalA {
 			sampleSize = totalA
@@ -610,51 +683,74 @@ func (a *Admin) testLocked(req TestRequest) TestResult {
 		addWin(totalA/2 - sampleSize/2)
 		addWin(totalA - sampleSize)
 		for _, rng := range wins {
-			var xa, xb []byte
-			var ea, eb error
-			ch := make(chan struct{}, 2)
-			go func() { xa, ea = fetchExact(clients[0], mediaURL, rng, int(sampleSize)); ch <- struct{}{} }()
-			go func() { xb, eb = fetchExact(clients[1], mediaURL, rng, int(sampleSize)); ch <- struct{}{} }()
-			<-ch
-			<-ch
-			if ea != nil || eb != nil || len(xa) != int(sampleSize) || len(xb) != int(sampleSize) || sha256.Sum256(xa) != sha256.Sum256(xb) {
-				addStep("sampled", "双线路采样校验", false, "中段/尾段采样读取失败或哈希不一致")
-				return fail(fmt.Errorf("两条线路采样区间内容不一致，不能合并"))
+			first, e := fetchExact(clients[0], mediaURL, rng, int(sampleSize))
+			if e != nil {
+				addStep("sampled", "多线路采样校验", false, "首条线路采样读取失败")
+				return fail(fmt.Errorf("采样区间内容读取失败"))
+			}
+			firstHash := sha256.Sum256(first)
+			got := make([][]byte, len(clients))
+			errs := make([]error, len(clients))
+			var wg sync.WaitGroup
+			for i := 1; i < len(clients); i++ {
+				wg.Add(1)
+				go func(i int) {
+					defer wg.Done()
+					got[i], errs[i] = fetchExact(clients[i], mediaURL, rng, int(sampleSize))
+				}(i)
+			}
+			wg.Wait()
+			for i := 1; i < len(clients); i++ {
+				if errs[i] != nil || len(got[i]) != int(sampleSize) || sha256.Sum256(got[i]) != firstHash {
+					addStep("sampled", "多线路采样校验", false, "中段/尾段采样读取失败或哈希不一致")
+					return fail(fmt.Errorf("各线路采样区间内容不一致，不能合并"))
+				}
 			}
 		}
-		addStep("sampled", "双线路采样校验", true, fmt.Sprintf("首/中/尾各 %d KiB 采样 SHA-256 一致（无强 ETag）", sampleSize/1024))
+		addStep("sampled", "多线路采样校验", true, fmt.Sprintf("首/中/尾各 %d KiB 采样 SHA-256 一致（无强 ETag）", sampleSize/1024))
 	}
 
-	// --- Parallel non-overlapping chunks, one per exit ---
+	// --- Parallel non-overlapping chunks, one per enabled exit ---
+	n := len(clients)
 	chunk := int64(256 * 1024)
-	if totalA < chunk*2 {
-		chunk = totalA / 2
+	if totalA < chunk*int64(n) {
+		chunk = totalA / int64(n)
 	}
 	if chunk < 1 {
 		return fail(fmt.Errorf("媒体文件太小，无法测试并行拉取"))
 	}
-	r1 := fmt.Sprintf("bytes=0-%d", chunk-1)
-	r2 := fmt.Sprintf("bytes=%d-%d", chunk, 2*chunk-1)
 	start := time.Now()
-	var b1, b2 []byte
-	var e1, e2 error
-	done = make(chan struct{}, 2)
-	go func() { b1, e1 = fetchExact(clients[0], mediaURL, r1, int(chunk)); done <- struct{}{} }()
-	go func() { b2, e2 = fetchExact(clients[1], mediaURL, r2, int(chunk)); done <- struct{}{} }()
-	<-done
-	<-done
-	elapsed := time.Since(start)
-	if e1 != nil || e2 != nil || len(b1) != int(chunk) || len(b2) != int(chunk) {
-		addStep("parallel", "双线路并行拉取", false, "并行分块下载未完整成功")
-		return fail(fmt.Errorf("双线路并行分块下载失败"))
+	got := make([][]byte, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			lo := int64(i) * chunk
+			hi := lo + chunk - 1
+			got[i], errs[i] = fetchExact(clients[i], mediaURL, fmt.Sprintf("bytes=%d-%d", lo, hi), int(chunk))
+		}(i)
 	}
-	mbps := float64(chunk*2) * 8 / elapsed.Seconds() / 1e6
-	addStep("parallel", "双线路并行拉取", true,
-		fmt.Sprintf("A 下载 %d KiB、B 下载 %d KiB，用时 %.2f 秒，合计 %.1f Mbps",
-			chunk/1024, chunk/1024, elapsed.Seconds(), mbps))
+	wg.Wait()
+	elapsed := time.Since(start)
+	for i := 0; i < n; i++ {
+		if errs[i] != nil || len(got[i]) != int(chunk) {
+			addStep("parallel", "多线路并行拉取", false, "并行分块下载未完整成功")
+			return fail(fmt.Errorf("多线路并行分块下载失败"))
+		}
+	}
+	mbps := float64(chunk*int64(n)) * 8 / elapsed.Seconds() / 1e6
+	addStep("parallel", "多线路并行拉取", true,
+		fmt.Sprintf("%d 条线路各下载 %d KiB，用时 %.2f 秒，合计 %.1f Mbps",
+			n, chunk/1024, elapsed.Seconds(), mbps))
+	exitBytes := map[string]int64{}
+	for i := 0; i < n; i++ {
+		exitBytes[string(rune('A'+i))] = chunk
+	}
 	res.Measurements = map[string]any{
 		"total_bytes": totalA, "chunk_bytes": chunk, "parallel_elapsed_ms": elapsed.Milliseconds(),
-		"a_bytes": chunk, "b_bytes": chunk, "combined_mbps": mbps,
+		"a_bytes": chunk, "b_bytes": chunk, "combined_mbps": mbps, "exits_bytes": exitBytes, "exit_count": n,
 	}
 	res.OK = true
 	res.Supported = boolPtr(true)

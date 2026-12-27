@@ -356,3 +356,48 @@ passwall.minimal.uuid='123e4567-e89b-12d3-a456-426614174014'
 		t.Fatalf("minimal VMess defaults parsed incorrectly: %+v", m)
 	}
 }
+
+func TestBuildPoolOneToFourAndRejectInvalid(t *testing.T) {
+	nodes := ParseShow(sampleUCI)
+	r := Find(nodes, "nodeR")
+	h := Find(nodes, "nodeH")
+	tc := Find(nodes, "nodeT")
+	vm := Find(nodes, "nodeV")
+	// 1 exit: minimal pool.
+	one, err := BuildPool([]Node{*r}, []int{10901})
+	if err != nil || one.Engine != "xray" || len(one.SocksPorts) != 1 || one.SocksPorts[0] != 10901 {
+		t.Fatalf("one-exit pool: %+v err=%v", one, err)
+	}
+	// 4 mixed exits: any non-Xray member switches the whole pool to sing-box.
+	four, err := BuildPool([]Node{*r, *vm, *h, *tc}, []int{10901, 10902, 10903, 10904})
+	if err != nil {
+		t.Fatalf("four-exit pool: %v", err)
+	}
+	if four.Engine != "sing-box" || len(four.SocksPorts) != 4 {
+		t.Fatalf("four-exit plan = %+v", four)
+	}
+	txt := string(four.Config)
+	for _, want := range []string{"10901", "10902", "10903", "10904", "hysteria2", "tuic", "vmess"} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("four-exit config missing %q", want)
+		}
+	}
+	// 4 pure xray exits stay on xray.
+	vm2 := *vm
+	vm2.ID = "nodeV2"
+	r2 := *r
+	r2.ID = "nodeR2"
+	x4, err := BuildPool([]Node{*r, r2, *vm, vm2}, []int{10901, 10902, 10903, 10904})
+	if err != nil || x4.Engine != "xray" {
+		t.Fatalf("xray 4 pool: %+v err=%v", x4, err)
+	}
+	if _, err := BuildPool([]Node{*r, *vm, *h, *tc, *r}, []int{10901, 10902, 10903, 10904, 10905}); err == nil {
+		t.Fatal("more than 4 exits accepted")
+	}
+	if _, err := BuildPool([]Node{*r, *r}, []int{10901, 10902}); err == nil {
+		t.Fatal("duplicate node accepted")
+	}
+	if _, err := BuildPool([]Node{*r, *h}, []int{10901}); err == nil {
+		t.Fatal("port count mismatch accepted")
+	}
+}

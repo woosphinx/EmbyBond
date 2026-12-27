@@ -137,6 +137,25 @@ func (a *Admin) Handler() http.Handler {
 		}
 		writeJSON(w, status, res)
 	}))
+	mux.HandleFunc("/api/traffic/reset", a.requireAdmin(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+			return
+		}
+		var req struct {
+			Node  string `json:"node"`
+			Scope string `json:"scope"`
+		}
+		if !decodeJSON(w, r, &req) {
+			return
+		}
+		ts, err := a.ResetTraffic(req.Node, req.Scope)
+		if err != nil {
+			writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "traffic": ts})
+	}))
 	return mux
 }
 

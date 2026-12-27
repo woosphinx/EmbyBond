@@ -138,7 +138,62 @@ func (s *sessionRun) recordDeliveredChunk(exit string, n int64, rec ChunkRecord)
 			s.chunkLog = append(s.chunkLog, rec)
 		}
 	}
+	cb := s.onDelivered
 	s.mu.Unlock()
+	if cb != nil {
+		cb(exit, n)
+	}
+}
+
+func (s *sessionRun) setAdaptive(rep *AdaptiveReport) {
+	if rep == nil {
+		return
+	}
+	s.mu.Lock()
+	cp := *rep
+	cp.Exits = append([]AdaptiveExitReport(nil), rep.Exits...)
+	s.adaptive = &cp
+	s.mu.Unlock()
+}
+
+func (s *sessionRun) snapshotDeliveredMbps(now time.Time) float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.delivered <= 0 {
+		return 0
+	}
+	d := now.Sub(s.started)
+	if d < time.Second {
+		d = time.Second
+	}
+	return float64(s.delivered*8) / d.Seconds() / 1e6
+}
+
+func (s *sessionRun) setWriterBusy(busy bool) {
+	if busy {
+		s.writerBusyNano.Store(time.Now().UnixNano())
+	} else {
+		start := s.writerBusyNano.Swap(0)
+		if start != 0 {
+			s.writeBusyTotalNanos.Add(time.Now().UnixNano() - start)
+		}
+	}
+}
+
+func (s *sessionRun) writerBusyTotalNanos() int64 {
+	total := s.writeBusyTotalNanos.Load()
+	if start := s.writerBusyNano.Load(); start != 0 {
+		total += time.Now().UnixNano() - start
+	}
+	return total
+}
+
+func (s *sessionRun) writerStallDuration() time.Duration {
+	v := s.writerBusyNano.Load()
+	if v == 0 {
+		return 0
+	}
+	return time.Since(time.Unix(0, v))
 }
 
 func (s *sessionRun) addDelivered(n int64) {
@@ -161,7 +216,11 @@ func (s *sessionRun) recordPassThrough(exit string, upstream, delivered, errByte
 	if s.upstreamExtra < 0 {
 		s.upstreamExtra = 0
 	}
+	cb := s.onDelivered
 	s.mu.Unlock()
+	if cb != nil && delivered > 0 {
+		cb(exit, delivered)
+	}
 }
 
 func (s *sessionRun) addBuffered(delta int64) {

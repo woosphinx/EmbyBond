@@ -30,13 +30,24 @@ sleep 1
 #    overlay filesystem, avoiding a peak of two large binaries on overlay.
 mkdir -p /etc/embybond
 chmod 700 /etc/embybond
+mkdir -p /var/lib/embybond
+chmod 700 /var/lib/embybond
 if [ -f /usr/bin/embybond ]; then
 	cp -p /usr/bin/embybond /tmp/embybond.bin.bak
 	rm -f /usr/bin/embybond.bak
 fi
-cp "$DIR/embybond" /usr/bin/embybond.new
-chmod 755 /usr/bin/embybond.new
-mv /usr/bin/embybond.new /usr/bin/embybond
+# Keep the new binary staging on tmpfs; remove the old binary only after the
+# /tmp backup succeeds so the 64-66 MB overlay needs room for one binary, not two.
+rm -f /usr/bin/embybond
+if ! cp "$DIR/embybond" /usr/bin/embybond; then
+	if [ -f /tmp/embybond.bin.bak ]; then
+		cp /tmp/embybond.bin.bak /usr/bin/embybond
+		chmod 755 /usr/bin/embybond
+	fi
+	echo "installing /usr/bin/embybond failed (overlay full?); previous binary restored" >&2
+	exit 1
+fi
+chmod 755 /usr/bin/embybond
 
 # 3. Install default config only on first install; keep tuned config on upgrade.
 if [ ! -f "$CONF" ]; then
@@ -67,7 +78,7 @@ if [ ! -s "$ENGINE" ]; then
 	if [ -s "$XCONF" ]; then
 		echo xray > "$ENGINE"
 	elif [ ! -s "$SBOXCONF" ]; then
-		echo "no exit config yet; open the web panel to choose two lines" >&2
+		echo "no exit config yet; open the web panel to choose 1-4 lines" >&2
 	fi
 fi
 chmod 600 "$ENGINE" 2>/dev/null || true

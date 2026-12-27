@@ -104,6 +104,12 @@ func TestOldConfigWithoutNewFieldsLoadsWithDefaults(t *testing.T) {
 	if c.WindowBytes() < int64(c.ExitConcurrency)*2*c.ChunkSize() {
 		t.Fatalf("legacy 512KiB/8MiB/4 workers should satisfy window check")
 	}
+	if c.Mode != "legacy" {
+		t.Fatalf("old config without mode must stay legacy, got %q", c.Mode)
+	}
+	if c.TargetMode != "balanced" || c.FallbackBitrateMbps != 80 || c.StartWindowMS != 2500 || c.UpgradeWaitMS != 3500 || c.RecoveryObserveMS != 18000 || c.CooldownMS != 20000 {
+		t.Fatalf("adaptive defaults not applied: %+v", c)
+	}
 }
 
 func TestLowMemoryRouterSuggestedProfileValid(t *testing.T) {

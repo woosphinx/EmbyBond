@@ -1,12 +1,14 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httputil"
@@ -27,12 +29,15 @@ type ctxKey int
 const ctxReqInfo ctxKey = 1
 
 type reqInfo struct {
-	localAuth string
-	clientIP  string
-	start     time.Time
-	method    string
-	path      string
-	rangeReq  string
+	localAuth      string
+	clientIP       string
+	start          time.Time
+	method         string
+	path           string
+	rangeReq       string
+	itemID         string
+	mediaSourceReq string
+	playSessionReq string
 }
 
 type mediaMeta struct {
@@ -61,6 +66,8 @@ type mapping struct {
 	probeMu sync.Mutex
 	meta    *mediaMeta
 	active  []*Exit
+
+	hint MediaHint
 }
 
 func (m *mapping) currentURL() *url.URL {
@@ -119,6 +126,11 @@ type Server struct {
 	bufPeak  int64
 	bufWake  chan struct{}
 	sessSem  chan struct{}
+
+	profiles  *mediaProfileStore
+	traffic   *trafficStore
+	statsStop chan struct{}
+	closeOnce sync.Once
 }
 
 // BufferStats is exposed in the status response so operators can see how much
@@ -136,14 +148,17 @@ func NewServer(cfg *config.Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		cfg:      cfg,
-		started:  time.Now(),
-		mappings: map[string]*mapping{},
-		active:   map[string]*sessionRun{},
-		events:   newEventRing(200, true),
-		bufLimit: cfg.GlobalBufferBytes(),
-		bufWake:  make(chan struct{}),
-		sessSem:  make(chan struct{}, cfg.MaxActiveSessions),
+		cfg:       cfg,
+		started:   time.Now(),
+		mappings:  map[string]*mapping{},
+		active:    map[string]*sessionRun{},
+		events:    newEventRing(200, true),
+		bufLimit:  cfg.GlobalBufferBytes(),
+		bufWake:   make(chan struct{}),
+		sessSem:   make(chan struct{}, cfg.MaxActiveSessions),
+		profiles:  newMediaProfileStore(),
+		traffic:   newTrafficStore(cfg.StatsFile),
+		statsStop: make(chan struct{}),
 	}
 	chunkSize := cfg.ChunkSize()
 	s.bufPool.New = func() any {
@@ -169,7 +184,12 @@ func NewServer(cfg *config.Config) (*Server, error) {
 			return nil, fmt.Errorf("duplicate exit name %q", ec.Name)
 		}
 		seen[ec.Name] = true
-		s.exits = append(s.exits, NewExit(ec, cfg.TLSInsecureSkipVerify))
+		e := NewExit(ec, cfg.TLSInsecureSkipVerify)
+		s.exits = append(s.exits, e)
+		s.traffic.register(e.ID, e.Name)
+	}
+	if cfg.StatsFile != "" {
+		go s.statsFlusher()
 	}
 	apiDial := socks5DialContext(cfg.APIExit, 8*time.Second)
 	s.apiTransport = newHTTPTransport(apiDial, cfg.TLSInsecureSkipVerify)
@@ -191,12 +211,31 @@ func NewServer(cfg *config.Config) (*Server, error) {
 }
 
 func (s *Server) Close() {
+	s.closeOnce.Do(func() {
+		close(s.statsStop)
+		if s.traffic != nil {
+			_ = s.traffic.flush(true)
+		}
+	})
 	for _, e := range s.exits {
 		e.CloseIdle()
 	}
 	s.apiTransport.CloseIdleConnections()
 	if s.apiTransportB != nil {
 		s.apiTransportB.CloseIdleConnections()
+	}
+}
+
+func (s *Server) statsFlusher() {
+	t := time.NewTicker(60 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.statsStop:
+			return
+		case <-t.C:
+			_ = s.traffic.flush(false)
+		}
 	}
 }
 
@@ -212,6 +251,39 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 			method:    out.Method,
 			path:      out.URL.Path,
 			rangeReq:  out.Header.Get("Range"),
+			itemID:    itemIDFromPath(out.URL.Path),
+		}
+		lp := strings.ToLower(out.URL.Path)
+		// Learn media bitrate metadata and pause/stop state only from API
+		// requests already passing through us. Small JSON bodies are restored
+		// byte-for-byte before forwarding.
+		if out.Body != nil && out.Body != http.NoBody &&
+			(strings.Contains(lp, "playbackinfo") || strings.Contains(lp, "/sessions/playing")) {
+			raw, rerr := io.ReadAll(io.LimitReader(out.Body, 1<<20))
+			if rerr == nil {
+				out.Body = io.NopCloser(bytes.NewReader(raw))
+				out.ContentLength = int64(len(raw))
+				if strings.Contains(lp, "playbackinfo") {
+					var pr struct {
+						MediaSourceID string `json:"MediaSourceId"`
+						PlaySessionID string `json:"PlaySessionId"`
+					}
+					if json.Unmarshal(raw, &pr) == nil {
+						info.mediaSourceReq = pr.MediaSourceID
+						info.playSessionReq = pr.PlaySessionID
+					}
+				} else {
+					item, msid, psid, paused := parseProgressBody(raw)
+					if paused == nil && strings.Contains(lp, "stopped") {
+						t := true
+						paused = &t
+					}
+					s.profiles.updateProgress(info.clientIP, item, msid, psid, paused)
+					if psid != "" {
+						s.profiles.setPlaySession(info.clientIP, psid, msid, item)
+					}
+				}
+			}
 		}
 		origDirector(out)
 		out.Host = target.Host
@@ -261,6 +333,19 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 		if info.rangeReq != "" {
 			ev.Range = compactRange(info.rangeReq)
 		}
+		if category(info.path) == "playback-info" && resp.StatusCode == http.StatusOK && resp.Body != nil {
+			body, replacement := replaceResponseBody(resp.Body, 2<<20)
+			resp.Body = replacement
+			if body != nil {
+				profs := parsePlaybackInfoResponse(info.clientIP, info.itemID, body)
+				for i, p := range profs {
+					if i == 0 && info.playSessionReq != "" {
+						p.PlaySessionID = info.playSessionReq
+					}
+					s.profiles.putProfile(p)
+				}
+			}
+		}
 		if loc := resp.Header.Get("Location"); loc != "" {
 			upURL := resp.Request.URL
 			if lu, err := upURL.Parse(loc); err == nil {
@@ -271,7 +356,19 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 					resp.Header.Set("Location", localBase+lu.RequestURI())
 					ev.RedirectMode = "local-origin"
 				case (info.method == "GET" || info.method == "HEAD") && lu.Scheme == "https" && s.cfg.IsMediaHost(lu.Hostname()):
-					id := s.createMapping(lu, info.clientIP)
+					q := resp.Request.URL.Query()
+					hint := mediaHintFromRequest(info.clientIP, info.itemID, info.path, q)
+					if hint.ItemID == "" {
+						hint.ItemID = q.Get("ItemId")
+					}
+					if hint.MediaSourceID == "" {
+						hint.MediaSourceID = info.mediaSourceReq
+					}
+					if hint.PlaySessionID == "" {
+						hint.PlaySessionID = info.playSessionReq
+					}
+					hint.Profile = s.profiles.lookup(info.clientIP, hint.ItemID, hint.MediaSourceID, hint.PlaySessionID)
+					id := s.createMapping(lu, info.clientIP, hint)
 					resp.Header.Set("Location", localBase+"/__embybond/media/"+id)
 					ev.RedirectMode = "local-media"
 				default:
@@ -444,6 +541,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/__embybond/status":
 		s.handleStatus(w, r)
+	case r.URL.Path == "/__embybond/stats/reset":
+		s.handleStatsReset(w, r)
 	case r.URL.Path == "/__embybond/healthz":
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(http.StatusOK)
@@ -457,7 +556,11 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) Handler() http.Handler { return http.HandlerFunc(s.handle) }
 
-func (s *Server) createMapping(loc *url.URL, clientIP string) string {
+func (s *Server) createMapping(loc *url.URL, clientIP string, hints ...MediaHint) string {
+	var hint MediaHint
+	if len(hints) > 0 {
+		hint = hints[0]
+	}
 	var raw [24]byte
 	if _, err := rand.Read(raw[:]); err != nil {
 		panic("crypto/rand failed: " + err.Error())
@@ -475,7 +578,7 @@ func (s *Server) createMapping(loc *url.URL, clientIP string) string {
 		}
 	}
 	u := *loc
-	m := &mapping{id: id, createdAt: now, expiresAt: exp, clientIP: clientIP, baseURL: &u, curURL: &u}
+	m := &mapping{id: id, createdAt: now, expiresAt: exp, clientIP: clientIP, baseURL: &u, curURL: &u, hint: hint}
 	s.mapMu.Lock()
 	defer s.mapMu.Unlock()
 	// evict expired
@@ -571,6 +674,7 @@ type StatusResponse struct {
 	Version           string           `json:"version"`
 	Time              string           `json:"time"`
 	Mode              string           `json:"mode"`
+	SchedulerMode     string           `json:"scheduler_mode"`
 	Aggregate         bool             `json:"aggregate"`
 	Listen            string           `json:"listen"`
 	OriginHost        string           `json:"origin_host"`
@@ -582,6 +686,7 @@ type StatusResponse struct {
 	Buffer            BufferStats      `json:"buffer"`
 	Mappings          int              `json:"mappings"`
 	Exits             []ExitSnapshot   `json:"exits"`
+	Traffic           TrafficSnapshot  `json:"traffic"`
 	ActiveSessions    []SessionSummary `json:"active_sessions"`
 	RecentSessions    []SessionSummary `json:"recent_sessions"`
 	RecentEvents      []Event          `json:"recent_events"`
@@ -599,20 +704,40 @@ func (s *Server) mappingCount() int {
 // doing per-session snapshots, sorting or JSON encoding. Lock order is always
 // mapMu/sessMu independently; per-session locks are only taken after global
 // locks have been released.
+func (s *Server) enabledExits() []*Exit {
+	out := make([]*Exit, 0, len(s.exits))
+	for _, e := range s.exits {
+		if e.Enabled {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
 func (s *Server) Status() StatusResponse {
+	enabled := s.enabledExits()
 	mode := "passthrough"
-	if s.cfg.Aggregate && len(s.exits) >= 2 {
+	minExits := 1
+	if s.cfg.Mode == "" || s.cfg.Mode == "legacy" {
+		minExits = 2
+	}
+	if s.cfg.Aggregate && len(enabled) >= minExits {
 		mode = "aggregate"
+	}
+	schedMode := s.cfg.Mode
+	if schedMode == "" {
+		schedMode = "legacy"
 	}
 	st := StatusResponse{
 		Service: "embybond", Version: Version, Time: time.Now().UTC().Format(time.RFC3339Nano),
-		Mode: mode, Aggregate: s.cfg.Aggregate, Listen: s.cfg.Listen,
+		Mode: mode, SchedulerMode: schedMode, Aggregate: s.cfg.Aggregate, Listen: s.cfg.Listen,
 		OriginHost: s.cfg.OriginURL.Hostname(), ChunkSizeKB: s.cfg.ChunkSizeKB,
 		WindowMB: s.cfg.WindowMB, GlobalBufferMB: s.cfg.GlobalBufferMB,
 		MaxActiveSessions: s.cfg.MaxActiveSessions,
 		ExitConcurrency:   s.cfg.ExitConcurrency,
 		Buffer:            s.bufferStats(),
 		Mappings:          s.mappingCount(),
+		Traffic:           s.traffic.snapshot(),
 		ActiveSessions:    []SessionSummary{},
 		RecentSessions:    []SessionSummary{}, RecentEvents: s.events.recent(),
 		Runtime: readRuntimeStats(s.started),
@@ -692,6 +817,43 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		_, _ = w.Write(b)
 	}
+}
+
+func (s *Server) handleStatsReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	if !isLocalRemote(r.RemoteAddr) {
+		http.Error(w, "stats reset is restricted to local management access", http.StatusForbidden)
+		return
+	}
+	var req struct {
+		Node  string `json:"node"`
+		Scope string `json:"scope"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON", http.StatusBadRequest)
+		return
+	}
+	if req.Scope == "" {
+		req.Scope = "session"
+	}
+	switch req.Scope {
+	case "session", "today", "month", "lifetime", "all":
+	default:
+		http.Error(w, "scope must be session, today, month, lifetime or all", http.StatusBadRequest)
+		return
+	}
+	if req.Node == "" {
+		req.Node = "*"
+	}
+	s.traffic.reset(req.Node, req.Scope)
+	_ = s.traffic.flush(true)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_ = json.NewEncoder(w).Encode(s.traffic.snapshot())
 }
 
 // isMappingExpiredError classifies an error value for guard checks.

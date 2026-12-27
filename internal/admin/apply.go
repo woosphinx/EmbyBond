@@ -17,21 +17,37 @@ import (
 	"embybond/internal/passwall"
 )
 
+type ExitChoice struct {
+	NodeID  string `json:"node_id"`
+	Enabled *bool  `json:"enabled,omitempty"`
+}
+
 type ApplyRequest struct {
-	ListenPort        int      `json:"listen_port"`
-	Port              int      `json:"port"` // alias accepted from older UI builds
-	ServerHost        string   `json:"server_host"`
-	ServerPort        int      `json:"server_port"`
-	ServerPath        string   `json:"server_path"`
-	Origin            string   `json:"origin"`
-	NodeA             string   `json:"node_a"`
-	NodeB             string   `json:"node_b"`
-	MediaHosts        []string `json:"media_hosts"`
-	Aggregate         *bool    `json:"aggregate"`
-	EntityValidation  string   `json:"entity_validation,omitempty"`
-	GlobalBufferMB    int      `json:"global_buffer_mb,omitempty"`
-	MaxActiveSessions int      `json:"max_active_sessions,omitempty"`
-	HedgeDelayMS      *int     `json:"hedge_delay_ms,omitempty"`
+	ListenPort          int          `json:"listen_port"`
+	Port                int          `json:"port"` // alias accepted from older UI builds
+	ServerHost          string       `json:"server_host"`
+	ServerPort          int          `json:"server_port"`
+	ServerPath          string       `json:"server_path"`
+	Origin              string       `json:"origin"`
+	NodeA               string       `json:"node_a"`
+	NodeB               string       `json:"node_b"`
+	Exits               []ExitChoice `json:"exits"`
+	MediaHosts          []string     `json:"media_hosts"`
+	Aggregate           *bool        `json:"aggregate"`
+	Mode                string       `json:"mode,omitempty"`
+	TargetMode          string       `json:"target_mode,omitempty"`
+	SafetyFactor        *float64     `json:"safety_factor,omitempty"`
+	MaxTargetMbps       *float64     `json:"max_target_mbps,omitempty"`
+	FallbackBitrateMbps *float64     `json:"fallback_bitrate_mbps,omitempty"`
+	FixedTargetMbps     *float64     `json:"fixed_target_mbps,omitempty"`
+	StartWindowMS       *int         `json:"start_window_ms,omitempty"`
+	UpgradeWaitMS       *int         `json:"upgrade_wait_ms,omitempty"`
+	RecoveryObserveMS   *int         `json:"recovery_observe_ms,omitempty"`
+	CooldownMS          *int         `json:"cooldown_ms,omitempty"`
+	EntityValidation    string       `json:"entity_validation,omitempty"`
+	GlobalBufferMB      int          `json:"global_buffer_mb,omitempty"`
+	MaxActiveSessions   int          `json:"max_active_sessions,omitempty"`
+	HedgeDelayMS        *int         `json:"hedge_delay_ms,omitempty"`
 }
 
 type ApplyResult struct {
@@ -122,7 +138,7 @@ func waitTCP(host string, port int, timeout time.Duration) bool {
 	return false
 }
 
-func (a *Admin) restartExits(engine string) error {
+func (a *Admin) restartExits(engine string, ports []int) error {
 	names := []string{}
 	if a.serviceExists("embybond-exits") {
 		names = []string{"embybond-exits"}
@@ -142,10 +158,32 @@ func (a *Admin) restartExits(engine string) error {
 		}
 	}
 	time.Sleep(400 * time.Millisecond)
-	if !waitTCP("127.0.0.1", 10901, 12*time.Second) || !waitTCP("127.0.0.1", 10902, 12*time.Second) {
-		return fmt.Errorf("专用线路进程未在预期端口启动，请查看 logread -e embybond")
+	for _, p := range ports {
+		if !waitTCP("127.0.0.1", p, 12*time.Second) {
+			return fmt.Errorf("专用线路进程未在预期端口 %d 启动，请查看 logread -e embybond", p)
+		}
 	}
 	return nil
+}
+
+func enabledPorts(cfg *config.Config) []int {
+	var out []int
+	for _, ex := range cfg.Exits {
+		if ex.Disabled {
+			continue
+		}
+		_, ps, err := net.SplitHostPort(ex.Socks)
+		if err != nil {
+			continue
+		}
+		if p, err := strconv.Atoi(ps); err == nil && p > 0 {
+			out = append(out, p)
+		}
+	}
+	if len(out) == 0 {
+		return []int{10901}
+	}
+	return out
 }
 
 func (a *Admin) restartProxy(host string, port int) error {
@@ -225,18 +263,72 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 	if err != nil {
 		return fail(err)
 	}
-	na := passwall.Find(nodes, req.NodeA)
-	nb := passwall.Find(nodes, req.NodeB)
-	if na == nil || nb == nil {
-		return fail(fmt.Errorf("选择的 PassWall 节点不存在，请刷新页面"))
+	choices := req.Exits
+	if len(choices) == 0 {
+		if req.NodeA != "" {
+			choices = append(choices, ExitChoice{NodeID: req.NodeA})
+		}
+		if req.NodeB != "" {
+			choices = append(choices, ExitChoice{NodeID: req.NodeB})
+		}
 	}
-	plan, err := passwall.BuildPlan(*na, *nb, 10901, 10902)
+	if len(choices) < 1 || len(choices) > 4 {
+		return fail(fmt.Errorf("请选择 1 到 4 条线路，并至少启用一条"))
+	}
+	seen := map[string]bool{}
+	allMeta := make([]exitMetaEntry, 0, len(choices))
+	cfgExits := make([]config.ExitConfig, 0, len(choices))
+	var poolNodes []passwall.Node
+	var poolPorts []int
+	firstEnabledSocks := ""
+	for i, ch := range choices {
+		nodeID := strings.TrimSpace(ch.NodeID)
+		if nodeID == "" {
+			return fail(fmt.Errorf("第 %d 条线路未选择节点", i+1))
+		}
+		if seen[nodeID] {
+			return fail(fmt.Errorf("不能重复选择同一个节点"))
+		}
+		seen[nodeID] = true
+		n := passwall.Find(nodes, nodeID)
+		if n == nil {
+			return fail(fmt.Errorf("选择的 PassWall 节点不存在，请刷新页面"))
+		}
+		enabled := ch.Enabled == nil || *ch.Enabled
+		if enabled && !n.Supported {
+			return fail(fmt.Errorf("线路 P%d 节点不可用：%s", i+1, n.Reason))
+		}
+		if !enabled && !n.Supported && len(choices) > 1 {
+			// Keep disabled unsupported entries out of the passwall pool;
+			// they remain visible as disabled config slots.
+		}
+		port := 10901 + i
+		socks := fmt.Sprintf("127.0.0.1:%d", port)
+		allMeta = append(allMeta, exitMetaEntry{NodeID: n.ID, Name: n.Name, Socks: socks})
+		cfgExits = append(cfgExits, config.ExitConfig{ID: n.ID, Name: n.Name, Socks: socks, Disabled: !enabled})
+		if enabled {
+			poolNodes = append(poolNodes, *n)
+			poolPorts = append(poolPorts, port)
+			if firstEnabledSocks == "" {
+				firstEnabledSocks = socks
+			}
+		}
+	}
+	if len(poolNodes) == 0 {
+		return fail(fmt.Errorf("至少需要启用一条线路"))
+	}
+	plan, err := passwall.BuildPool(poolNodes, poolPorts)
 	if err != nil {
 		return fail(err)
 	}
-	addStep(fmt.Sprintf("线路 A：%s（%s）", na.Name, na.Family))
-	addStep(fmt.Sprintf("线路 B：%s（%s）", nb.Name, nb.Family))
-	addStep(fmt.Sprintf("专用线路引擎：%s", plan.Engine))
+	for i, se := range allMeta {
+		state := "启用"
+		if cfgExits[i].Disabled {
+			state = "禁用"
+		}
+		addStep(fmt.Sprintf("线路 P%d：%s（%s，%s，端口 %d）", i+1, se.Name, poolNodeFamily(poolNodes, se.NodeID), state, 10901+i))
+	}
+	addStep(fmt.Sprintf("专用线路引擎：%s，共 %d 条启用线路", plan.Engine, len(poolNodes)))
 
 	if a.d.CheckConfig != nil {
 		if err := a.d.CheckConfig(plan.Engine, plan.Config); err != nil {
@@ -251,6 +343,44 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 	newCfg.MediaHosts = mediaHosts
 	if req.Aggregate != nil {
 		newCfg.Aggregate = *req.Aggregate
+	}
+	if mode := strings.ToLower(strings.TrimSpace(req.Mode)); mode != "" {
+		newCfg.Mode = mode
+	} else if newCfg.Mode == "" {
+		newCfg.Mode = "legacy"
+	}
+	if tm := strings.ToLower(strings.TrimSpace(req.TargetMode)); tm != "" {
+		newCfg.TargetMode = tm
+		if tm != "custom" {
+			// Let Finalize resolve the chosen preset instead of keeping a stale
+			// explicit factor from a previous custom setting.
+			newCfg.SafetyFactor = 0
+		} else if req.SafetyFactor != nil {
+			newCfg.SafetyFactor = *req.SafetyFactor
+		}
+	} else if req.SafetyFactor != nil {
+		newCfg.SafetyFactor = *req.SafetyFactor
+	}
+	if req.MaxTargetMbps != nil {
+		newCfg.MaxTargetMbps = *req.MaxTargetMbps
+	}
+	if req.FallbackBitrateMbps != nil {
+		newCfg.FallbackBitrateMbps = *req.FallbackBitrateMbps
+	}
+	if req.FixedTargetMbps != nil {
+		newCfg.FixedTargetMbps = *req.FixedTargetMbps
+	}
+	if req.StartWindowMS != nil && *req.StartWindowMS > 0 {
+		newCfg.StartWindowMS = *req.StartWindowMS
+	}
+	if req.UpgradeWaitMS != nil && *req.UpgradeWaitMS > 0 {
+		newCfg.UpgradeWaitMS = *req.UpgradeWaitMS
+	}
+	if req.RecoveryObserveMS != nil && *req.RecoveryObserveMS > 0 {
+		newCfg.RecoveryObserveMS = *req.RecoveryObserveMS
+	}
+	if req.CooldownMS != nil && *req.CooldownMS > 0 {
+		newCfg.CooldownMS = *req.CooldownMS
 	}
 	if ev := strings.ToLower(strings.TrimSpace(req.EntityValidation)); ev != "" {
 		if ev != "strict" && ev != "sampled" {
@@ -267,11 +397,11 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 	if req.HedgeDelayMS != nil {
 		newCfg.HedgeDelayMS = *req.HedgeDelayMS
 	}
-	newCfg.Exits = []config.ExitConfig{
-		{Name: "A", Socks: "127.0.0.1:10901"},
-		{Name: "B", Socks: "127.0.0.1:10902"},
+	newCfg.Exits = cfgExits
+	newCfg.APIExit = firstEnabledSocks
+	if serverStats := "/var/lib/embybond/traffic-stats.json"; newCfg.StatsFile == "" {
+		newCfg.StatsFile = serverStats
 	}
-	newCfg.APIExit = "127.0.0.1:10901"
 	if err := newCfg.Finalize(); err != nil {
 		return fail(fmt.Errorf("新配置无效：%v", err))
 	}
@@ -280,10 +410,14 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 		return fail(err)
 	}
 	cfgBytes = append(cfgBytes, '\n')
-	meta := exitMeta{
-		Engine: plan.Engine, NodeA: na.ID, NodeB: nb.ID,
-		NameA: na.Name, NameB: nb.Name,
-		SocksA: "127.0.0.1:10901", SocksB: "127.0.0.1:10902",
+	meta := exitMeta{Engine: plan.Engine, Exits: allMeta}
+	if len(allMeta) > 0 {
+		meta.NodeA, meta.NameA, meta.SocksA = allMeta[0].NodeID, allMeta[0].Name, allMeta[0].Socks
+	}
+	if len(allMeta) > 1 {
+		meta.NodeB, meta.NameB, meta.SocksB = allMeta[1].NodeID, allMeta[1].Name, allMeta[1].Socks
+	} else {
+		meta.SocksB = "127.0.0.1:10902"
 	}
 	metaBytes, _ := json.MarshalIndent(meta, "", "  ")
 	metaBytes = append(metaBytes, '\n')
@@ -306,7 +440,7 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 			rollbackErrs = append(rollbackErrs, rerr.Error())
 			addStep("回滚文件恢复失败：" + rerr.Error())
 		}
-		if rerr := a.restartExits(oldEngine); rerr != nil {
+		if rerr := a.restartExits(oldEngine, enabledPorts(oldCfg)); rerr != nil {
 			rollbackErrs = append(rollbackErrs, "旧线路服务恢复失败："+rerr.Error())
 			addStep("回滚旧线路服务失败：" + rerr.Error())
 		}
@@ -339,10 +473,10 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 		return rollback(fmt.Errorf("写入代理配置失败：%v", err))
 	}
 	addStep("已写入配置")
-	if err := a.restartExits(plan.Engine); err != nil {
+	if err := a.restartExits(plan.Engine, poolPorts); err != nil {
 		return rollback(err)
 	}
-	addStep("两条专用线路已启动")
+	addStep(fmt.Sprintf("%d 条专用线路已启动", len(poolPorts)))
 	if err := a.restartProxy(listenHost, req.ListenPort); err != nil {
 		return rollback(err)
 	}
@@ -351,6 +485,15 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 	st := a.State()
 	res.State = &st
 	return res
+}
+
+func poolNodeFamily(nodes []passwall.Node, id string) string {
+	for _, n := range nodes {
+		if n.ID == id {
+			return n.Family
+		}
+	}
+	return "未知协议"
 }
 
 func originHost(origin string) string {

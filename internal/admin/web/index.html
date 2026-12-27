@@ -28,7 +28,8 @@ h1{font-size:26px;margin:0 0 4px;letter-spacing:.2px}
 .hint{color:var(--muted);font-size:12.5px;margin:4px 0 0}
 .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .row3{display:grid;grid-template-columns:1.4fr .7fr 1fr;gap:12px}
-@media(max-width:640px){.row,.row3{grid-template-columns:1fr}}
+.row4{display:grid;grid-template-columns:repeat(4,1fr);gap:10px}
+@media(max-width:640px){.row,.row3,.row4{grid-template-columns:1fr}}
 label{display:block;font-size:12.5px;color:var(--muted);margin:0 0 6px}
 input[type=text],input[type=number],input[type=password],select,textarea{width:100%;background:var(--panel2);border:1px solid var(--line);color:var(--text);border-radius:11px;padding:11px 12px;font-size:14px;outline:none;transition:.15s}
 input:focus,select:focus,textarea:focus{border-color:var(--accent);box-shadow:0 0 0 3px rgba(91,157,255,.14)}
@@ -43,6 +44,8 @@ button:hover{filter:brightness(1.08);transform:translateY(-1px)}
 button:disabled{opacity:.5;cursor:not-allowed;transform:none;filter:none}
 button.ghost{background:rgba(255,255,255,.05);border:1px solid var(--line);color:var(--text);box-shadow:none}
 button.small{padding:7px 11px;font-size:12.5px;border-radius:9px}
+button.tiny{padding:4px 8px;font-size:11.5px;border-radius:7px}
+button.danger{border-color:rgba(255,107,107,.45);color:#ffb1b1}
 .current{background:linear-gradient(135deg,rgba(91,157,255,.14),rgba(124,108,255,.10));border:1px solid rgba(91,157,255,.35);border-radius:14px;padding:15px;margin-bottom:14px}
 .url{font-size:19px;font-weight:700;word-break:break-all;letter-spacing:.2px}
 .kv{display:grid;grid-template-columns:110px 1fr;gap:6px 12px;font-size:13px;margin-top:12px}
@@ -61,8 +64,21 @@ button.small{padding:7px 11px;font-size:12.5px;border-radius:9px}
 .alert.warn{border-color:rgba(255,184,77,.35);background:rgba(255,184,77,.08)}
 .note{font-size:12px;color:var(--muted);background:rgba(255,255,255,.025);border:1px dashed var(--line);border-radius:11px;padding:10px 12px;margin-top:12px}
 .sessions{width:100%;border-collapse:collapse;font-size:12.5px;margin-top:8px}
-.sessions td,.sessions th{padding:7px 4px;border-bottom:1px solid var(--line);text-align:left}
+.sessions td,.sessions th{padding:7px 4px;border-bottom:1px solid var(--line);text-align:left;vertical-align:top}
 .sessions th{color:var(--muted);font-weight:500}
+.exitRow{display:grid;grid-template-columns:52px 1fr 74px 120px;gap:8px;align-items:center;background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px;margin-bottom:8px}
+@media(max-width:640px){.exitRow{grid-template-columns:44px 1fr;gap:8px}.exitRow .exitCtrl{grid-column:2;display:flex;gap:6px;flex-wrap:wrap}}
+.exitRow .pri{font-weight:700;color:var(--accent);font-size:13px}
+.exitRow .port{color:var(--muted);font-size:11.5px}
+.exitRow .exitCtrl{display:flex;gap:6px;justify-content:flex-end;flex-wrap:wrap}
+.exitRow .exitName{font-size:11.5px;color:var(--muted);margin-top:4px}
+.exitRow .exitName b{color:var(--text);font-weight:600}
+.badge{display:inline-block;padding:1px 7px;border-radius:999px;font-size:11px;border:1px solid var(--line);color:var(--muted);margin-right:5px}
+.badge.ok{color:var(--good);border-color:rgba(57,217,138,.35)}
+.badge.warn{color:var(--warn);border-color:rgba(255,184,77,.35)}
+.badge.bad{color:var(--bad);border-color:rgba(255,107,107,.35)}
+details{background:var(--panel2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-top:10px}
+details summary{cursor:pointer;font-size:12.5px;color:var(--muted);font-weight:600}
 .spinner{width:14px;height:14px;border:2px solid rgba(255,255,255,.35);border-top-color:white;border-radius:50%;display:inline-block;vertical-align:-2px;margin-right:6px;animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 footer{color:var(--muted);font-size:12px;text-align:center;margin-top:8px}
@@ -120,7 +136,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
         <input id="forgotPass" type="password" autocomplete="new-password" placeholder="至少 8 位">
       </div>
       <div class="field">
-        <label for="forgotPass2">确认新密码</label>
+        <label for="forgotPass2">确认新管理员密码</label>
         <input id="forgotPass2" type="password" autocomplete="new-password" placeholder="再次输入新密码">
       </div>
     </div>
@@ -137,7 +153,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
   <header>
     <div>
       <h1>EmbyBond 管理面板</h1>
-      <div class="sub">选择两条 PassWall 线路，为本地 Emby 视频流做双线路聚合。页面仅用于家庭局域网管理。</div>
+      <div class="sub">1～4 条 PassWall 线路池 · 按优先级逐级启用 · 媒体码率感知的自适应带宽聚合。页面仅用于家庭局域网管理。</div>
     </div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
       <span class="pill"><span id="dotProxy" class="dot"></span><span id="txtProxy">主服务</span></span>
@@ -155,13 +171,12 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
           <div class="url" id="embyUrl">加载中…</div>
           <div class="btns" style="margin-top:10px">
             <button class="ghost small" id="copyBtn">复制地址</button>
-            <a id="statusLink" href="#" target="_blank" rel="noopener" style="display:none;color:var(--accent);font-size:12.5px;align-self:center">打开状态页</a>
             <span style="color:var(--muted);font-size:12px;align-self:center">详细状态仅限路由器本机 / 管理端查看</span>
           </div>
         </div>
         <div class="kv">
-          <div class="k">线路 A</div><div id="curA">—</div>
-          <div class="k">线路 B</div><div id="curB">—</div>
+          <div class="k">调度模式</div><div id="curMode">—</div>
+          <div class="k">线路池</div><div id="curExits">—</div>
           <div class="k">Emby 服务器</div><div id="curOrigin">—</div>
           <div class="k">媒体域名</div><div id="curHosts">—</div>
           <div class="k">专用引擎</div><div id="curEngine">—</div>
@@ -169,20 +184,14 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
       </div>
 
       <div class="card">
-        <h2><span class="num">1</span> 选择两条 PassWall 线路</h2>
-        <div class="row">
-          <div>
-            <label for="nodeA">线路 A（主线路 / 控制面）</label>
-            <select id="nodeA"></select>
-            <div class="nodebox" id="infoA">等待选择</div>
-          </div>
-          <div>
-            <label for="nodeB">线路 B（并行下载）</label>
-            <select id="nodeB"></select>
-            <div class="nodebox" id="infoB">等待选择</div>
-          </div>
+        <h2><span class="num">1</span> 线路池与优先级（最多 4 条）</h2>
+        <p class="hint">从上到下即优先级 P1 → P4。P1 最高：只有 P1 无法满足媒体目标带宽时，系统才会按顺序启用 P2 / P3 / P4 补充缺口；高优先级线路恢复后会自动退出不需要的低优先级线路。可停用某条线路或调整顺序。</p>
+        <div id="exitRows" style="margin-top:12px"></div>
+        <div class="btns">
+          <button class="ghost small" id="addExitBtn" type="button">＋ 添加线路</button>
+          <span class="hint">最多 4 条；未启用的线路不会启动专用进程，也不消耗内存。</span>
         </div>
-        <p class="hint" id="nodeHint">正在读取 PassWall 节点…</p>
+        <p class="hint" id="nodeHint" style="margin-top:10px">正在读取 PassWall 节点…</p>
       </div>
 
       <div class="card">
@@ -214,22 +223,73 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
           <label for="mediaHosts">媒体域名白名单（每行一个；测试成功后会自动填入）</label>
           <textarea id="mediaHosts" placeholder="strm.example.com"></textarea>
         </div>
-        <label class="hint" style="display:flex;align-items:center;gap:8px;cursor:pointer">
-          <input type="checkbox" id="aggregate" checked style="width:auto"> 启用双线路聚合（取消后仅单线路普通转发）
+        <label class="hint" id="aggregateWrap" style="display:flex;align-items:center;gap:8px;cursor:pointer">
+          <input type="checkbox" id="aggregate" checked style="width:auto"> 启用多线路聚合（传统模式的兼容开关；取消后仅普通转发）
         </label>
-        <div class="field" style="margin-top:14px">
-          <label for="entityValidation">无 ETag 媒体源的实体校验（高级）</label>
-          <select id="entityValidation">
-            <option value="strict">严格（默认）：必须有强 ETag，否则只走单线路</option>
-            <option value="sampled">采样校验：比对首/中/尾各 64 KiB 后允许双线路聚合</option>
-          </select>
-          <span class="hint">部分自建 Emby 或对象存储不返回 ETag / 修改时间。严格模式在这些源站只会单线路转发；采样校验可以启用双线路聚合，但无法识别播放途中源文件被替换的情况。不确定时先用严格模式测试。</span>
-        </div>
       </div>
 
       <div class="card">
-        <h2><span class="num">3</span> 先测试服务器是否支持聚合</h2>
-        <p class="hint">测试会在路由器临时启动一套独立线路（不会打断当前播放），登录你的 Emby 账号，找到一个视频并验证两条线路能否并行、正确地读取同一段数据。账号密码只用于本次测试，不会保存，也不会写入日志。</p>
+        <h2><span class="num">3</span> 调度策略与码率目标</h2>
+        <div class="row">
+          <div class="field">
+            <label for="mode">聚合模式</label>
+            <select id="mode">
+              <option value="smart">智能优先级（推荐）：读取实际媒体码率并动态补缺口</option>
+              <option value="fixed">固定目标：始终以指定目标带宽拉流</option>
+              <option value="legacy">传统并行：原有双/多线路同时并行（兼容旧行为）</option>
+            </select>
+          </div>
+          <div class="field" id="targetModeField">
+            <label for="targetMode">目标策略（智能模式）</label>
+            <select id="targetMode">
+              <option value="moderate">稳健（安全系数 1.2）</option>
+              <option value="balanced">均衡（安全系数 1.5，建议默认）</option>
+              <option value="fast">快速缓冲（安全系数 2.0）</option>
+              <option value="custom">自定义倍率</option>
+            </select>
+          </div>
+        </div>
+        <div class="row4">
+          <div class="field" id="safetyField">
+            <label for="safetyFactor">安全倍率</label>
+            <input id="safetyFactor" type="number" min="1" max="3" step="0.05" placeholder="1.5">
+          </div>
+          <div class="field">
+            <label for="fallbackBitrate">未知码率兜底（Mbps）</label>
+            <input id="fallbackBitrate" type="number" min="1" max="500" step="1" placeholder="80">
+          </div>
+          <div class="field">
+            <label for="maxTarget">目标上限（Mbps，0=不限）</label>
+            <input id="maxTarget" type="number" min="0" max="1000" step="1" placeholder="0">
+          </div>
+          <div class="field" id="fixedTargetField">
+            <label for="fixedTarget">固定目标带宽（Mbps）</label>
+            <input id="fixedTarget" type="number" min="1" max="1000" step="1" placeholder="80">
+          </div>
+        </div>
+        <div class="field">
+          <label for="entityValidation">无 ETag 媒体源的实体校验（高级）</label>
+          <select id="entityValidation">
+            <option value="strict">严格（默认）：必须有强 ETag，否则只走单线路</option>
+            <option value="sampled">采样校验：比对首/中/尾各 64 KiB 后允许多线路聚合</option>
+          </select>
+          <span class="hint">部分自建 Emby 或对象存储不返回 ETag / 修改时间。严格模式在这些源站只会单线路转发；采样校验可以启用多线路聚合，但无法识别播放途中源文件被替换的情况。不确定时先用严格模式测试。</span>
+        </div>
+        <details>
+          <summary>高级时序参数（默认即可；单位为毫秒）</summary>
+          <div class="row4" style="margin-top:10px">
+            <div class="field"><label for="startWindow">启动观察窗口</label><input id="startWindow" type="number" min="1000" max="30000" step="100" placeholder="2500"></div>
+            <div class="field"><label for="upgradeWait">缺口持续后升级等待</label><input id="upgradeWait" type="number" min="1000" max="60000" step="100" placeholder="3500"></div>
+            <div class="field"><label for="recoveryObserve">高优先级恢复观察</label><input id="recoveryObserve" type="number" min="10000" max="120000" step="500" placeholder="18000"></div>
+            <div class="field"><label for="cooldown">失败线路冷却</label><input id="cooldown" type="number" min="1000" max="120000" step="1000" placeholder="20000"></div>
+          </div>
+          <span class="hint">P1 满足目标时不会启用 P2；只有缺口持续超过“升级等待”才逐级启用下一路；P1 恢复并稳定超过“恢复观察”后，低优先级线路退出并进入“失败线路冷却”同等冷却观察期后仍可按优先级回归。</span>
+        </details>
+      </div>
+
+      <div class="card">
+        <h2><span class="num">4</span> 先测试服务器是否支持聚合</h2>
+        <p class="hint">测试会在路由器临时启动一套独立线路进程（不会打断当前播放），登录你的 Emby 账号，找到一个视频并验证所有已启用线路能否并行、正确地读取同一段数据。账号密码只用于本次测试，不会保存，也不会写入日志。</p>
         <div class="row" style="margin-top:14px">
           <div class="field">
             <label for="testUser">Emby 用户名</label>
@@ -248,10 +308,10 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
       </div>
 
       <div class="card">
-        <h2><span class="num">4</span> 保存并应用</h2>
+        <h2><span class="num">5</span> 保存并应用</h2>
         <div class="btns">
           <button id="applyBtn" type="button">保存并应用配置</button>
-          <span class="hint" id="applyHint">应用时只会重启 EmbyBond 自己的服务，不会改动 PassWall 节点或规则。</span>
+          <span class="hint" id="applyHint">应用时只会重启 EmbyBond 自己的服务，不会改动 PassWall 节点或规则；失败会自动回滚到修改前配置。</span>
         </div>
         <div id="applyResult"></div>
       </div>
@@ -261,25 +321,51 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
       <div class="card">
         <h2><span class="num">i</span> 使用步骤</h2>
         <p class="hint" style="font-size:13px;line-height:1.8">
-          1. 选择两条 PassWall 节点（支持 VLESS Reality、VMess、Hysteria2、TUIC）。<br>
-          2. 填写 Emby 服务器地址、端口和路径，确认本地聚合端口。<br>
-          3. 输入 Emby 用户名和密码，点击“测试”，确认出现“支持双线路聚合”。<br>
+          1. 按优先级选择 1～4 条 PassWall 节点（支持 VLESS Reality、VMess、Hysteria2、TUIC），可拖动顺序调整（用上下按钮）。<br>
+          2. 填写 Emby 服务器地址、端口和路径，确认本地聚合端口与调度模式。<br>
+          3. 输入 Emby 用户名和密码，点击“测试”，确认出现“支持多线路聚合”。<br>
           4. 点击“保存并应用”，然后把本地 Emby 客户端的服务器地址改成上方显示的地址，继续用原来的账号密码登录。
         </p>
         <div class="note">安全提示：管理面板需要独立的管理员密码（仅保存加盐哈希，不保存明文，也不使用 Emby 密码）。请只在家庭局域网内访问；不要把 8099 和聚合端口映射到公网。测试时填写的 Emby 密码只用于本次临时测试，不会保存到配置文件。</div>
       </div>
 
       <div class="card">
-        <h2><span class="num">◎</span> 最近一次播放会话</h2>
-        <div id="sessionBox"><span class="hint">暂无会话记录。正常播放后这里会显示两条线路各自承担的数据量。</span></div>
-        <p class="hint">判断加速是否生效：模式应为 <code>aggregate</code>，线路 A 和 B 都应有明显的数据量，且存在并行重叠时间。只显示“能播放”不等于带宽叠加成功。</p>
+        <h2><span class="num">◎</span> 当前 / 最近播放会话</h2>
+        <div id="sessionBox"><span class="hint">暂无会话记录。正常播放后这里会显示目标码率、需求状态和各线路实际贡献。</span></div>
+        <p class="hint" style="margin-top:10px">判断聚合是否生效：智能模式下看“实际码率 / 目标带宽 / 达成”，以及各线路状态（working 表示正在工作）与实际有效带宽；只有目标未满足时低优先级线路才会加入。不要仅以“能播放”判断带宽叠加成功。</p>
+      </div>
+
+      <div class="card">
+        <h2><span class="num">Σ</span> 线路流量统计（按 NodeID）</h2>
+        <div id="trafficBox"><span class="hint">暂无统计</span></div>
+        <div class="row" style="margin-top:10px;grid-template-columns:1fr 1fr">
+          <div>
+            <label for="trafficNode">重置范围节点</label>
+            <select id="trafficNode"><option value="*">全部节点</option></select>
+          </div>
+          <div>
+            <label for="trafficScope">统计周期</label>
+            <select id="trafficScope">
+              <option value="all">全部（会话/今日/本月/累计）</option>
+              <option value="session">本次运行</option>
+              <option value="today">今日</option>
+              <option value="month">本月</option>
+              <option value="lifetime">累计持久化</option>
+            </select>
+          </div>
+        </div>
+        <div class="btns">
+          <button class="ghost small danger" id="resetTrafficBtn" type="button">重置所选统计</button>
+          <span class="hint" id="trafficMsg"></span>
+        </div>
       </div>
 
       <div class="card">
         <h2><span class="num">?</span> 常见问题</h2>
         <p class="hint" style="line-height:1.8">
           <b>测试提示“未返回外部重定向”</b>：说明这个 Emby 服务器直接在本域返回视频，当前版本只对跳转到媒体域名的视频做聚合。<br><br>
-          <b>测试提示某条线路失败</b>：先在 PassWall 里确认该节点可用，或换一条同协议的节点。VMess 与 VLESS Reality 节点由 Xray 独立运行，Hysteria2 / TUIC 及混合组合由 sing-box 独立运行，不会修改 PassWall 的节点配置。VMess 目前支持 TCP/RAW、WebSocket、gRPC、HTTPUpgrade，可选 TLS；不支持 mKCP、XHTTP 和 Reality。<br><br>
+          <b>测试提示某条线路失败</b>：先在 PassWall 里确认该节点可用，或在面板里停用 / 更换该节点。VMess 与 VLESS Reality 节点由 Xray 独立运行，Hysteria2 / TUIC 及混合组合由 sing-box 独立运行，不会修改 PassWall 的节点配置。<br><br>
+          <b>为什么只有 P1 在工作</b>：智能模式下 P1 已经满足目标带宽（例如媒体码率 20 Mbps，目标 30 Mbps），系统不会无谓启用 P2；当 P1 不足时才按优先级逐级补缺口。<br><br>
           <b>更换端口后旧地址失效</b>：在本地 Emby 客户端里改成新显示的地址即可。
         </p>
       </div>
@@ -299,15 +385,16 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
   let authConfigured = false;
   let authView = 'login';
   let recoveryAvailable = false;
-  let statusTimer = null;
+  let exitRows = [];
 
   function setText(el, v){ el.textContent = v == null || v === '' ? '—' : String(v); }
   function fmtBytes(n){
     if(!n) return '0 B';
-    const u = ['B','KiB','MiB','GiB']; let i = 0, x = n;
+    const u = ['B','KiB','MiB','GiB']; let i = 0, x = Number(n);
     while(x >= 1024 && i < u.length-1){ x /= 1024; i++; }
     return x.toFixed(i ? 1 : 0) + ' ' + u[i];
   }
+  function fmtMbps(v){ return (v == null || isNaN(v)) ? '—' : Number(v).toFixed(1) + ' Mbps'; }
   function esc(s){ const d = document.createElement('div'); d.textContent = s == null ? '' : String(s); return d.innerHTML; }
 
   function parseOrigin(origin){
@@ -315,6 +402,27 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
       const u = new URL(origin);
       return { host: u.hostname, port: u.port ? parseInt(u.port,10) : 443, path: u.pathname === '/' ? '' : u.pathname };
     }catch(e){ return {host:'', port:443, path:''}; }
+  }
+  function modeLabel(m){
+    if(m === 'smart') return '智能优先级 (smart)';
+    if(m === 'fixed') return '固定目标 (fixed)';
+    if(m === 'legacy') return '传统并行 (legacy)';
+    return m || '—';
+  }
+  function targetLabel(t){
+    return ({moderate:'稳健', balanced:'均衡', fast:'极速', custom:'自定义'})[t] || t || '—';
+  }
+  function stateLabel(s){
+    return ({working:'工作中', standby:'待命', disabled:'已停用', cooldown:'冷却中'})[s] || s || '—';
+  }
+  function demandLabel(d){
+    return ({demand:'正常有下载需求', backpressure:'客户端反压（缓存充足）', paused:'播放已暂停', local_resource:'路由器本地资源受限'})[d] || d || '—';
+  }
+  function stateBadge(s){
+    let cls = 'warn';
+    if(s === 'working') cls = 'ok';
+    else if(s === 'cooldown') cls = 'bad';
+    return `<span class="badge ${cls}">${esc(stateLabel(s))}</span>`;
   }
 
   function updateStatus(){
@@ -324,39 +432,151 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     setText($('curOrigin'), p.origin);
     setText($('curHosts'), (p.media_hosts || []).join('、'));
     setText($('curEngine'), state.exits && state.exits.engine);
-    setText($('curA'), state.exits && state.exits.node_a ? (state.exits.name_a || state.exits.node_a) + ' · ' + state.exits.node_a : '未设置');
-    setText($('curB'), state.exits && state.exits.node_b ? (state.exits.name_b || state.exits.node_b) + ' · ' + state.exits.node_b : '未设置');
-    const link = $('statusLink');
-    if(link){ link.style.display = 'none'; }
+    setText($('curMode'), modeLabel(p.mode));
+    const ex = (state.exits && state.exits.exits) || [];
+    if(ex.length){
+      $('curExits').innerHTML = ex.map(e=>{
+        const tag = !e.enabled ? '<span class="badge">停用</span>' : (e.priority === 1 ? '<span class="badge ok">P1</span>' : `<span class="badge warn">P${e.priority}</span>`);
+        return `${tag}${esc(e.name || e.node_id || '未选择')}${e.socks ? ' · ' + esc(e.socks) : ''}`;
+      }).join('<br>');
+    } else {
+      setText($('curExits'), '未设置');
+    }
     setText($('ver'), 'v' + (state.version || ''));
     $('dotProxy').className = 'dot ' + (state.services && state.services.proxy ? 'ok' : 'bad');
     setText($('txtProxy'), '主服务 ' + (state.services && state.services.proxy ? '运行中' : '未运行'));
     $('dotExits').className = 'dot ' + (state.services && state.services.exits ? 'ok' : 'bad');
     setText($('txtExits'), '专用线路 ' + (state.services && state.services.exits ? '运行中' : '未运行'));
     renderSession();
+    renderTraffic();
+  }
+
+  function exitDeliveredTable(s){
+    const ad = s.adaptive;
+    const delivered = s.exit_delivered_bytes || {};
+    const names = {};
+    ((state && state.exits && state.exits.exits) || []).forEach(e=>{ names[e.node_id] = e.name || e.node_id; });
+    if(ad && ad.exits && ad.exits.length){
+      let rows = ad.exits.map(e=>{
+        const key = e.id || e.name || '';
+        const bytes = delivered[key] != null ? delivered[key] : (delivered[e.name] != null ? delivered[e.name] : 0);
+        return `<tr><td>P${e.priority} ${esc(e.name || e.id || '')}</td><td>${stateBadge(e.state)}${e.active ? '<span class="badge ok">active</span>' : ''}</td><td>${e.gate_mbps ? fmtMbps(e.gate_mbps) : '不限'}</td><td>${fmtMbps(e.effective_mbps)}</td><td>${fmtBytes(bytes)}</td><td>${e.in_flight || 0}</td><td>${esc(e.reason || '')}</td></tr>`;
+      }).join('');
+      return `<table class="sessions"><tr><th>线路</th><th>状态</th><th>配额门限</th><th>有效速率</th><th>本会话交付</th><th>在途</th><th>说明</th></tr>${rows}</table>`;
+    }
+    const entries = Object.keys(delivered);
+    if(entries.length){
+      const rows = entries.map(k=>`<tr><td>${esc(names[k] || k)}</td><td>${k}</td><td>${fmtBytes(delivered[k])}</td></tr>`).join('');
+      return `<table class="sessions"><tr><th>线路</th><th>NodeID</th><th>本会话交付</th></tr>${rows}</table>`;
+    }
+    return '';
   }
 
   function renderSession(){
     const box = $('sessionBox');
     const s = state && state.latest_session;
-    if(!s){ box.innerHTML = '<span class="hint">暂无会话记录。正常播放后这里会显示两条线路各自承担的数据量。</span>'; return; }
-    const ok = !!(s.dual_exit_delivered && s.actual_aggregate);
-    const parallel = !!(s.parallel_delivered);
-    const verdict = ok
-      ? (parallel ? '本次会话两条线路都交付了有效媒体数据，并且存在并行下载时间。' : '两条线路都交付了数据，但未观察到并行重叠时间。')
-      : (s.mode === 'aggregate' ? '虽已配置双线路，但本次会话未确认两条线路都贡献了有效数据，可能已回落单线路或请求太小。' : '本次会话为普通单线路透传。');
-    const upstreamA = s.exit_a_upstream_bytes != null ? s.exit_a_upstream_bytes : '—';
-    const upstreamB = s.exit_b_upstream_bytes != null ? s.exit_b_upstream_bytes : '—';
-    box.innerHTML = `
+    if(!s){ box.innerHTML = '<span class="hint">暂无会话记录。正常播放后这里会显示目标码率、需求状态和各线路实际贡献。</span>'; return; }
+    const ad = s.adaptive;
+    let top = `<table class="sessions">
+      <tr><th>会话</th><td>${s.active ? '<span class="badge ok">进行中</span>' : esc(s.status || '—')}</td><th>模式</th><td>${esc(modeLabel(s.mode || ''))}</td></tr>
+      <tr><th>有效吞吐（交付客户端）</th><td>${fmtMbps(s.delivered_mbps)}</td><th>交付数据量</th><td>${fmtBytes(s.delivered_bytes)}</td></tr>
+      <tr><th>数据块</th><td>${s.chunks_ok || 0} 成功 / ${s.chunks_failed || 0} 失败</td><th>重试</th><td>${s.retries || 0}</td></tr>
+    </table>`;
+    let adaptiveHtml = '';
+    if(ad){
+      const verdictCls = ad.target_met ? 'ok' : 'warn';
+      let verdict = ad.target_met ? '目标带宽已达成。' : '目标带宽尚未达成：' + (ad.reason || '等待调度评估');
+      adaptiveHtml = `<div class="alert ${verdictCls}" style="margin-top:10px"><b>${esc(demandLabel(ad.demand_state))}</b> · ${esc(verdict)}</div>
       <table class="sessions">
-        <tr><th>模式</th><td>${esc(s.mode || '—')}</td><th>状态</th><td>${esc(s.status || '—')}</td></tr>
-        <tr><th>有效吞吐</th><td>${s.delivered_mbps ? s.delivered_mbps.toFixed(1)+' Mbps' : '—'}</td><th>交付客户端</th><td>${fmtBytes(s.delivered_bytes)}</td></tr>
-        <tr><th>线路 A 贡献</th><td>${fmtBytes(s.exit_a_bytes)}（读取 ${fmtBytes(upstreamA === '—' ? 0 : upstreamA)}）</td><th>线路 B 贡献</th><td>${fmtBytes(s.exit_b_bytes)}（读取 ${fmtBytes(upstreamB === '—' ? 0 : upstreamB)}）</td></tr>
-        <tr><th>双线路重叠</th><td>${s.overlap_ms || 0} ms${s.overlap_ratio ? ' · ' + Math.round(s.overlap_ratio*100) + '%' : ''}</td><th>冗余上游流量</th><td>${fmtBytes(s.redundant_bytes || 0)}</td></tr>
-        <tr><th>数据块</th><td>${s.chunks_ok || 0} 成功 / ${s.chunks_failed || 0} 失败</td><th>重试 / 回退</th><td>${s.retries || 0}${s.status === 'upstream_error' ? ' · 上游错误' : ''}</td></tr>
-      </table>
-      <div class="alert ${ok && parallel ? 'ok' : 'warn'}" style="margin-top:10px">${verdict}</div>
-    `;
+        <tr><th>实际媒体码率</th><td>${fmtMbps(ad.bitrate_mbps)} <span class="hint">来源：${esc(ad.bitrate_source || '—')}${ad.media_source_kind ? ' · ' + esc(ad.media_source_kind) : ''}</span></td><th>目标带宽</th><td>${fmtMbps(ad.target_mbps)} <span class="hint">来源：${esc(ad.target_source || '—')}${ad.mode === 'smart' ? ' · ' + esc(targetLabel(state.proxy && state.proxy.target_mode)) : ''}</span></td></tr>
+        <tr><th>调度模式</th><td>${esc(modeLabel(ad.mode))}</td><th>达成状态</th><td>${ad.target_met ? '<span class="ok">已达成</span>' : '<span class="warn">未达成</span>'}</td></tr>
+        <tr><th>聚合有效速率</th><td>${fmtMbps(ad.effective_mbps)}</td><th>实际交付速率</th><td>${fmtMbps(ad.delivered_mbps)}</td></tr>
+        <tr><th>需求判定</th><td>${esc(demandLabel(ad.demand_state))}</td><th>本地资源受限</th><td>${ad.local_resource_limited ? '<span class="warn">是</span>' : '否'}</td></tr>
+      </table>`;
+    }
+    box.innerHTML = top + adaptiveHtml + exitDeliveredTable(s);
+  }
+
+  function renderTraffic(){
+    const box = $('trafficBox');
+    const t = state && state.traffic;
+    if(!t || !t.exits || !t.exits.length){
+      box.innerHTML = '<span class="hint">暂无流量统计。完成播放后这里会按节点显示会话 / 今日 / 本月 / 累计数据量。</span>';
+      return;
+    }
+    const rows = t.exits.map(e=>`<tr>
+      <td><b>${esc(e.name || e.id)}</b><div class="hint">${esc(e.id)}</div></td>
+      <td>${fmtBytes(e.session_bytes)}</td><td>${fmtBytes(e.today_bytes)}</td>
+      <td>${fmtBytes(e.month_bytes)}</td><td>${fmtBytes(e.lifetime_bytes)}</td>
+      <td>${e.share != null ? (e.share*100).toFixed(1) + '%' : '—'}</td>
+    </tr>`).join('');
+    box.innerHTML = `<div class="hint">统计起点：${esc(t.since || '—')} · 累计总量：<b>${fmtBytes(t.lifetime_total_bytes)}</b>${t.note ? ' · ' + esc(t.note) : ''}</div>
+      <table class="sessions"><tr><th>节点（NodeID）</th><th>本次运行</th><th>今日</th><th>本月</th><th>累计</th><th>占比</th></tr>${rows}</table>`;
+    const sel = $('trafficNode');
+    const cur = sel.value;
+    const opts = ['<option value="*">全部节点</option>'].concat(t.exits.map(e=>`<option value="${esc(e.id)}">${esc(e.name || e.id)} (${esc(e.id)})</option>`)).join('');
+    sel.innerHTML = opts;
+    if(cur && Array.from(sel.options).some(o=>o.value === cur)) sel.value = cur;
+  }
+
+  function nodeOptionsFor(selectedId){
+    const nodes = (state && state.nodes) || [];
+    if(!nodes.length) return '<option value="">没有可用的 PassWall 节点</option>';
+    const groups = {};
+    nodes.forEach(n => { (groups[n.family] = groups[n.family] || []).push(n); });
+    let html = '';
+    Object.keys(groups).forEach(fam=>{
+      html += `<optgroup label="${esc(fam)}">`;
+      groups[fam].forEach(n=>{
+        const sel = n.id === selectedId ? ' selected' : '';
+        html += `<option value="${esc(n.id)}"${sel}>${esc(n.name)} · ${esc(n.family)}</option>`;
+      });
+      html += '</optgroup>';
+    });
+    return html;
+  }
+
+  function renderExitRows(){
+    const box = $('exitRows');
+    const nodes = (state && state.nodes) || [];
+    box.innerHTML = exitRows.map((row, i)=>{
+      const n = nodes.find(x=>x.id === row.node_id);
+      const port = 10901 + i;
+      return `<div class="exitRow" data-idx="${i}">
+        <div><div class="pri">P${i+1}</div><div class="port">:${port}</div></div>
+        <div>
+          <select data-role="node" data-idx="${i}">${nodeOptionsFor(row.node_id)}</select>
+          <div class="exitName" id="exitName${i}"></div>
+        </div>
+        <label style="display:flex;align-items:center;gap:6px;margin:0;cursor:pointer"><input type="checkbox" data-role="enabled" data-idx="${i}" ${row.enabled ? 'checked' : ''} style="width:auto"> 启用</label>
+        <div class="exitCtrl">
+          <button class="ghost tiny" data-act="up" data-idx="${i}" title="上移" ${i===0?'disabled':''}>↑</button>
+          <button class="ghost tiny" data-act="down" data-idx="${i}" title="下移" ${i===exitRows.length-1?'disabled':''}>↓</button>
+          <button class="ghost tiny danger" data-act="del" data-idx="${i}" title="移除" ${exitRows.length<=1?'disabled':''}>移除</button>
+        </div>
+      </div>`;
+    }).join('');
+    exitRows.forEach((row, i)=>{
+      const el = $('exitName'+i);
+      const n = nodes.find(x=>x.id === row.node_id);
+      if(!el) return;
+      const dup = exitRows.filter(r=>r.node_id === row.node_id).length > 1;
+      el.innerHTML = n
+        ? `<b>${esc(n.name)}</b> · ${esc(n.family)} · ${esc(n.protocol || '')}<br>NodeID：<code>${esc(n.id)}</code>${row.enabled ? '' : ' · <span class="warn">已停用</span>'}${dup ? ' · <span class="bad">节点重复</span>' : ''}`
+        : '等待选择';
+    });
+    $('addExitBtn').disabled = exitRows.length >= 4;
+  }
+
+  function updateAdaptiveFields(){
+    const mode = $('mode').value;
+    const tm = $('targetMode').value;
+    $('targetModeField').style.display = mode === 'smart' ? 'block' : 'none';
+    $('safetyField').style.display = mode === 'smart' ? 'block' : 'none';
+    $('fixedTargetField').style.display = mode === 'fixed' ? 'block' : 'none';
+    const custom = mode === 'smart' && tm === 'custom';
+    $('safetyFactor').disabled = !custom;
+    $('aggregateWrap').style.display = mode === 'legacy' ? 'flex' : 'none';
   }
 
   function populateForm(){
@@ -368,50 +588,38 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     $('mediaHosts').value = (p.media_hosts || []).join('\n');
     $('aggregate').checked = p.aggregate !== false;
     $('entityValidation').value = p.entity_validation === 'sampled' ? 'sampled' : 'strict';
+    $('mode').value = ['smart','fixed','legacy'].includes(p.mode) ? p.mode : 'legacy';
+    $('targetMode').value = ['moderate','balanced','fast','custom'].includes(p.target_mode) ? p.target_mode : 'balanced';
+    $('safetyFactor').value = p.safety_factor || 1.5;
+    $('fallbackBitrate').value = p.fallback_bitrate_mbps || 80;
+    $('maxTarget').value = p.max_target_mbps != null ? p.max_target_mbps : 0;
+    $('fixedTarget').value = p.fixed_target_mbps || p.fallback_bitrate_mbps || 80;
+    $('startWindow').value = p.start_window_ms || 2500;
+    $('upgradeWait').value = p.upgrade_wait_ms || 3500;
+    $('recoveryObserve').value = p.recovery_observe_ms || 18000;
+    $('cooldown').value = p.cooldown_ms || 20000;
     if(!$('listenPort').value){
       $('listenPort').value = p.port || state.suggested_port || 8098;
     }
-    // nodes
     const nodes = state.nodes || [];
-    const groups = {};
-    nodes.forEach(n => { (groups[n.family] = groups[n.family] || []).push(n); });
-    [['nodeA', state.exits && state.exits.node_a], ['nodeB', state.exits && state.exits.node_b]].forEach(([id, current])=>{
-      const sel = $(id); sel.innerHTML = '';
-      if(!nodes.length){
-        sel.appendChild(new Option('没有可用的 PassWall 节点', ''));
-      } else {
-        Object.keys(groups).forEach(fam=>{
-          const og = document.createElement('optgroup'); og.label = fam;
-          groups[fam].forEach(n=>{ og.appendChild(new Option(n.name + ' · ' + fam, n.id)); });
-          sel.appendChild(og);
-        });
-        if(current && nodes.some(n=>n.id === current)) sel.value = current;
-        else if(id === 'nodeB' && sel.value === $('nodeA').value && nodes.length > 1) sel.selectedIndex = 1;
-      }
-    });
-    if(!state.exits || !state.exits.node_a || !state.exits.node_b){
-      const nodes2 = state.nodes || [];
-      if(nodes2.length >= 2 && $('nodeA').value === $('nodeB').value){
-        // choose a different family/neighbor for B when possible
-        const alt = nodes2.find(n => n.id !== $('nodeA').value);
-        if(alt) $('nodeB').value = alt.id;
-      }
+    const sx = (state.exits && state.exits.exits) || [];
+    exitRows = [];
+    if(sx.length){
+      sx.slice(0,4).forEach(e=>exitRows.push({node_id: e.node_id || '', enabled: e.enabled !== false}));
+    } else if(state.exits && (state.exits.node_a || state.exits.node_b)){
+      if(state.exits.node_a) exitRows.push({node_id: state.exits.node_a, enabled: true});
+      if(state.exits.node_b) exitRows.push({node_id: state.exits.node_b, enabled: true});
     }
-    updateNodeInfo();
+    if(!exitRows.length){
+      if(nodes[0]) exitRows.push({node_id: nodes[0].id, enabled: true});
+      else exitRows.push({node_id: '', enabled: true});
+      if(nodes[1]) exitRows.push({node_id: nodes[1].id, enabled: true});
+    }
+    renderExitRows();
+    updateAdaptiveFields();
     $('nodeHint').textContent = `已读取 ${nodes.length} 个可用节点` + (state.unsupported_nodes ? `，另有 ${state.unsupported_nodes} 个暂不支持协议的节点已隐藏` : '') + '。节点凭据不会显示在页面中。';
     if(state.suggested_port) $('suggestBtn').textContent = `使用推荐空闲端口 ${state.suggested_port}`;
     formInitialized = true;
-  }
-
-  function updateNodeInfo(){
-    const nodes = state && state.nodes || [];
-    const pick = id => nodes.find(n => n.id === $(id).value);
-    const a = pick('nodeA'), b = pick('nodeB');
-    $('infoA').innerHTML = a ? `<b>${esc(a.name)}</b><br>${esc(a.family)} · 内部 ID ${esc(a.id)}` : '等待选择';
-    $('infoB').innerHTML = b ? `<b>${esc(b.name)}</b><br>${esc(b.family)} · 内部 ID ${esc(b.id)}` : '等待选择';
-    if(a && b && a.id === b.id){
-      $('infoB').innerHTML += ' <span class="bad">（不能与线路 A 相同）</span>';
-    }
   }
 
   async function api(path, opts){
@@ -610,9 +818,46 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     return {server_host: host, server_port: port, server_path: path};
   }
 
-  function renderSteps(steps, containerId){
-    const box = $(containerId);
-    box.innerHTML = '';
+  function collectExits(){
+    return exitRows.map(r=>({node_id: r.node_id, enabled: !!r.enabled}));
+  }
+  function validateExitsForSubmit(outEl){
+    const enabled = exitRows.filter(r=>r.enabled);
+    if(!enabled.length){ outEl.innerHTML = '<div class="alert bad">请至少启用一条线路。</div>'; return false; }
+    if(enabled.some(r=>!r.node_id)){ outEl.innerHTML = '<div class="alert bad">有已启用的线路尚未选择节点。</div>'; return false; }
+    const ids = enabled.map(r=>r.node_id);
+    if(new Set(ids).size !== ids.length){ outEl.innerHTML = '<div class="alert bad">已启用的线路中不能重复选择同一个节点。</div>'; return false; }
+    if(exitRows.length > 4){ outEl.innerHTML = '<div class="alert bad">最多只能配置 4 条线路。</div>'; return false; }
+    return true;
+  }
+
+  function adaptivePayload(){
+    const mode = $('mode').value;
+    const tm = $('targetMode').value;
+    const num = (id, def) => {
+      const v = parseFloat($(id).value);
+      return isNaN(v) ? def : v;
+    };
+    const intv = (id, def) => {
+      const v = parseInt($(id).value, 10);
+      return isNaN(v) ? def : v;
+    };
+    const p = {
+      mode: mode,
+      target_mode: tm,
+      fallback_bitrate_mbps: num('fallbackBitrate', 80),
+      max_target_mbps: Math.max(0, num('maxTarget', 0)),
+      fixed_target_mbps: num('fixedTarget', 80),
+      start_window_ms: intv('startWindow', 2500),
+      upgrade_wait_ms: intv('upgradeWait', 3500),
+      recovery_observe_ms: intv('recoveryObserve', 18000),
+      cooldown_ms: intv('cooldown', 20000)
+    };
+    p.safety_factor = tm === 'custom' ? num('safetyFactor', 1.5) : 0;
+    return p;
+  }
+
+  function renderSteps(steps, container){
     const wrap = document.createElement('div'); wrap.className = 'steps';
     (steps || []).forEach(s=>{
       const el = document.createElement('div');
@@ -623,8 +868,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
       const d = document.createElement('div'); d.className = 'd'; d.textContent = s.detail || '';
       body.appendChild(t); body.appendChild(d); el.appendChild(mark); el.appendChild(body); wrap.appendChild(el);
     });
-    box.appendChild(wrap);
-    return box;
+    if(container) container.appendChild(wrap);
   }
 
   async function checkPort(){
@@ -644,43 +888,84 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
   });
   $('checkBtn').addEventListener('click', checkPort);
   $('listenPort').addEventListener('blur', checkPort);
-  $('nodeA').addEventListener('change', updateNodeInfo);
-  $('nodeB').addEventListener('change', updateNodeInfo);
+  $('mode').addEventListener('change', updateAdaptiveFields);
+  $('targetMode').addEventListener('change', updateAdaptiveFields);
   $('copyBtn').addEventListener('click', async ()=>{
     const text = $('embyUrl').textContent;
     try { await navigator.clipboard.writeText(text); $('copyBtn').textContent = '已复制'; setTimeout(()=>$('copyBtn').textContent='复制地址',1500); }
     catch(e){ $('copyBtn').textContent = '请手动复制'; }
   });
 
+  $('addExitBtn').addEventListener('click', ()=>{
+    if(exitRows.length >= 4) return;
+    const nodes = (state && state.nodes) || [];
+    const used = new Set(exitRows.map(r=>r.node_id));
+    const next = nodes.find(n=>!used.has(n.id));
+    exitRows.push({node_id: next ? next.id : '', enabled: true});
+    renderExitRows();
+  });
+  $('exitRows').addEventListener('change', e=>{
+    const t = e.target;
+    const i = parseInt(t.dataset.idx || '-1', 10);
+    if(i < 0 || !exitRows[i]) return;
+    if(t.dataset.role === 'node'){ exitRows[i].node_id = t.value; renderExitRows(); }
+    else if(t.dataset.role === 'enabled'){ exitRows[i].enabled = t.checked; renderExitRows(); }
+  });
+  $('exitRows').addEventListener('click', e=>{
+    const btn = e.target.closest('button[data-act]');
+    if(!btn) return;
+    const i = parseInt(btn.dataset.idx, 10);
+    const act = btn.dataset.act;
+    if(i < 0 || !exitRows[i]) return;
+    if(act === 'up' && i > 0){ const tmp = exitRows[i-1]; exitRows[i-1] = exitRows[i]; exitRows[i] = tmp; }
+    else if(act === 'down' && i < exitRows.length-1){ const tmp = exitRows[i+1]; exitRows[i+1] = exitRows[i]; exitRows[i] = tmp; }
+    else if(act === 'del' && exitRows.length > 1){ exitRows.splice(i, 1); }
+    renderExitRows();
+  });
+  $('resetTrafficBtn').addEventListener('click', async ()=>{
+    const btn = $('resetTrafficBtn');
+    const node = $('trafficNode').value || '*';
+    const scope = $('trafficScope').value || 'all';
+    const msg = $('trafficMsg');
+    btn.disabled = true; msg.className = 'hint'; msg.textContent = '正在重置…';
+    try{
+      const r = await api('/api/traffic/reset', {method:'POST', body:JSON.stringify({node, scope})});
+      if(r.ok){ msg.className = 'hint ok'; msg.textContent = '已重置' + (r.traffic && r.traffic.note ? '：' + r.traffic.note : '：所选统计已清零'); await loadState(false); }
+      else { msg.className = 'hint bad'; msg.textContent = r.error || '重置失败'; }
+    }catch(e){ msg.className = 'hint bad'; msg.textContent = '重置失败：' + e.message; }
+    finally{ btn.disabled = false; }
+  });
+
   $('testBtn').addEventListener('click', async ()=>{
     const btn = $('testBtn');
     const out = $('testResult');
-    const a = $('nodeA').value, b = $('nodeB').value;
-    if(!a || !b){ out.innerHTML = '<div class="alert bad">请先选择两条线路。</div>'; return; }
-    if(a === b){ out.innerHTML = '<div class="alert bad">线路 A 和线路 B 不能选择同一个节点。</div>'; return; }
-    const payload = Object.assign({node_a:a, node_b:b, username:$('testUser').value.trim(), password:$('testPass').value, entity_validation:$('entityValidation').value}, originPayload());
+    if(!validateExitsForSubmit(out)) return;
+    const exits = collectExits();
+    const payload = Object.assign({exits: exits, username:$('testUser').value.trim(), password:$('testPass').value, entity_validation:$('entityValidation').value}, originPayload());
     btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>正在测试…';
-    out.innerHTML = '<div class="alert">正在临时启动两条线路并测试，通常需要 5–20 秒，请不要关闭页面…</div>';
+    out.innerHTML = '<div class="alert">正在临时启动线路并测试，通常需要 5–25 秒，请不要关闭页面…</div>';
     try{
       const r = await api('/api/test', {method:'POST', body:JSON.stringify(payload)});
       lastTest = r;
-      let html = '';
+      out.innerHTML = '';
       if(r.supported === true){
-        html += `<div class="alert ok"><b>支持双线路聚合。</b> 已检测到媒体域名：${esc((r.media_hosts||[]).join('、'))}，并已自动填入下方白名单。</div>`;
+        const box = document.createElement('div');
+        box.className = 'alert ok';
+        box.innerHTML = `<b>支持多线路聚合。</b> 已检测到媒体域名：${esc((r.media_hosts||[]).join('、'))}，并已自动填入上方白名单。`;
+        out.appendChild(box);
         $('mediaHosts').value = (r.media_hosts || []).join('\n');
       } else if(r.supported === false){
-        html += `<div class="alert bad"><b>暂不支持或测试未通过：</b>${esc(r.error || '请查看下方步骤')}</div>`;
+        const box = document.createElement('div');
+        box.className = 'alert bad';
+        box.innerHTML = `<b>暂不支持或测试未通过：</b>${esc(r.error || '请查看下方步骤')}`;
+        out.appendChild(box);
       } else if(r.needs_credentials){
-        html += `<div class="alert warn">两条线路都能访问该 Emby 服务器。请填写 Emby 用户名和密码后重新测试，才能验证视频流是否支持双线路聚合。</div>`;
+        const box = document.createElement('div');
+        box.className = 'alert warn';
+        box.textContent = '已启用的线路都能访问该 Emby 服务器。请填写 Emby 用户名和密码后重新测试，才能验证视频流是否支持多线路聚合。';
+        out.appendChild(box);
       }
-      out.innerHTML = html;
-      const stepsBox = document.createElement('div'); out.appendChild(stepsBox);
-      renderSteps(r.steps, 'testResult');
-      if(html){ const again = document.createElement('div'); again.innerHTML = html; out.prepend(again); }
-      if(r.supported === true){
-        // refresh suggested port display but keep form inputs
-        if(state && state.suggested_port) $('suggestBtn').textContent = `使用推荐空闲端口 ${state.suggested_port}`;
-      }
+      renderSteps(r.steps, out);
     }catch(e){
       out.innerHTML = '<div class="alert bad">测试请求失败：' + esc(e.message) + '</div>';
     }finally{
@@ -691,18 +976,18 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
   $('applyBtn').addEventListener('click', async ()=>{
     const btn = $('applyBtn');
     const out = $('applyResult');
-    const a = $('nodeA').value, b = $('nodeB').value;
-    if(!a || !b){ out.innerHTML = '<div class="alert bad">请先选择两条线路。</div>'; return; }
-    if(a === b){ out.innerHTML = '<div class="alert bad">线路 A 和线路 B 不能选择同一个节点。</div>'; return; }
+    if(!validateExitsForSubmit(out)) return;
     const port = parseInt($('listenPort').value || '0', 10);
     if(!port){ out.innerHTML = '<div class="alert bad">请填写本地聚合端口。</div>'; return; }
     const hosts = $('mediaHosts').value.split(/[\n,，]+/).map(x=>x.trim()).filter(Boolean);
     if(!hosts.length){ out.innerHTML = '<div class="alert bad">请先点击“测试”自动检测媒体域名，或手动填写媒体域名白名单。</div>'; return; }
     const payload = Object.assign({
-      listen_port: port, node_a:a, node_b:b,
-      media_hosts: hosts, aggregate: $('aggregate').checked,
+      listen_port: port,
+      exits: collectExits(),
+      media_hosts: hosts,
+      aggregate: $('aggregate').checked,
       entity_validation: $('entityValidation').value
-    }, originPayload());
+    }, adaptivePayload(), originPayload());
     btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>正在保存并重启服务…';
     out.innerHTML = '<div class="alert">正在写入配置并重启 EmbyBond 与专用线路服务，请稍候…</div>';
     try{
@@ -712,7 +997,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
         populateForm(); updateStatus();
         const newUrl = state.proxy && state.proxy.emby_url || '';
         out.innerHTML = `<div class="alert ok"><b>已保存并生效。</b><br>现在把本地 Emby 客户端的服务器地址改成：<b>${esc(newUrl)}</b>，继续使用原来的账号和密码登录。` +
-          `<br><span class="hint">建议先播放一个视频，然后查看“最近一次播放会话”确认 A、B 都有数据。</span></div>`;
+          `<br><span class="hint">建议播放一个高码率视频，然后查看右侧“当前 / 最近播放会话”和“线路流量统计”确认调度与贡献。</span></div>`;
         $('testPass').value = '';
       } else {
         let html = `<div class="alert bad"><b>应用失败：</b>${esc(r.error || '未知错误')}</div>`;
@@ -728,8 +1013,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
 
   // initial load + periodic status refresh (does not overwrite form fields)
   checkSession();
-  if(statusTimer) clearInterval(statusTimer);
-  setInterval(()=>{ if(csrfToken && $('authOverlay').classList.contains('hidden')){ loadState(false); } }, 6000);
+  setInterval(()=>{ if(csrfToken && $('authOverlay').classList.contains('hidden')){ loadState(false); } }, 5000);
 })();
 </script>
 </body>
