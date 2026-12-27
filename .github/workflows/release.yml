@@ -1,5 +1,5 @@
 name: Build OpenWrt release
-# Release pipeline for EmbyBond v0.3.4+ (browser admin setup + recovery question + CLI reset, UI fix).
+# Release pipeline for EmbyBond v0.5.0 (Demand-Aware Bonding).
 
 on:
   push:
