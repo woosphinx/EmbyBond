@@ -1,0 +1,38 @@
+name: Apply EmbyBond v0.4.0 sync
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/apply-v0.4.0-sync.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and verify v0.4.0 sync bundle
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-delay 2 -o /tmp/embybond-sync.tar.gz 'https://aka.doubaocdn.com/s/2xhRDQAcvT'
+          echo '4f57432c1a94ede0de6bf419f9ad6ba206be191c9d73e9fbb695784b9d83d5f0  /tmp/embybond-sync.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/embybond-sync.tar.gz -C .
+          git status --short
+      - name: Commit and push synced project files
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A
+          if git diff --cached --quiet; then
+            echo 'No changed files after bundle extraction'
+            exit 0
+          fi
+          git commit -m 'release: EmbyBond v0.4.0 adaptive priority bonding'
+          git push origin HEAD:main
