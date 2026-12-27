@@ -280,17 +280,18 @@ type adaptiveScheduler struct {
 	noProgressValidated int
 	gateTargetMbps      float64
 
-	shortageSince  time.Time
-	stableSince    time.Time
-	nonDemandSince time.Time
-	lastTick       time.Time
-	prevBusyNanos  int64
-	prevEval       time.Time
-	hwHistory      []headWaitSample
-	lastReason     string
-	report         AdaptiveReport
-	closed         bool
-	stopCh         chan struct{}
+	shortageSince     time.Time
+	lastUpgradeNeedAt time.Time
+	stableSince       time.Time
+	nonDemandSince    time.Time
+	lastTick          time.Time
+	prevBusyNanos     int64
+	prevEval          time.Time
+	hwHistory         []headWaitSample
+	lastReason        string
+	report            AdaptiveReport
+	closed            bool
+	stopCh            chan struct{}
 
 	validation      validationState
 	drain           drainState
@@ -450,7 +451,11 @@ func (sc *adaptiveScheduler) canUseExitLocked(se *schedExit, now time.Time) bool
 		freshSelf := se.verified && !se.verifiedAt.IsZero() && now.Sub(se.verifiedAt) <= verificationTTL
 		sc.m.verifyMu.Lock()
 		vt, ok := sc.m.verifiedExits[se.e.Name]
+		mismatch := sc.m.verifyResults[se.e.Name].mismatch
 		sc.m.verifyMu.Unlock()
+		if mismatch {
+			return false
+		}
 		freshMap := ok && now.Sub(vt) <= verificationTTL
 		if !freshSelf || !freshMap {
 			// Previously verified active line: allow a bounded grace window
@@ -556,9 +561,11 @@ func (sc *adaptiveScheduler) ensureActiveOrVerifyLocked(now time.Time) bool {
 		if !sc.candidateEligibleLocked(se, now) {
 			continue
 		}
-		if sc.m != nil && sc.m.lazyVerify && !se.verified {
-			sc.startExitVerificationLocked(se, now, false)
-			return true
+		if sc.m != nil && sc.m.lazyVerify && !sc.canUseExitLocked(se, now) {
+			if sc.startExitVerificationLocked(se, now, false) {
+				return true
+			}
+			continue
 		}
 		// Non-lazy mode needs no online verification.
 		se.active = true
@@ -855,13 +862,13 @@ func (sc *adaptiveScheduler) hasOtherCandidateLocked(exclude *schedExit, now tim
 }
 
 func (sc *adaptiveScheduler) candidateEligibleLocked(se *schedExit, now time.Time) bool {
-	if se == nil || se.active || se.e.inCooldown() || !se.e.healthyNow() {
+	if se == nil || se.e == nil || !se.e.Enabled || se.active || se.e.inCooldown() || !se.e.healthyNow() {
 		return false
 	}
 	if !se.noBenefitUntil.IsZero() && now.Before(se.noBenefitUntil) {
 		return false
 	}
-	if se.verifyState == "verifying" {
+	if se.verifyState == "verifying" || se.verifyState == "rejected" {
 		return false
 	}
 	return true
@@ -1692,6 +1699,7 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	// lines already deliver the target capability.
 	if !sc.validation.active && !sc.drain.active {
 		if upgradeNeed {
+			sc.lastUpgradeNeedAt = now
 			if sc.shortageSince.IsZero() {
 				sc.shortageSince = now
 			}
@@ -1700,10 +1708,15 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			if now.Sub(sc.shortageSince) >= sc.cfg.UpgradeWait() && !now.Before(sc.noBenefitUntil) {
 				var candidate *schedExit
 				for _, se := range sc.order {
+					// Do not skip an eligible higher-priority line just because its
+					// entity check is still in flight.
+					if !se.active && se.verifyState == "verifying" && se.e.healthyNow() && !se.e.inCooldown() {
+						break
+					}
 					if !sc.candidateEligibleLocked(se, now) {
 						continue
 					}
-					if sc.m != nil && sc.m.lazyVerify && !se.verified {
+					if sc.m != nil && sc.m.lazyVerify && !sc.canUseExitLocked(se, now) {
 						if sc.startExitVerificationLocked(se, now, false) {
 							candidate = nil
 							break
@@ -1750,8 +1763,13 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			// shortage timer (buffer-full and demand can alternate when the
 			// remaining line is only marginally fast enough). Only a sustained
 			// full-buffer period resets the evidence.
-			if state == "demand" || state == "startup" ||
-				now.Sub(sc.nonDemandSince) >= 2*time.Second {
+			// A single scheduler tick can coincide with a worker returning its
+			// slot. Keep already-established evidence briefly while the actual
+			// shortage persists, but require a saturated line at activation.
+			slotTransition := shortage && !capacitySatisfied && !progressReady &&
+				!sc.lastUpgradeNeedAt.IsZero() && now.Sub(sc.lastUpgradeNeedAt) <= 600*time.Millisecond
+			if !slotTransition && (state == "demand" || state == "startup" ||
+				now.Sub(sc.nonDemandSince) >= 2*time.Second) {
 				sc.shortageSince = time.Time{}
 			}
 			if sc.stableSince.IsZero() {

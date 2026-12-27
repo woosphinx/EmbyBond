@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -31,6 +32,8 @@ jobs:
         run: go test ./... -count=1 -timeout 10m
       - name: Race detector
         run: go test -race ./... -count=1 -timeout 15m
+      - name: Smart gap-fill and verification regression (5 runs)
+        run: go test -race ./internal/proxy -run '^(TestAdaptiveEndToEndSmartGapFill|TestV057VerifiedUpgradeCandidateActivatesWithoutSecondWait|TestV059ForcedVerificationBypassesFreshCache)$' -count=5 -v -timeout 5m
       - name: Race detector concurrency stress (20 runs)
         run: go test -race ./internal/proxy -run 'TestStatusConcurrentMappingChurn|TestBufferOwnershipDoubleRelease' -count=20 -timeout 10m
       - name: Cross-compile all OpenWrt targets
