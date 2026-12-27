@@ -475,7 +475,7 @@ func TestAdaptiveFailureCooldownAndRecoveryReAdmit(t *testing.T) {
 	base := sc.started
 	a := schedExitByName(sc, "A").e
 	// P1 fails while active: P2 remains and P3 is promoted as the second
-// mandatory healthy line to preserve the two-line aggregation floor.
+	// mandatory healthy line to preserve the two-line aggregation floor.
 	sc.onExitFailure(a, false)
 	rep := sc.evaluate(base.Add(400 * time.Millisecond))
 	if exitActive(rep, "A") || !exitActive(rep, "B") || !exitActive(rep, "C") {

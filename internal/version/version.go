@@ -15,4 +15,3 @@ func String() string {
 	}
 	return Version + " (" + Commit + ")"
 }
-

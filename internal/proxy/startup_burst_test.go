@@ -51,8 +51,8 @@ func TestStartupBurstStartsAllLinesThenDrainsLowestFirst(t *testing.T) {
 	}
 
 	// After the burst, P1+P2 are the mandatory aggregation floor even when P1
-// alone covers the 20 Mbps target. Only excess tiers P4 and P3 are released,
-// in P4 -> P3 order; P2 is never drained to standby.
+	// alone covers the 20 Mbps target. Only excess tiers P4 and P3 are released,
+	// in P4 -> P3 order; P2 is never drained to standby.
 	var drainOrder []string
 	lastDrain := ""
 	start := base.Add(8 * 300 * time.Millisecond)
@@ -239,4 +239,3 @@ func TestHigherPriorityStandbyRetriesVerificationAboveLowerActiveLines(t *testin
 	}
 	_ = c
 }
-

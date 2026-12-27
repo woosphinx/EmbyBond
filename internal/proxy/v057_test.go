@@ -885,7 +885,7 @@ func TestV057VerifiedUpgradeCandidateActivatesWithoutSecondWait(t *testing.T) {
 				if !active || validating {
 					t.Fatalf("verified P2 must join the P1+P2 baseline after demand satisfied: active=%v validating=%v lower=%v", active, validating, lower)
 				}
-			if !active && !validating {
+				if !active && !validating {
 					t.Fatalf("verified P2 must join the P1+P2 baseline without another wait; active=%v validating=%v lower=%v", active, validating, lower)
 				}
 			}
