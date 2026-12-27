@@ -1,5 +1,5 @@
 name: Build OpenWrt release
-# Release pipeline for EmbyBond v0.5.1 (duration lookup and adaptive convergence).
+# Release pipeline for EmbyBond v0.5.8.
 
 on:
   push:
