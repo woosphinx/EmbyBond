@@ -168,11 +168,11 @@ func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
 	if exitActive(rep, "B") {
 		t.Fatalf("P2 joined before UpgradeWait: %+v", rep.Exits)
 	}
-	t2 := t1.Add(1100 * time.Millisecond)
+	t2 := t1.Add(sc.observationWindowFor(sc.order[0], 10) + adaptiveEvalInterval)
 	advanceProgress(sc, srv, 12)
 	setEffective(sc, "A", 10, t2)
 	setOrdered(sess, 10, t2)
-	rep = advanceHeadWait(sess, sc, t2, 550*time.Millisecond, 1100*time.Millisecond)
+	rep = advanceHeadWait(sess, sc, t2, 750*time.Millisecond, 1500*time.Millisecond)
 	if !exitActive(rep, "B") || rep.UpgradeState != "validating" {
 		t.Fatalf("P2 should enter validation after sustained HOL wait: %+v", rep)
 	}
@@ -180,7 +180,7 @@ func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
 	t3 := t2.Add(2200 * time.Millisecond)
 	advanceProgress(sc, srv, 13)
 	setEffective(sc, "A", 10, t3)
-	setEffective(sc, "B", 0, t3)
+	setEffective(sc, "B", 0.3, t3) // actual trial, no ordered-delivery benefit
 	setOrdered(sess, 10, t3)
 	rep = advanceHeadWait(sess, sc, t3, 700*time.Millisecond, 2200*time.Millisecond)
 	if exitActive(rep, "B") {
@@ -204,7 +204,7 @@ func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
 	t4 := t3.Add(2200 * time.Millisecond)
 	advanceProgress(sc, srv, 14)
 	setEffective(sc, "A", 10, t4)
-	setEffective(sc, "C", 0, t4)
+	setEffective(sc, "C", 0.3, t4) // actual trial, no ordered-delivery benefit
 	setOrdered(sess, 10, t4)
 	rep = advanceHeadWait(sess, sc, t4, 500*time.Millisecond, 2200*time.Millisecond)
 	if exitActive(rep, "B") || exitActive(rep, "C") {
@@ -216,6 +216,57 @@ func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
 	}
 	if kinds["schedule-validate-fail"] < 1 || kinds["schedule-upgrade"] < 2 {
 		t.Fatalf("events = %+v, want validation failure and at least two upgrades", kinds)
+	}
+}
+
+// A candidate exit that takes a few chunks during a high-HOL-wait window is
+// not beneficial when total throughput and ordered delivery regress. This is
+// the real-device failure mode where P2 validation passed with a negative
+// ordered-delivery gain and pulled unnecessary lower-priority traffic.
+func TestAdaptiveValidationRejectsCandidateWhenDeliveryRegresses(t *testing.T) {
+	sc, srv, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
+		c.StartWindowMS = 1000
+		c.UpgradeWaitMS = 1000
+		c.CooldownMS = 8000
+		c.FallbackBitrateMbps = 20
+	})
+	base := sc.started
+	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
+	advanceProgress(sc, srv, 10)
+	sc.evaluate(base)
+	t1 := base.Add(1200 * time.Millisecond)
+	advanceProgress(sc, srv, 11)
+	setEffective(sc, "A", 5, t1)
+	setOrdered(sess, 5, t1)
+	rep := advanceHeadWait(sess, sc, t1, 900*time.Millisecond, 1200*time.Millisecond)
+	if exitActive(rep, "B") {
+		t.Fatalf("P2 joined before sustained shortage: %+v", rep.Exits)
+	}
+	t2 := t1.Add(sc.observationWindowFor(sc.order[0], 5) + adaptiveEvalInterval)
+	advanceProgress(sc, srv, 12)
+	setEffective(sc, "A", 5, t2)
+	setOrdered(sess, 5, t2)
+	rep = advanceHeadWait(sess, sc, t2, 750*time.Millisecond, 1500*time.Millisecond)
+	if !exitActive(rep, "B") || rep.UpgradeState != "validating" {
+		t.Fatalf("P2 should enter validation after sustained HOL wait: %+v", rep.Exits)
+	}
+	// Trial window: P1 drops to 2 Mbps, P2 delivers 3 Mbps, but ordered
+	// delivery drops from 5 to 2 Mbps and HOL wait rises further. P2 took
+	// real traffic yet made end-to-end delivery worse.
+	t3 := t2.Add(2200 * time.Millisecond)
+	advanceProgress(sc, srv, 13)
+	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
+	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
+	setEffective(sc, "A", 2, t3)
+	setEffective(sc, "B", 3, t3)
+	setOrdered(sess, 2, t3)
+	rep = advanceHeadWait(sess, sc, t3, 2000*time.Millisecond, 2200*time.Millisecond)
+	if exitActive(rep, "B") {
+		t.Fatalf("P2 must roll back when ordered delivery regresses: %+v", rep.Exits)
+	}
+	p2 := schedExitByName(sc, "B")
+	if p2 == nil || p2.validationResult != "no_benefit" || p2.noBenefitCount != 1 || p2.lastValidationGain >= 0 {
+		t.Fatalf("P2 validation state = %+v, want no_benefit with negative gain", p2)
 	}
 }
 
@@ -240,11 +291,11 @@ func TestAdaptiveUnknownReferenceGrowsGateWhenStillShort(t *testing.T) {
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
 	setOrdered(sess, 30, t0)
 	advanceHeadWait(sess, sc, t0, 600*time.Millisecond, time.Second)
-	t1 := t0.Add(1100 * time.Millisecond)
+	t1 := t0.Add(sc.observationWindowFor(sc.order[0], 30) + adaptiveEvalInterval)
 	advanceProgress(sc, srv, 12)
 	setEffective(sc, "A", 30, t1)
 	setOrdered(sess, 30, t1)
-	rep := advanceHeadWait(sess, sc, t1, 550*time.Millisecond, 1100*time.Millisecond)
+	rep := advanceHeadWait(sess, sc, t1, 750*time.Millisecond, 1500*time.Millisecond)
 	if !exitActive(rep, "B") {
 		t.Fatalf("P2 should enter validation: %+v", rep.Exits)
 	}
@@ -254,17 +305,18 @@ func TestAdaptiveUnknownReferenceGrowsGateWhenStillShort(t *testing.T) {
 	advanceProgress(sc, srv, 13)
 	setEffective(sc, "A", 30, t2)
 	setEffective(sc, "B", 30, t2)
+	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
 	setOrdered(sess, 60, t2)
 	rep = advanceHeadWait(sess, sc, t2, 550*time.Millisecond, 2200*time.Millisecond)
 	if exitActive(rep, "C") {
 		t.Fatalf("C must wait a new shortage window after B validation: %+v", rep.Exits)
 	}
-	t3 := t2.Add(1100 * time.Millisecond)
+	t3 := t2.Add(sc.observationWindowFor(sc.order[1], 30) + adaptiveEvalInterval)
 	advanceProgress(sc, srv, 14)
 	setEffective(sc, "A", 30, t3)
 	setEffective(sc, "B", 30, t3)
 	setOrdered(sess, 60, t3)
-	rep = advanceHeadWait(sess, sc, t3, 550*time.Millisecond, 1100*time.Millisecond)
+	rep = advanceHeadWait(sess, sc, t3, 750*time.Millisecond, 1500*time.Millisecond)
 	if !exitActive(rep, "C") {
 		t.Fatalf("P3 should be activated when P1+P2 stall beyond fallback reference: %+v", rep.Exits)
 	}

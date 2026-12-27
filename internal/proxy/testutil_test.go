@@ -30,6 +30,9 @@ type fakeSocks struct {
 	failAfterBytes atomic.Int64 // close connection after N bytes downloaded (0 = unlimited)
 	accepts        atomic.Int64
 	activeConns    atomic.Int64
+	// stall pauses download reads for jitter/slow-chunk tests without changing
+	// the configured per-connection throttle.
+	stall atomic.Bool
 }
 
 func startFakeSocks(t *testing.T) *fakeSocks {
@@ -134,8 +137,12 @@ func (f *fakeSocks) handle(c net.Conn) {
 func (f *fakeSocks) pipe(dst io.Writer, src io.Reader, download bool) {
 	buf := make([]byte, 16*1024)
 	var total int64
-	start := time.Now()
 	for {
+		if download {
+			for f.stall.Load() {
+				time.Sleep(20 * time.Millisecond)
+			}
+		}
 		n, rerr := src.Read(buf)
 		if n > 0 {
 			failAfter := f.failAfterBytes.Load()
@@ -155,10 +162,11 @@ func (f *fakeSocks) pipe(dst io.Writer, src io.Reader, download bool) {
 			total += int64(toWrite)
 			if download {
 				if bps := f.throttleBPS.Load(); bps > 0 {
-					want := time.Duration(float64(total) / float64(bps) * float64(time.Second))
-					if elapsed := time.Since(start); want > elapsed {
-						time.Sleep(want - elapsed)
-					}
+					// Throttle each read independently. The old cumulative
+					// total/elapsed formula accumulated idle credit on reused
+					// keep-alive connections and let the first chunk burst at
+					// memory speed, corrupting capacity samples.
+					time.Sleep(time.Duration(float64(toWrite) / float64(bps) * float64(time.Second)))
 				}
 			}
 		}

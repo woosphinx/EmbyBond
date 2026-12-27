@@ -298,6 +298,9 @@ func TestAdaptivePriorityStrictOrderGapAndRecovery(t *testing.T) {
 	setEffective(sc, "A", 35, base.Add(2500*time.Millisecond))
 	setEffective(sc, "B", 0, base.Add(2500*time.Millisecond))
 	setOrdered(sess, 63, base.Add(2500*time.Millisecond))
+	// v0.5.10: upgrade readiness observes full concurrency utilization over a
+	// continuous window, so keep P2's test workers saturated like a real run.
+	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
 	rep = sc.evaluate(base.Add(2500 * time.Millisecond))
 	p2 := schedExitByName(sc, "B")
 	if p2 == nil || p2.gate == nil {
@@ -491,7 +494,7 @@ func TestAdaptiveDemandStatesDoNotUpgrade(t *testing.T) {
 	if rep.DemandState != "demand" {
 		t.Fatalf("expected demand after clearing pressure, got %s", rep.DemandState)
 	}
-	t2 := t1.Add(1100 * time.Millisecond)
+	t2 := t1.Add(sc.observationWindowFor(sc.order[0], 35) + adaptiveEvalInterval)
 	setEffective(sc, "A", 35, t2)
 	setOrdered(sess, 35, t2)
 	rep = sc.evaluate(t2)
@@ -774,5 +777,24 @@ func TestAdaptiveEndToEndSmartGapFill(t *testing.T) {
 	b, _ := json.Marshal(last)
 	if !strings.Contains(string(b), "target_mbps") || !strings.Contains(string(b), "demand_state") {
 		t.Fatalf("adaptive summary JSON missing fields: %s", b)
+	}
+}
+
+func TestChooseExitReturnsNoExitWhenAllActiveExitsCooling(t *testing.T) {
+	sc, _, _ := newAdaptiveTestScheduler(t, 2, func(c *config.Config) {
+		c.Mode = "legacy"
+		c.CooldownMS = 20000
+	})
+	for _, e := range sc.s.exits {
+		e.markCooldown(time.Minute)
+	}
+	start := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, err := sc.chooseExit(ctx, 64*1024); err != errNoExit {
+		t.Fatalf("chooseExit all cooling err=%v want errNoExit", err)
+	}
+	if elapsed := time.Since(start); elapsed > 300*time.Millisecond {
+		t.Fatalf("chooseExit waited %v for cooling exits; expected fail fast", elapsed)
 	}
 }

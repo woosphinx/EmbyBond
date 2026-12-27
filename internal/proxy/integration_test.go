@@ -345,8 +345,11 @@ func TestFaultInjectionAndFallback(t *testing.T) {
 		env.stateB.setMode("etag-v2")
 		const n = 512 * 1024
 		resp, body, err := doRequest(t, c, "GET", env.httpSrv.URL+mediaPath, map[string]string{"Range": fmt.Sprintf("bytes=0-%d", n-1)})
-		if err != nil || resp.StatusCode != 206 || len(body) != n || !equalBytes(body, env.data[:n]) {
-			t.Fatalf("fallback failed: err=%v status=%d len=%d", err, resp.StatusCode, len(body))
+		if err != nil {
+			t.Fatalf("fallback failed: %v", err)
+		}
+		if resp.StatusCode != 206 || len(body) != n || !equalBytes(body, env.data[:n]) {
+			t.Fatalf("fallback failed: status=%d len=%d", resp.StatusCode, len(body))
 		}
 		ss := env.server.Status().RecentSessions
 		if len(ss) < 2 {

@@ -144,7 +144,7 @@ func TestV055FullWindowHeadWaitWithSaturatedTopUpgrades(t *testing.T) {
 		if i < 2 && exitActive(rep, "B") {
 			t.Fatalf("P2 activated before UpgradeWait elapsed (step %d): %+v", i, rep.Exits)
 		}
-		tt = tt.Add(1100 * time.Millisecond)
+		tt = tt.Add(sc.observationWindowFor(sc.order[0], 15) + adaptiveEvalInterval)
 	}
 	if !exitActive(rep, "B") {
 		t.Fatalf("P2 must join when saturated P1 is still below target on a full-window HOL wait: %+v", rep.Exits)

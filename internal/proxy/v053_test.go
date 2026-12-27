@@ -27,7 +27,7 @@ func TestV053SlowSequentialWriterWithoutFullWindowIsDemandAndUpgrades(t *testing
 	if rep.DemandState != "demand" {
 		t.Fatalf("slow writer with empty proxy window must remain demand, got %s: %+v", rep.DemandState, rep)
 	}
-	tt = tt.Add(1100 * time.Millisecond)
+	tt = tt.Add(sc.observationWindowFor(sc.order[0], 15) + adaptiveEvalInterval)
 	setEffective(sc, "A", 15, tt)
 	setOrdered(sess, 15, tt)
 	rep = sc.evaluate(tt)
@@ -55,7 +55,7 @@ func TestV053BackpressureDoesNotReleaseNeededLowerPriorityLines(t *testing.T) {
 	setEffective(sc, "A", 15, tt)
 	setOrdered(sess, 15, tt)
 	sc.evaluate(tt)
-	tt = tt.Add(1100 * time.Millisecond)
+	tt = tt.Add(sc.observationWindowFor(sc.order[0], 15) + adaptiveEvalInterval)
 	setEffective(sc, "A", 15, tt)
 	setOrdered(sess, 15, tt)
 	rep := sc.evaluate(tt)

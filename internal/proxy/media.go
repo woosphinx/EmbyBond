@@ -859,6 +859,9 @@ func (sc *adaptiveScheduler) startExitVerificationLocked(se *schedExit, now time
 	if se == nil || sc.m == nil || se.verifyState == "verifying" || se.verifyState == "rejected" {
 		return false
 	}
+	if sc.closed || (sc.ctx != nil && sc.ctx.Err() != nil) {
+		return false
+	}
 	if !force && se.verified && sc.canUseExitLocked(se, now) {
 		return false
 	}
@@ -885,7 +888,7 @@ func (sc *adaptiveScheduler) startExitVerificationLocked(se *schedExit, now time
 func (sc *adaptiveScheduler) finishExitVerification(e *Exit, out verifyOutcome) {
 	now := time.Now()
 	sc.mu.Lock()
-	if sc.closed {
+	if sc.closed || (sc.ctx != nil && sc.ctx.Err() != nil) {
 		sc.mu.Unlock()
 		return
 	}
@@ -1267,10 +1270,11 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 	defer timer.Stop()
 	select {
 	case tr := <-primCh:
-		if tr.ok {
-			return tr, nil, nil
-		}
-		return nil, []*chunkTry{tr}, nil
+		// Return the failed primary attempt as the primary result so the
+		// caller's normal retry/failover path handles it. Returning nil here
+		// made fetchChunk abort the whole media response with "chunk canceled"
+		// on the first failed ranged request.
+		return tr, nil, nil
 	case <-timer.C:
 	case <-ctx.Done():
 		raceCancel()
@@ -1328,10 +1332,7 @@ func (s *Server) raceFirstAttempt(ctx context.Context, m *mapping, meta *mediaMe
 				select {
 				case tr := <-primCh:
 					t.Stop()
-					if tr.ok {
-						return tr, nil, nil
-					}
-					return nil, []*chunkTry{tr}, nil
+					return tr, nil, nil
 				case <-ctx.Done():
 					t.Stop()
 					raceCancel()
@@ -1741,6 +1742,12 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 				case <-ctx.Done():
 					return
 				}
+				// A select can acquire a free slot even when cancellation is ready.
+				// Do not dispatch another chunk after the writer has stopped.
+				if ctx.Err() != nil {
+					<-slots
+					return
+				}
 				idx := nextIdx.Add(1)
 				if idx >= totalChunks {
 					<-slots
@@ -1778,7 +1785,17 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 				}
 				res := s.fetchChunk(ctx, m, meta, sched, owner, idx, cStart, cEnd, expected, sess, clientHdr, sid, mb)
 				sched.doneExit(owner)
-				slotChs[idx%int64(maxSlots)] <- res
+				// The writer waits for all workers before draining result channels.
+				// Never block forever publishing a result after a canceled request.
+				select {
+				case slotChs[idx%int64(maxSlots)] <- res:
+				case <-ctx.Done():
+					if res != nil && res.buf != nil {
+						res.buf.release()
+					}
+					<-slots
+					return
+				}
 			}
 		}()
 	}

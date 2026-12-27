@@ -33,6 +33,10 @@ func TestV056SupplementIsDefaultAndCapsOnlyLowerGaps(t *testing.T) {
 	setEffective(sc, "A", 15, tt)
 	setEffective(sc, "B", 14, tt)
 	setEffective(sc, "C", 20, tt)
+	// This fixture represents known line capacities, not quota-limited observations.
+	setCapacity(sc, "A", 15, 1, tt)
+	setCapacity(sc, "B", 14, 1, tt)
+	setCapacity(sc, "C", 20, 1, tt)
 	setOrdered(sess, 49, tt)
 	rep := sc.evaluate(tt)
 	if rep.AllocationMode != "supplement" {

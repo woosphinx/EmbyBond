@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -32,6 +33,12 @@ type AdaptiveExitReport struct {
 	NoBenefitCount     int       `json:"no_benefit_count,omitempty"`
 	LastValidationGain float64   `json:"last_validation_gain,omitempty"`
 	Verified           bool      `json:"verified,omitempty"`
+	// v0.5.10 quota/capacity learning diagnostics.
+	QuotaLimited      bool   `json:"quota_limited,omitempty"`
+	CapacityLearning  bool   `json:"capacity_learning,omitempty"`
+	CapacityConfirmed bool   `json:"capacity_confirmed,omitempty"`
+	SaturationState   string `json:"saturation_state,omitempty"`
+	SaturationAgeMS   int64  `json:"saturation_age_ms,omitempty"`
 }
 
 // AdaptiveReport is the per-session, sanitized explanation of scheduling
@@ -90,12 +97,14 @@ type AdaptiveReport struct {
 }
 
 type rateGate struct {
-	mu        sync.Mutex
-	rate      float64 // bytes/sec
-	tokens    float64
-	last      time.Time
-	burst     float64
-	unlimited bool
+	mu           sync.Mutex
+	rate         float64 // bytes/sec
+	tokens       float64
+	last         time.Time
+	burst        float64
+	unlimited    bool
+	lastBlocked  time.Time
+	lastOverflow time.Time // last refill that hit the burst ceiling
 }
 
 func (g *rateGate) setUnlimited(v bool, now time.Time) {
@@ -135,6 +144,8 @@ func (g *rateGate) resetForGap(now time.Time, unlimited bool, bytesPerSec float6
 	g.unlimited = unlimited
 	g.rate = bytesPerSec
 	g.tokens = 0
+	g.lastBlocked = time.Time{}
+	g.lastOverflow = time.Time{}
 	g.last = now
 	if g.burst <= 0 {
 		g.burst = 1
@@ -152,11 +163,25 @@ func (g *rateGate) refillLocked(now time.Time) {
 	}
 	g.last = now
 	if g.rate > 0 {
+		before := g.tokens
 		g.tokens += g.rate * dt
 		if g.tokens > g.burst {
 			g.tokens = g.burst
+			if before < g.burst-0.5 {
+				g.lastOverflow = now
+			}
 		}
 	}
+}
+
+// overflowedWithin reports whether the bucket hit its burst ceiling recently.
+// A line whose real capacity is below its quota periodically lets the bucket
+// fill between completions; a genuinely quota-starved line drains tokens at
+// the gate rate and never reaches the ceiling.
+func (g *rateGate) overflowedWithin(now time.Time, window time.Duration) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return !g.lastOverflow.IsZero() && now.Sub(g.lastOverflow) <= window
 }
 
 // tryReserve takes n bytes of token budget without blocking. The returned
@@ -168,6 +193,7 @@ func (g *rateGate) tryReserve(n float64, now time.Time) (bool, time.Duration) {
 		return true, 0
 	}
 	if g.rate <= 0 {
+		g.lastBlocked = now
 		return false, 30 * time.Millisecond
 	}
 	g.refillLocked(now)
@@ -175,6 +201,7 @@ func (g *rateGate) tryReserve(n float64, now time.Time) (bool, time.Duration) {
 		g.tokens -= n
 		return true, 0
 	}
+	g.lastBlocked = now
 	missing := n - g.tokens
 	wait := time.Duration(missing / g.rate * float64(time.Second))
 	if wait < 5*time.Millisecond {
@@ -186,9 +213,41 @@ func (g *rateGate) tryReserve(n float64, now time.Time) (bool, time.Duration) {
 	return false, wait
 }
 
+// constrained reports whether this token bucket is currently limiting the
+// exit's task admission. Unlike comparing throughput with a percentage of the
+// quota, this uses the bucket's own state: either it cannot fund a full chunk
+// right now, or admission was actually denied recently. A line whose real
+// capacity is below its quota lets the bucket refill to burst and is therefore
+// not quota-limited even if its throughput is low.
+func (g *rateGate) constrained(now time.Time, evalInterval time.Duration) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.unlimited || g.rate <= 0 {
+		return false
+	}
+	if g.burst <= 0 {
+		return false
+	}
+	// A token bucket is quota-constrained only when an admission request was
+	// actually rejected recently. Merely having fewer than one burst of tokens
+	// is the normal state while a full chunk is in flight, and a line whose
+	// real capacity is below its quota refills to burst between chunks, so its
+	// lastBlocked ages out. Using tokens<burst here would misclassify every
+	// capacity-saturated line as quota-limited.
+	if g.lastBlocked.IsZero() {
+		return false
+	}
+	refill := time.Duration(g.burst / g.rate * float64(time.Second))
+	if refill < evalInterval {
+		refill = evalInterval
+	}
+	return now.Sub(g.lastBlocked) <= 2*refill
+}
+
 type byteSample struct {
 	at    time.Time
 	bytes int64
+	dur   time.Duration
 }
 
 type schedExit struct {
@@ -218,6 +277,22 @@ type schedExit struct {
 	capacityConfidence float64
 	capacityUpdatedAt  time.Time
 	capacitySamples    int
+	// v0.5.10: distinguish a confirmed line capacity from a lower bound seen
+	// while the line was held under an artificial quota. Quota-limited samples
+	// may raise capacityMbps as a lower bound but can never confirm an upper
+	// capacity or authorize an upgrade to the next priority tier.
+	capacityConfirmed  bool
+	capacityLearning   bool
+	capacityLearnSince time.Time
+	saturationSince    time.Time
+	saturationEff      float64
+	underUsedSince     time.Time
+	quotaLimitedSince  time.Time
+	quotaProbeUntil    time.Time
+	capacityLowSince   time.Time
+	lastJitterAt       time.Time
+	fastChunkStreak    int
+	lastProbeAt        time.Time
 }
 
 type headWaitSample struct {
@@ -232,6 +307,7 @@ type validationState struct {
 	beforeOrdered   float64
 	beforeTotalEff  float64
 	beforeWaitRatio float64
+	beforeBytes     int64
 }
 
 type drainState struct {
@@ -299,12 +375,14 @@ type adaptiveScheduler struct {
 	noBenefitUntil  time.Time
 	noBenefitReason string
 
-	lastDemandState string
-	hedgeInflight   int
-	retryInflight   int
-	emergencyTokens float64
-	emergencyLast   time.Time
-	emergencyCap    float64
+	lastDemandState   string
+	hedgeInflight     int
+	retryInflight     int
+	emergencyTokens   float64
+	emergencyLast     time.Time
+	emergencyCap      float64
+	lastUpgradeDiagAt time.Time
+	lastUpgradeDiag   string
 }
 
 func newScheduler(s *Server, sess *sessionRun, m *mapping, active []*Exit, hint MediaHint, clientIP string) *adaptiveScheduler {
@@ -426,6 +504,7 @@ func (sc *adaptiveScheduler) setRangeTotal(total int64) {
 const (
 	verificationTTL         = 2 * time.Minute
 	verificationRefreshLead = 30 * time.Second
+	adaptiveEvalInterval    = 300 * time.Millisecond
 )
 
 func (sc *adaptiveScheduler) canUseExitLocked(se *schedExit, now time.Time) bool {
@@ -599,11 +678,23 @@ func (sc *adaptiveScheduler) chooseExit(ctx context.Context, expected int) (*Exi
 			sc.ensureActiveOrVerifyLocked(now)
 		}
 		usable := false
+		// healthyActive is true when at least one active exit is healthy and
+		// verified regardless of whether it is busy or quota-limited. If all
+		// active exits are cooling down or unhealthy, waiting here would block
+		// the first chunk until the cooldown expires (for example in legacy
+		// mode after both exits return an entity mismatch), stalling the whole
+		// response instead of letting the caller fall back to passthrough.
+		healthyActive := false
 		for _, se := range sc.order {
-			if !se.active || !sc.canUseExitLocked(se, now) || se.inflight >= sc.cfg.ExitConcurrency {
+			if !se.active || !sc.canUseExitLocked(se, now) {
 				continue
 			}
+			healthyActive = true
 			if sc.drain.active && se == sc.drain.target {
+				continue
+			}
+			if se.inflight >= sc.cfg.ExitConcurrency {
+				usable = true
 				continue
 			}
 			if se.limited {
@@ -629,7 +720,7 @@ func (sc *adaptiveScheduler) chooseExit(ctx context.Context, expected int) (*Exi
 			sc.mu.Unlock()
 			return e, nil
 		}
-		if !usable {
+		if !usable || !healthyActive {
 			pendingVerify := false
 			for _, se := range sc.order {
 				if se.verifyState == "verifying" {
@@ -637,7 +728,7 @@ func (sc *adaptiveScheduler) chooseExit(ctx context.Context, expected int) (*Exi
 					break
 				}
 			}
-			if !pendingVerify && sc.activeCountLocked() == 0 {
+			if !pendingVerify && (!healthyActive || sc.activeCountLocked() == 0) {
 				sc.mu.Unlock()
 				return nil, errNoExit
 			}
@@ -700,14 +791,63 @@ func (sc *adaptiveScheduler) observeChunk(e *Exit, upBytes int64, started, ended
 		if se.e != e {
 			continue
 		}
-		se.samples = append(se.samples, byteSample{at: ended, bytes: upBytes})
+		med := medianChunkDurationLocked(se)
+		slowOutlier := med > 0 && dur > 2*med
+		fastOutlier := med > 0 && dur*2 < med
+		se.samples = append(se.samples, byteSample{at: ended, bytes: upBytes, dur: dur})
 		if len(se.samples) > 256 {
 			se.samples = append([]byteSample(nil), se.samples[len(se.samples)-192:]...)
 		}
-		sc.updateCapacityLocked(se, sample, now)
+		if slowOutlier {
+			// A single stalled/slow chunk must not be mistaken for a permanent
+			// capacity drop or feed the upgrade decision. Reset the continuous
+			// observation window; normal traffic has to re-prove itself.
+			se.lastJitterAt = now
+			se.saturationSince = time.Time{}
+			se.saturationEff = 0
+			se.underUsedSince = time.Time{}
+			se.fastChunkStreak = 0
+		} else if fastOutlier && se.fastChunkStreak < 1 {
+			// Ignore an isolated burst sample (for example token-bucket credit
+			// accumulating during idle). Two consecutive fast chunks indicate a
+			// real capacity improvement and are accepted below.
+			se.fastChunkStreak++
+		} else {
+			if fastOutlier {
+				se.fastChunkStreak++
+			} else {
+				se.fastChunkStreak = 0
+			}
+			sc.updateCapacityLocked(se, sample, now)
+		}
 		break
 	}
 	sc.mu.Unlock()
+}
+
+// medianChunkDurationLocked returns the median service time of recent chunk
+// samples for this exit. It is used only as a scale reference for spotting
+// isolated stalled/burst chunks; zero-duration synthetic samples are ignored.
+func medianChunkDurationLocked(se *schedExit) time.Duration {
+	if se == nil || len(se.samples) == 0 {
+		return 0
+	}
+	ds := make([]time.Duration, 0, 16)
+	for i := len(se.samples) - 1; i >= 0 && len(ds) < 16; i-- {
+		if se.samples[i].dur > 0 {
+			ds = append(ds, se.samples[i].dur)
+		}
+	}
+	if len(ds) == 0 {
+		return 0
+	}
+	// small insertion sort (at most 16 elements)
+	for i := 1; i < len(ds); i++ {
+		for j := i; j > 0 && ds[j] < ds[j-1]; j-- {
+			ds[j], ds[j-1] = ds[j-1], ds[j]
+		}
+	}
+	return ds[len(ds)/2]
 }
 
 func (sc *adaptiveScheduler) updateCapacityLocked(se *schedExit, sample float64, now time.Time) {
@@ -719,39 +859,90 @@ func (sc *adaptiveScheduler) updateCapacityLocked(se *schedExit, sample float64,
 		demandOK = false
 	}
 	limited := se.gate != nil && !se.gate.isUnlimited()
+	rateMbps := 0.0
+	if limited {
+		rateMbps = se.gate.currentRateMbps()
+	}
+	// A chunk measures one connection. With parallel connections the line's
+	// aggregate capacity is the per-connection rate times the configured
+	// concurrency when all slots are busy. Scaling the chunk sample avoids
+	// treating scheduler/head-of-line idle wall time as a capacity decrease.
+	// Count only requests that are actually in flight. Configured slots are
+	// an upper limit, not proof of simultaneous transfers.
+	conc := se.inflight
+	if conc < 1 {
+		conc = 1
+	}
+	if conc > sc.cfg.ExitConcurrency {
+		conc = sc.cfg.ExitConcurrency
+	}
+	effSample := sample * float64(conc)
+	quotaLimited := sc.gateQuotaLimitedLocked(se, effSample, now)
+	// A sample at or above a finite allocation cannot establish that the
+	// line's underlying capacity has fallen, even if no worker was denied
+	// a token during this particular sample.
+	atQuota := limited && rateMbps > 0 && effSample >= rateMbps
+	quotaLimited = quotaLimited || (atQuota && !se.capacityConfirmed)
+	capSample := effSample
+	if quotaLimited && rateMbps > 0 && capSample > rateMbps {
+		// Under an artificial quota the long-run rate cannot exceed the
+		// allocation; the token bucket burst is transient and is not capacity.
+		capSample = rateMbps
+	}
 	saturated := se.inflight >= sc.cfg.ExitConcurrency
 	old := se.capacityMbps
 	if old <= 0 {
-		se.capacityMbps = sample
+		se.capacityMbps = capSample
 		se.capacityConfidence = 0.35
-		if saturated && !limited && demandOK {
-			se.capacityConfidence = 0.5
-		}
 		se.capacityUpdatedAt = now
 		se.capacitySamples = 1
+		se.capacityLowSince = time.Time{}
+		if quotaLimited {
+			// Lower-bound observation only; confirmation happens after a clean
+			// unconstrained observation window in evaluate().
+			se.capacityConfirmed = false
+			se.capacityLearning = true
+			if se.capacityLearnSince.IsZero() {
+				se.capacityLearnSince = now
+			}
+		}
 		return
 	}
-	// Any observed throughput above the estimate is a valid lower-bound update.
-	if sample > old {
-		se.capacityMbps = old*0.8 + sample*0.2
-		// Quota-limited samples only raise a lower bound; they must not turn
-		// a self-imposed quota into a high-confidence capacity estimate.
-		if !limited {
-			se.capacityConfidence += 0.2
-			if se.capacityConfidence > 1 {
-				se.capacityConfidence = 1
-			}
-		} else if se.capacityConfidence < 0.35 {
+	if quotaLimited {
+		// Throughput under an artificial quota is only a lower bound. It can
+		// raise the estimate but can never confirm an upper capacity, and it
+		// must never lower an already measured capacity.
+		if capSample > old {
+			se.capacityMbps = capSample
 			se.capacityConfidence = 0.35
+			se.capacityConfirmed = false
+			se.capacityLearning = true
+			if se.capacityLearnSince.IsZero() {
+				se.capacityLearnSince = now
+			}
+			se.capacityUpdatedAt = now
+			se.capacitySamples++
+			se.capacityLowSince = time.Time{}
+		}
+		return
+	}
+	if capSample > old {
+		se.capacityMbps = old*0.8 + capSample*0.2
+		se.capacityConfidence += 0.2
+		if se.capacityConfidence > 1 {
+			se.capacityConfidence = 1
 		}
 		se.capacityUpdatedAt = now
 		se.capacitySamples++
+		se.capacityLowSince = time.Time{}
 		return
 	}
-	// Lowering is only allowed with real demand, saturated concurrency, no
-	// quota/backpressure/local-resource limit, and a truly lower sample.
-	if !limited && saturated && demandOK && !sc.report.LocalResourceLimited {
-		next := old*0.8 + sample*0.2
+	// Lowering requires real demand, saturated concurrency, no quota limit and
+	// no local-resource limit. Isolated outliers were already filtered out by
+	// observeChunk(), so a remaining lower sample represents sustained lower
+	// service rate rather than a single jitter event.
+	if !quotaLimited && !atQuota && saturated && demandOK && !sc.report.LocalResourceLimited {
+		next := old*0.8 + effSample*0.2
 		if next < old*0.98 {
 			se.capacityMbps = next
 		}
@@ -780,13 +971,68 @@ func (sc *adaptiveScheduler) capacityConfidenceLocked(se *schedExit, now time.Ti
 	return se.capacityConfidence * decay
 }
 
+// confirmedCapacityLocked returns a capacity proven by unconstrained (or
+// below-quota) saturated observations. Quota-limited lower bounds are excluded.
+func (sc *adaptiveScheduler) confirmedCapacityLocked(se *schedExit, now time.Time) float64 {
+	if se == nil || se.capacityMbps <= 0 {
+		return 0
+	}
+	conf := sc.capacityConfidenceLocked(se, now)
+	if conf < 0.30 {
+		return 0
+	}
+	if se.capacityConfirmed {
+		return se.capacityMbps
+	}
+	// Compatibility with pre-v0.5.10 schedulers/tests that only carry a high
+	// confidence value and were never put into explicit learning state.
+	if !se.capacityLearning && se.capacityConfidence >= 0.60 {
+		return se.capacityMbps
+	}
+	return 0
+}
+
+// capacityLowerBoundLocked returns a conservative bound from samples or
+// recent effective throughput. It is never used alone to authorize a tier
+// upgrade; it only plans how much remaining gap lower tiers may cover.
+func (sc *adaptiveScheduler) capacityLowerBoundLocked(se *schedExit, now time.Time, eff float64) float64 {
+	if se == nil {
+		return 0
+	}
+	lb := 0.0
+	if se.capacityMbps > 0 && sc.capacityConfidenceLocked(se, now) >= 0.25 {
+		lb = se.capacityMbps
+	}
+	if eff > lb {
+		lb = eff
+	}
+	return lb
+}
+
+// planningCapacityLocked is the conservative share used when subtracting an
+// active line from the remaining gap for lower-priority planning.
+func (sc *adaptiveScheduler) planningCapacityLocked(se *schedExit, now time.Time, eff float64) float64 {
+	if cap := sc.confirmedCapacityLocked(se, now); cap > 0 {
+		return cap
+	}
+	if se != nil && se.capacityMbps > 0 && sc.capacityConfidenceLocked(se, now) >= 0.25 {
+		return se.capacityMbps
+	}
+	if eff > 0 {
+		return eff
+	}
+	return 0
+}
+
 func (sc *adaptiveScheduler) reliableCapacityLocked(se *schedExit, now time.Time, eff float64) float64 {
 	if se == nil {
 		return 0
 	}
-	conf := sc.capacityConfidenceLocked(se, now)
-	if conf >= 0.30 && se.capacityMbps > 0 {
-		return se.capacityMbps
+	if cap := sc.confirmedCapacityLocked(se, now); cap > 0 {
+		return cap
+	}
+	if lb := sc.planningCapacityLocked(se, now, eff); lb > 0 {
+		return lb
 	}
 	if eff > 0 {
 		return eff
@@ -794,6 +1040,141 @@ func (sc *adaptiveScheduler) reliableCapacityLocked(se *schedExit, now time.Time
 	// A stale or low-confidence estimate is "unknown", not a tiny hard cap;
 	// callers give unknown lines a full remaining-gap learning allowance.
 	return 0
+}
+
+// beginCapacityLearningLocked marks a newly activated lower-priority line as
+// an unconfirmed learner. Any older capacity estimate becomes a lower bound so
+// a stale low estimate (for example 5 Mbps on a 25 Mbps line) cannot cap the
+// line before it receives the full remaining gap for a fair trial.
+func (sc *adaptiveScheduler) beginCapacityLearningLocked(se *schedExit, now time.Time) {
+	if se == nil {
+		return
+	}
+	se.capacityConfirmed = false
+	se.capacityLearning = true
+	se.capacityLearnSince = now
+	se.capacityUpdatedAt = now
+	if se.capacityMbps > 0 && se.capacityConfidence > 0.35 {
+		se.capacityConfidence = 0.35
+	}
+	se.saturationSince = time.Time{}
+	se.saturationEff = 0
+	se.underUsedSince = time.Time{}
+	se.quotaLimitedSince = time.Time{}
+	se.quotaProbeUntil = time.Time{}
+	se.capacityLowSince = time.Time{}
+}
+
+// gateQuotaLimitedLocked reports whether the line's token-bucket allocation
+// is what currently restricts admission. The evidence comes from the gate
+// itself (bucket depleted or admission denied recently), not from comparing
+// throughput against an arbitrary percentage of the quota. If the allocation
+// is already at or below a confirmed capacity, depletion is capacity
+// saturation rather than an artificial quota limit.
+func (sc *adaptiveScheduler) gateQuotaLimitedLocked(se *schedExit, eff float64, now time.Time) bool {
+	if se == nil || !se.limited || se.gate == nil || se.gate.isUnlimited() {
+		return false
+	}
+	if !se.gate.constrained(now, adaptiveEvalInterval) {
+		return false
+	}
+	if se.capacityConfirmed {
+		if cap := sc.confirmedCapacityLocked(se, now); cap > 0 {
+			if se.gate.currentRateMbps() <= cap+1e-6 {
+				return false
+			}
+		}
+	}
+	// Token-bucket rejection can also happen in short bursts when several
+	// workers finish together even if the line's true capacity is below its
+	// quota. If the bucket reached its burst ceiling within roughly one chunk
+	// service time, there was spare quota and the line is capacity-limited,
+	// not quota-limited.
+	grace := 2 * adaptiveEvalInterval
+	if eff > 0.05 {
+		chunkBytes := float64(sc.cfg.ChunkSize())
+		if chunkBytes <= 0 {
+			chunkBytes = 256 * 1024
+		}
+		conns := float64(sc.cfg.ExitConcurrency)
+		if conns < 1 {
+			conns = 1
+		}
+		chunkService := time.Duration(chunkBytes * 8 * conns / (eff * 1e6) * float64(time.Second))
+		if chunkService > grace {
+			grace = chunkService
+		}
+	}
+	if se.gate.overflowedWithin(now, grace) {
+		return false
+	}
+	return true
+}
+
+// saturationWindow is the minimum continuous observation span before a line's
+// throughput can confirm a capacity or authorize the next priority tier. It is
+// four scheduler evaluation intervals so the decision is based on multiple
+// independent ticks instead of one instantaneous sample.
+func (sc *adaptiveScheduler) saturationWindow() time.Duration {
+	return 4 * adaptiveEvalInterval
+}
+
+// observationWindowFor sizes the clean observation span for a specific line:
+// at least four evaluation ticks and at least two of that line's chunk service
+// times at the observed aggregate rate. Slow lines therefore get a
+// proportionally longer window without delaying fast lines with a fixed timer.
+func (sc *adaptiveScheduler) observationWindowFor(se *schedExit, effMbps float64) time.Duration {
+	w := sc.saturationWindow()
+	rate := effMbps
+	if rate <= 0 && se != nil {
+		rate = se.capacityMbps
+	}
+	if rate > 0 {
+		chunkBytes := float64(sc.cfg.ChunkSize())
+		if chunkBytes <= 0 {
+			chunkBytes = 256 * 1024
+		}
+		conns := float64(sc.cfg.ExitConcurrency)
+		if conns < 1 {
+			conns = 1
+		}
+		chunkDur := time.Duration(chunkBytes * 8 * conns / (rate * 1e6) * float64(time.Second))
+		if minWin := 2 * chunkDur; minWin > w {
+			w = minWin
+		}
+	}
+	if timeout := sc.cfg.ChunkTimeout(); timeout > 0 && w > timeout {
+		w = timeout
+	}
+	return w
+}
+
+// noteLineJitterLocked detects a line with in-flight work but no completed
+// chunk for longer than two median chunk service times (floored at the
+// evaluation interval resolution). Such a gap is a transient stall/jitter, not
+// proof of low steady capacity; reset the observation clock so capacity must
+// re-prove itself after recovery.
+func (sc *adaptiveScheduler) noteLineJitterLocked(now time.Time) {
+	for _, se := range sc.order {
+		if !se.active || se.inflight <= 0 || len(se.samples) == 0 {
+			continue
+		}
+		med := medianChunkDurationLocked(se)
+		if med <= 0 {
+			continue
+		}
+		gapLimit := 2 * med
+		if floor := 2 * adaptiveEvalInterval; gapLimit < floor {
+			gapLimit = floor
+		}
+		lastAt := se.samples[len(se.samples)-1].at
+		if now.Sub(lastAt) > gapLimit {
+			se.lastJitterAt = now
+			se.saturationSince = time.Time{}
+			se.saturationEff = 0
+			se.underUsedSince = time.Time{}
+		}
+	}
 }
 
 // balancedAllocation implements water filling: slow lines keep their full
@@ -1176,9 +1557,347 @@ func (sc *adaptiveScheduler) balancedPlanLocked(now time.Time, target float64, e
 
 // evaluate runs every ~300ms from the background scheduler loop. It never
 // blocks on I/O and never starts goroutines.
+func (sc *adaptiveScheduler) hasActiveLowerLocked(se *schedExit) bool {
+	if se == nil {
+		return false
+	}
+	for _, other := range sc.order {
+		if other.active && other.e.Priority > se.e.Priority {
+			return true
+		}
+	}
+	return false
+}
+
+// applySupplementQuotasLocked implements supplement-mode priority allocation.
+// The highest active line is unlimited. Lower active lines are planned against
+// the remaining gap after higher lines' confirmed/estimated capacity, while a
+// capacity learner or quota-constrained line is allowed to use the full
+// remaining gap so an artificial quota cannot hide its capacity. When a lower
+// tier is active and shortage persists, a confirmed higher line gets periodic
+// controlled headroom above its confirmed capacity to re-check whether its
+// real capacity improved (for example a mobile/WAN link recovering).
+func (sc *adaptiveScheduler) applySupplementQuotasLocked(now time.Time, gateTarget float64, eff map[string]float64, shortage bool) {
+	topActivePriority := 0
+	for _, se := range sc.order {
+		if se.active && (topActivePriority == 0 || se.e.Priority < topActivePriority) {
+			topActivePriority = se.e.Priority
+		}
+	}
+	remaining := gateTarget
+	if remaining < 0 {
+		remaining = 0
+	}
+	for _, se := range sc.order {
+		if !se.active {
+			continue
+		}
+		if sc.drain.active && se == sc.drain.target {
+			if se.gate != nil {
+				se.gate.resetForGap(now, false, 0)
+			}
+			continue
+		}
+		e := eff[se.e.Name]
+		if se.e.Priority == topActivePriority {
+			if se.gate != nil {
+				se.gate.setUnlimited(true, now)
+			}
+			capUsed := sc.confirmedCapacityLocked(se, now)
+			if lb := sc.capacityLowerBoundLocked(se, now, e); lb > capUsed {
+				capUsed = lb
+			}
+			if e > capUsed {
+				capUsed = e
+			}
+			if capUsed <= 0 {
+				capUsed = remaining // let the top line reveal its capacity first
+			}
+			if capUsed > remaining {
+				capUsed = remaining
+			}
+			remaining -= capUsed
+			if remaining < 0 {
+				remaining = 0
+			}
+			continue
+		}
+		if se.gate == nil {
+			continue
+		}
+		se.gate.setUnlimited(false, now)
+		planCap := sc.planningCapacityLocked(se, now, e)
+		assigned := remaining
+		if planCap > 0 && planCap < assigned {
+			assigned = planCap
+		}
+		if assigned < 0 {
+			assigned = 0
+		}
+		quota := assigned
+		lowerActive := sc.hasActiveLowerLocked(se)
+		if remaining > 0.05 {
+			quotaLimited := sc.gateQuotaLimitedLocked(se, e, now)
+			if !lowerActive {
+				// The lowest active line is the final consumer of the remaining
+				// target gap. A fresh learner, a still-learning line, or a
+				// quota-constrained line gets the full gap so its own quota can
+				// never be the reason a lower tier is considered.
+				freshlyActivated := !sc.started.IsZero() && se.enabledAt.After(sc.started)
+				if freshlyActivated || se.capacityLearning || quotaLimited || planCap <= 0 {
+					quota = remaining
+				} else if planCap < quota {
+					quota = planCap
+				}
+			} else {
+				obsWin := sc.observationWindowFor(se, e)
+				probeInterval := sc.cfg.UpgradeWait()
+				if obsWin > probeInterval {
+					probeInterval = obsWin
+				}
+				// Controlled capacity re-probe of an already confirmed higher
+				// line while a lower tier is carrying residual demand. This
+				// distinguishes "capacity truly saturated" from "capacity
+				// estimate stale after the line improved". One probe lasts one
+				// clean observation window and is repeated at most once per
+				// probeInterval while shortage persists.
+				if se.capacityConfirmed && !quotaLimited && (sc.lastDemandState == "demand" || shortage) &&
+					remaining > assigned+0.05 && now.Sub(se.enabledAt) >= sc.cfg.UpgradeWait() &&
+					(se.lastProbeAt.IsZero() || now.Sub(se.lastProbeAt) >= probeInterval) &&
+					!now.Before(se.quotaProbeUntil) {
+					se.quotaProbeUntil = now.Add(obsWin)
+					se.lastProbeAt = now
+				}
+				switch {
+				case quotaLimited:
+					quota = remaining
+				case se.capacityLearning || sc.confirmedCapacityLocked(se, now) <= 0:
+					// A lower bound is not a hard cap. While a lower tier is
+					// active, increase the learning budget without removing its
+					// coverage until the higher tier supplies real bytes.
+					quota = math.Min(remaining, math.Max(assigned*2, assigned+2))
+				case now.Before(se.quotaProbeUntil):
+					quota = remaining
+				case planCap > 0 && planCap < quota:
+					quota = planCap
+				}
+			}
+		}
+		if quota < 0 {
+			quota = 0
+		}
+		se.gate.setRate(quota*1e6/8.0, now)
+		remaining -= assigned
+		if remaining < 0 {
+			remaining = 0
+		}
+	}
+}
+
+// supplementReadyForUpgradeLocked is the v0.5.10 supplement-mode upgrade gate.
+// Every active higher-priority line must pass through one of five states:
+//   - quota_limited: its token bucket, not its line capacity, is restricting
+//     admission; expand its quota instead of activating another tier.
+//   - capacity_learning: not enough clean fully-supplied observation yet.
+//   - transient_jitter: a slow chunk or completion gap reset the observation.
+//   - underutilized / no demand: it was not given enough tasks to prove capacity.
+//   - saturated at confirmed capacity: clean continuous observation with full
+//     task supply, no quota limit and no local bottleneck.
+//
+// Only when every active line is in the last state may a new lower-priority
+// tier cover a real remaining gap. Fault handling remains in the existing
+// health/verification/cooldown path (line removed from the active set).
+func (sc *adaptiveScheduler) supplementReadyForUpgradeLocked(now time.Time, goalMbps float64, eff map[string]float64, demandOK, localLimited bool) (bool, string) {
+	if !demandOK || localLimited {
+		for _, se := range sc.order {
+			if se.active {
+				se.saturationSince = time.Time{}
+				se.saturationEff = 0
+			}
+		}
+		return false, "no_demand_or_local_limited"
+	}
+	if sc.drain.active {
+		return false, "draining_lower_tier"
+	}
+	sc.noteLineJitterLocked(now)
+	active := 0
+	allReady := true
+	var blockers []string
+	covered := 0.0
+	for _, se := range sc.order {
+		if !se.active {
+			continue
+		}
+		active++
+		e := eff[se.e.Name]
+		obsWin := sc.observationWindowFor(se, e)
+		cov := sc.confirmedCapacityLocked(se, now)
+		quotaLimited := sc.gateQuotaLimitedLocked(se, e, now)
+		full := se.inflight >= sc.cfg.ExitConcurrency
+
+		if quotaLimited {
+			if se.quotaLimitedSince.IsZero() {
+				se.quotaLimitedSince = now
+			}
+			allReady = false
+			blockers = append(blockers, fmt.Sprintf("P%d=quota_limited", se.e.Priority))
+			se.saturationSince = time.Time{}
+			se.saturationEff = 0
+			se.underUsedSince = time.Time{}
+			covered += cov
+			continue
+		}
+		se.quotaLimitedSince = time.Time{}
+
+		if !full {
+			if se.underUsedSince.IsZero() {
+				se.underUsedSince = now
+			}
+			if now.Sub(se.underUsedSince) >= adaptiveEvalInterval {
+				se.saturationSince = time.Time{}
+				se.saturationEff = 0
+			}
+			allReady = false
+			blockers = append(blockers, fmt.Sprintf("P%d=underutilized", se.e.Priority))
+			covered += cov
+			continue
+		}
+		se.underUsedSince = time.Time{}
+
+		if e <= 0.2 {
+			allReady = false
+			blockers = append(blockers, fmt.Sprintf("P%d=no_throughput", se.e.Priority))
+			se.saturationSince = time.Time{}
+			se.saturationEff = 0
+			covered += cov
+			continue
+		}
+		if !se.lastJitterAt.IsZero() && now.Sub(se.lastJitterAt) < obsWin {
+			allReady = false
+			blockers = append(blockers, fmt.Sprintf("P%d=jitter", se.e.Priority))
+			se.saturationSince = time.Time{}
+			se.saturationEff = 0
+			covered += cov
+			continue
+		}
+		if se.saturationSince.IsZero() {
+			se.saturationSince = now
+			se.saturationEff = e
+		} else {
+			se.saturationEff = se.saturationEff*0.8 + e*0.2
+		}
+		if now.Sub(se.saturationSince) < obsWin {
+			allReady = false
+			blockers = append(blockers, fmt.Sprintf("P%d=observing", se.e.Priority))
+			covered += cov
+			continue
+		}
+		if se.capacityLearning || cov <= 0 {
+			// Clean continuous observation: confirm the capacity estimate built
+			// from individual chunk samples (fall back to effective throughput
+			// for synthetic tests that never record chunk samples).
+			if se.capacityMbps <= 0 {
+				se.capacityMbps = e
+			}
+			se.capacityConfidence = 1
+			se.capacityUpdatedAt = now
+			se.capacitySamples++
+			se.capacityConfirmed = true
+			se.capacityLearning = false
+			cov = se.capacityMbps
+		}
+		covered += cov
+	}
+	if active == 0 {
+		return false, "no_active_lines"
+	}
+	if !allReady {
+		return false, strings.Join(blockers, ",")
+	}
+	if goalMbps > 0 {
+		gap := goalMbps - covered
+		if gap <= 0.5 {
+			return false, "existing_capacity_already_covers_target"
+		}
+	}
+	return true, "existing_lines_saturated_at_confirmed_capacity"
+}
+
+// emitUpgradeDiagnosticLocked writes one sanitized, rate-limited diagnostic
+// before a new lower-priority line is enabled. It intentionally records only
+// priority numbers and numeric metrics (no exit names/labels, no URLs and no
+// user credentials) so it is safe for logs and the admin event ring.
+func (sc *adaptiveScheduler) emitUpgradeDiagnosticLocked(now time.Time, cand *schedExit, target TargetInfo, ordered, totalEff, goalMbps float64, eff map[string]float64, blocker string) {
+	if cand == nil {
+		return
+	}
+	if goalMbps <= 0 {
+		goalMbps = target.TargetMbps
+	}
+	if goalMbps <= 0 {
+		goalMbps = float64(sc.cfg.FallbackBitrateMbps)
+	}
+	key := fmt.Sprintf("P%d|%.0f|%s", cand.e.Priority, ordered, blocker)
+	if key == sc.lastUpgradeDiag && now.Sub(sc.lastUpgradeDiagAt) < 2*time.Second {
+		return
+	}
+	sc.lastUpgradeDiag = key
+	sc.lastUpgradeDiagAt = now
+	covered := 0.0
+	for _, se := range sc.order {
+		if !se.active {
+			continue
+		}
+		e := eff[se.e.Name]
+		cov := sc.confirmedCapacityLocked(se, now)
+		if lb := sc.capacityLowerBoundLocked(se, now, e); lb > cov {
+			cov = lb
+		}
+		covered += cov
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "升档诊断 candidate=P%d target_mbps=%.2f ordered_mbps=%.2f total_effective_mbps=%.2f gap_mbps=%.2f blocker=%s; existing:",
+		cand.e.Priority, goalMbps, round2(ordered), round2(totalEff), math.Max(0, goalMbps-covered), blocker)
+	for _, se := range sc.order {
+		if !se.active {
+			continue
+		}
+		e := eff[se.e.Name]
+		allocated := "unlimited"
+		quotaLimited := false
+		limited := se.gate != nil && !se.gate.isUnlimited()
+		if limited {
+			q := se.gate.currentRateMbps()
+			allocated = fmt.Sprintf("%.2f", round2(q))
+			quotaLimited = sc.gateQuotaLimitedLocked(se, e, now)
+		}
+		learning := se.capacityLearning || (sc.confirmedCapacityLocked(se, now) <= 0 && se.capacitySamples > 0)
+		satState := "observing"
+		switch {
+		case quotaLimited:
+			satState = "quota_limited"
+		case learning:
+			satState = "capacity_learning"
+		case se.saturationSince.IsZero() || e <= 0.2:
+			satState = "idle_or_observing"
+		case now.Sub(se.saturationSince) >= sc.saturationWindow():
+			satState = "saturated"
+		}
+		estCap := sc.confirmedCapacityLocked(se, now)
+		if estCap <= 0 {
+			estCap = se.capacityMbps
+		}
+		fmt.Fprintf(&b, " P%d{estimated_capacity_mbps=%.2f capacity_confidence=%.2f allocated_mbps=%s effective_mbps=%.2f inflight=%d quota_limited=%t capacity_learning=%t saturation_state=%s};",
+			se.e.Priority, round2(estCap), round2(sc.capacityConfidenceLocked(se, now)), allocated, round2(e), se.inflight, quotaLimited, learning, satState)
+	}
+	fmt.Fprintf(&b, " reason=next_tier_needed_after_existing_lines_cannot_cover_remaining_gap")
+	sc.emit("upgrade-diagnostic", b.String())
+}
+
 func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	sc.mu.Lock()
-	if sc.closed {
+	if sc.closed || (sc.ctx != nil && sc.ctx.Err() != nil) {
 		rep := sc.report
 		sc.mu.Unlock()
 		return rep
@@ -1468,9 +2187,25 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	// ceiling, so HOL waits may still bring in another tier once the reference is
 	// reached. Mandatory/learned targets are real requirements: do not add a
 	// lower-priority line when active capacity already meets them.
-	windowBlocked := winBytes > 0 && ownBuf*100 >= winBytes*95 && waitRatio >= 0.15
-	topActive := sc.highestActiveLocked()
-	topSaturated := topActive != nil && topActive.inflight >= sc.cfg.ExitConcurrency
+	// Pre-size supplement quotas before deciding whether a lower tier may
+	// join. Capacity learning and quota headroom must already be applied so
+	// an artificially quota-limited P2 is expanded instead of being compared
+	// unfairly against P3.
+	preGate := target.TargetMbps
+	if preGate <= 0 {
+		preGate = float64(sc.cfg.FallbackBitrateMbps)
+	}
+	if !target.Mandatory && target.TargetSource == "adaptive-reference" && (shortage || holEvidence) && totalEff*1.25 > preGate {
+		preGate = totalEff * 1.25
+	}
+	if sc.cfg.MaxTargetMbps > 0 && preGate > float64(sc.cfg.MaxTargetMbps) {
+		preGate = float64(sc.cfg.MaxTargetMbps)
+	}
+	if sc.allocationModeLocked() == "balanced" {
+		// Balanced quotas are sized in step 4; keep the share-based readiness.
+	} else {
+		sc.applySupplementQuotasLocked(now, preGate, eff, shortage)
+	}
 	// In balanced mode the active lines are capped at equal shares. A line that
 	// already delivers its share (or has all concurrency slots busy) cannot use
 	// more without rebalancing, so the next priority tier may join only when
@@ -1485,45 +2220,87 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		shareBase += sc.dynamicHeadroomMbps
 		_, _, balancedMaxed = sc.balancedPlanLocked(now, shareBase, eff, true)
 	}
-	progressReady := topSaturated
+	progressReady := false
+	progressReason := ""
 	if sc.allocationModeLocked() == "balanced" {
 		progressReady = balancedMaxed
+	} else {
+		demandOK := !sc.lastPaused && !bp && !localLimited && !clientLimited &&
+			state != "paused" && state != "backpressure" && state != "local_resource" && state != "cached"
+		progressReady, progressReason = sc.supplementReadyForUpgradeLocked(now, preGate, eff, demandOK, localLimited)
 	}
 	capacitySatisfied := (mandatory || learned) && target.TargetMbps > 0 && totalEff >= target.TargetMbps*0.95
 	upgradeNeed := shortage && progressReady && !capacitySatisfied
 
 	// 1) Finish an upgrade validation started by a previous evaluation.
 	if sc.validation.active {
-		if windowBlocked && !progressReady {
-			// Full window + HOL wait while even the highest-priority line is
-			// idle means the candidate never got a fair capacity trial (and may
-			// have been started by a slow head chunk). Cancel without penalizing
-			// its priority slot.
-			sc.cancelValidationLocked("validation canceled: full window waiting on head chunk", false, now)
-		} else {
-			valWindow := 2 * sc.cfg.UpgradeWait()
-			if valWindow < time.Second {
-				valWindow = time.Second
-			}
-			if valWindow > 8*time.Second {
-				valWindow = 8 * time.Second
-			}
-			if now.Sub(sc.validation.started) >= valWindow {
-				cand := sc.validation.candidate
-				v := sc.validation
-				sc.validation = validationState{}
+		valWindow := 2 * sc.cfg.UpgradeWait()
+		if valWindow < time.Second {
+			valWindow = time.Second
+		}
+		if valWindow > 8*time.Second {
+			valWindow = 8 * time.Second
+		}
+		if now.Sub(sc.validation.started) >= valWindow {
+			cand := sc.validation.candidate
+			v := sc.validation
+			sc.validation = validationState{}
+			// If the candidate never received real tasks/bytes during the whole
+			// validation window (for example a full proxy window blocked on a
+			// slow head chunk), the trial is inconclusive, not a no-benefit
+			// failure. Roll it back without cooldown and require fresh shortage
+			// evidence before trying again. Never let this allow an immediate
+			// jump to the next priority tier.
+			hadTrial := cand != nil && (eff[cand.e.Name] > 0.2 ||
+				(sc.sess != nil && sc.sess.deliveredByExit(cand.e.Name) > v.beforeBytes))
+			if !hadTrial {
+				if cand != nil && cand.active {
+					sc.deactivateLocked(cand, "standby: validation inconclusive (no task supply)", now)
+					changed = true
+				}
+				sc.lastReason = fmt.Sprintf("P%d 验证窗口内未获得充分任务，结论无效，保持待命并在下一窗口重试", candPriority(cand))
+				sc.emit("schedule-validate-inconclusive", sc.lastReason)
+				sc.shortageSince = now
+				sc.stableSince = time.Time{}
+			} else {
 				orderedGain := ordered > v.beforeOrdered*1.10+0.5
 				targetNowMet := mandatory && ordered >= target.TargetMbps*0.92 && v.beforeOrdered < target.TargetMbps*0.92
 				waitRelief := v.beforeWaitRatio >= 0.15 && waitRatio < v.beforeWaitRatio*0.65 && ordered >= v.beforeOrdered*1.02
 				// Capacity gain: the candidate is demonstrably delivering real
 				// upstream bytes and total measured capacity rose, while ordered
-				// delivery did not regress. This catches cases where the ordered 3s
-				// window lags behind a newly added fast line.
+				// delivery and HOL wait did not regress. This catches cases where
+				// the ordered 3s window lags behind a newly added fast line.
+				// A candidate that merely takes traffic during a high-wait window
+				// is not a gain when total throughput or ordered delivery falls.
 				effGain := cand != nil && eff[cand.e.Name] > 0.2 &&
 					((v.beforeTotalEff <= 0 || totalEff >= v.beforeTotalEff*1.15) ||
 						(v.beforeWaitRatio >= 0.5 && waitRatio >= 0.5 && ordered > 0.05 &&
-							v.beforeTotalEff > 0 && eff[cand.e.Name] >= v.beforeTotalEff*0.2))
-				beneficial := orderedGain || targetNowMet || waitRelief || effGain
+							v.beforeTotalEff > 0 && eff[cand.e.Name] >= v.beforeTotalEff*0.2 &&
+							ordered >= v.beforeOrdered*0.97 &&
+							waitRatio <= v.beforeWaitRatio*1.05+0.01 &&
+							totalEff >= v.beforeTotalEff*0.97))
+				// A candidate that was only given a tiny residual gap (for
+				// example P2 at ~3 Mbps after P1 consumed ~35 Mbps of a
+				// 38 Mbps target) cannot show a 10% ordered gain or 20% total
+				// effective gain. If it used most of its assigned quota and
+				// did not regress ordered delivery or HOL wait, the trial is
+				// beneficial: its low throughput was quota-limited, not a
+				// lack of line capacity. It may then be expanded instead of
+				// being discarded for a lower-priority tier.
+				quotaLimitedGain := false
+				if cand != nil && eff[cand.e.Name] > 0.2 {
+					candGateMbps := 0.0
+					if cand.gate != nil && !cand.gate.isUnlimited() {
+						candGateMbps = cand.gate.currentRateMbps()
+					}
+					if candGateMbps > 0.05 && eff[cand.e.Name] >= candGateMbps*0.65 &&
+						ordered >= v.beforeOrdered*0.97 &&
+						waitRatio <= v.beforeWaitRatio*1.05+0.01 &&
+						(v.beforeTotalEff <= 0 || totalEff >= v.beforeTotalEff*0.97) {
+						quotaLimitedGain = true
+					}
+				}
+				beneficial := orderedGain || targetNowMet || waitRelief || effGain || quotaLimitedGain
 				gain := ordered - v.beforeOrdered
 				if cand != nil {
 					cand.lastValidationTime = now
@@ -1663,10 +2440,26 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 				}
 			case mandatory:
 				// Only give up a lower-priority line when the higher-priority
-				// lines can actually cover the full target themselves. A 95%
-				// threshold would drop P3 even while it is still supplying a
-				// real 1Mbps gap (e.g. P1=15 + P2=14 for a 30Mbps target).
-				startProbe = higher >= target.TargetMbps*0.99 && !shortage
+				// lines can actually cover the full target themselves. Use
+				// conservative capacity/lower-bound coverage rather than only
+				// realized quota-limited throughput: a line whose quota was
+				// raised can cover the target before its old quota lets it
+				// prove that through ordered delivery. The drain probe itself
+				// (zero quota for the lowest line, then RecoveryObserve) is the
+				// empirical confirmation and restores the line on shortage.
+				// A 95% threshold would drop P3 even while it is still supplying
+				// a real 1Mbps gap (e.g. P1=15 + P2=14 for a 30Mbps target).
+				higherCap := 0.0
+				for _, se := range sc.order {
+					if se.active && se != lowest {
+						c := sc.reliableCapacityLocked(se, now, eff[se.e.Name])
+						if eff[se.e.Name] > c {
+							c = eff[se.e.Name]
+						}
+						higherCap += c
+					}
+				}
+				startProbe = higherCap >= target.TargetMbps*0.99 && !shortage
 			case learned:
 				startProbe = higher >= target.TargetMbps*0.90 && !holEvidence
 			default:
@@ -1693,19 +2486,36 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		}
 	}
 
+	// Validation/drain resolution above may have removed or changed the active
+	// set in this same tick (for example a no-benefit candidate was rolled back
+	// and the next priority tier should be tried promptly). Recompute the
+	// supplement readiness against the current active exits before deciding.
+	if sc.allocationModeLocked() != "balanced" && !sc.validation.active {
+		demandOK := !sc.lastPaused && !bp && !localLimited && !clientLimited &&
+			state != "paused" && state != "backpressure" && state != "local_resource" && state != "cached"
+		progressReady, progressReason = sc.supplementReadyForUpgradeLocked(now, preGate, eff, demandOK, localLimited)
+		upgradeNeed = shortage && progressReady && !capacitySatisfied
+	}
 	// 3) Upgrade only on sustained genuine capacity shortage, after validating that
 	// the previously added exit actually helped. Never add a lower-priority line
 	// while the proxy window is full (head-of-line blocked) or while the active
 	// lines already deliver the target capability.
 	if !sc.validation.active && !sc.drain.active {
-		if upgradeNeed {
+		// Track sustained shortage independently from the progress-readiness
+		// gate. A line may need a short saturation/learning observation to
+		// become progressReady; that observation time still counts toward the
+		// configured UpgradeWait. The upgrade itself is emitted only when both
+		// genuine shortage and progressReady hold at the same tick.
+		if shortage && !capacitySatisfied {
 			sc.lastUpgradeNeedAt = now
 			if sc.shortageSince.IsZero() {
 				sc.shortageSince = now
 			}
+		}
+		if upgradeNeed || (shortage && !capacitySatisfied) {
 			// Startup/rebuffer upgrades are governed by sustained evidence below
 			// (UpgradeWait), not by a separate blanket ready gate.
-			if now.Sub(sc.shortageSince) >= sc.cfg.UpgradeWait() && !now.Before(sc.noBenefitUntil) {
+			if progressReady && !capacitySatisfied && now.Sub(sc.shortageSince) >= sc.cfg.UpgradeWait() && !now.Before(sc.noBenefitUntil) {
 				var candidate *schedExit
 				for _, se := range sc.order {
 					// Do not skip an eligible higher-priority line just because its
@@ -1731,15 +2541,20 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 						sc.noProgressValidated++
 					}
 					beforeOrdered, beforeEff, beforeWait := ordered, totalEff, waitRatio
+					sc.emitUpgradeDiagnosticLocked(now, candidate, target, ordered, totalEff, preGate, eff, progressReason)
 					candidate.active = true
 					candidate.enabledAt = now
 					candidate.reason = "validating: fills measured bandwidth gap"
+					if sc.allocationModeLocked() != "balanced" {
+						sc.beginCapacityLearningLocked(candidate, now)
+					}
 					if candidate.gate != nil {
 						candidate.gate.resetForGap(now, false, 0)
 					}
 					sc.validation = validationState{
 						active: true, candidate: candidate, started: now,
 						beforeOrdered: beforeOrdered, beforeTotalEff: beforeEff, beforeWaitRatio: beforeWait,
+						beforeBytes: sc.sess.deliveredByExit(candidate.e.Name),
 					}
 					changed = true
 					switch {
@@ -1781,12 +2596,6 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	// 4) Gap quotas: top active priority unlimited; every lower active line gets
 	// only the remaining gap after all higher-priority active lines' measured
 	// effective throughput. A drain-probe target keeps a zero allowance.
-	topActivePriority := 0
-	for _, se := range sc.order {
-		if se.active && (topActivePriority == 0 || se.e.Priority < topActivePriority) {
-			topActivePriority = se.e.Priority
-		}
-	}
 	gateTarget := target.TargetMbps
 	if gateTarget <= 0 {
 		gateTarget = float64(sc.cfg.FallbackBitrateMbps)
@@ -1885,82 +2694,7 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			se.gate.setRate(rate*1e6/8.0, now)
 		}
 	} else {
-		// Supplement mode: the highest-priority active line stays unlimited and
-		// consumes its estimated capacity first; every lower line receives only
-		// the remaining gap, capped by its own reliable capacity. Unknown
-		// capacity gets one controlled learning allowance instead of zero.
-		remaining := gateTarget
-		for _, se := range sc.order {
-			if !se.active {
-				continue
-			}
-			if sc.drain.active && se == sc.drain.target {
-				if se.gate != nil {
-					se.gate.resetForGap(now, false, 0)
-				}
-				continue
-			}
-			if se.e.Priority == topActivePriority {
-				if se.gate != nil {
-					se.gate.setUnlimited(true, now)
-				}
-				capMbps := sc.reliableCapacityLocked(se, now, eff[se.e.Name])
-				// The unlimited top line is already delivering at least its
-				// recent effective rate; subtract the larger of the two so a
-				// still-converging capacity estimate does not inflate the gap
-				// handed to lower-priority lines.
-				if e := eff[se.e.Name]; e > capMbps {
-					capMbps = e
-				}
-				if capMbps <= 0 {
-					capMbps = remaining // allow this line to reveal its capacity first
-				}
-				used := capMbps
-				if used > remaining {
-					used = remaining
-				}
-				remaining -= used
-				if remaining < 0 {
-					remaining = 0
-				}
-				continue
-			}
-			if se.gate == nil {
-				continue
-			}
-			se.gate.setUnlimited(false, now)
-			capMbps := sc.reliableCapacityLocked(se, now, eff[se.e.Name])
-			assigned := remaining
-			if capMbps > 0 && capMbps < assigned {
-				assigned = capMbps
-			}
-			if assigned < 0 {
-				assigned = 0
-			}
-			quota := assigned
-			// A quota-limited line only reveals a lower bound on its true
-			// capacity. Give an unproven line temporary learning headroom so
-			// it can discover spare capacity; lower-priority lines are still
-			// planned against the conservative "assigned" share, so a truly
-			// slow line does not lose its backup coverage.
-			if assigned > 0 && remaining > assigned && se.capacitySamples > 0 && sc.capacityConfidenceLocked(se, now) < 0.60 {
-				probe := assigned * 2
-				if probe < assigned+2 {
-					probe = assigned + 2
-				}
-				if probe > remaining {
-					probe = remaining
-				}
-				if probe > quota {
-					quota = probe
-				}
-			}
-			se.gate.setRate(quota*1e6/8.0, now)
-			remaining -= assigned
-			if remaining < 0 {
-				remaining = 0
-			}
-		}
+		sc.applySupplementQuotasLocked(now, gateTarget, eff, shortage)
 	}
 
 	// Supply/target status for UI and decisions. Unknown or non-mandatory
@@ -2163,6 +2897,25 @@ func (sc *adaptiveScheduler) updateReportLocked(now time.Time, demand string, or
 		} else if se.verifyState == "rejected" {
 			st = "excluded"
 		}
+		quotaLimited := se.active && sc.gateQuotaLimitedLocked(se, v, now)
+		satState := ""
+		var satAgeMS int64
+		if se.active {
+			switch {
+			case quotaLimited:
+				satState = "quota_limited"
+			case se.capacityLearning:
+				satState = "capacity_learning"
+			case v <= 0.2 || se.saturationSince.IsZero():
+				satState = "observing"
+			case now.Sub(se.saturationSince) >= sc.saturationWindow():
+				satState = "saturated"
+				satAgeMS = now.Sub(se.saturationSince).Milliseconds()
+			default:
+				satState = "observing"
+				satAgeMS = now.Sub(se.saturationSince).Milliseconds()
+			}
+		}
 		row := AdaptiveExitReport{
 			Name: se.e.Name, ID: se.e.ID, Priority: se.e.Priority, Active: se.active,
 			State: st, InFlight: se.inflight, EffectiveMbps: round1(v), Reason: se.reason,
@@ -2172,6 +2925,11 @@ func (sc *adaptiveScheduler) updateReportLocked(now time.Time, demand string, or
 			CapacityMbps:       round1(se.capacityMbps),
 			CapacityConfidence: round3(sc.capacityConfidenceLocked(se, now)),
 			GateState:          "standby",
+			QuotaLimited:       quotaLimited,
+			CapacityLearning:   se.active && se.capacityLearning,
+			CapacityConfirmed:  se.active && sc.confirmedCapacityLocked(se, now) > 0,
+			SaturationState:    satState,
+			SaturationAgeMS:    satAgeMS,
 		}
 		if sc.sess != nil {
 			row.SessionBytes = sc.sess.deliveredByExit(se.e.Name)

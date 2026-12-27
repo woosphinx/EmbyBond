@@ -25,10 +25,10 @@ func TestV052UnknownStartupNoProgressControlledUpgrade(t *testing.T) {
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
 	setEffective(sc, "A", 10, base.Add(1200*time.Millisecond))
 	setOrdered(sess, 10, base.Add(1200*time.Millisecond))
-	advanceHeadWait(sess, sc, base.Add(1200*time.Millisecond), 900*time.Millisecond, 1100*time.Millisecond)
-	setEffective(sc, "A", 10, base.Add(2300*time.Millisecond))
-	setOrdered(sess, 10, base.Add(2300*time.Millisecond))
-	rep := advanceHeadWait(sess, sc, base.Add(2300*time.Millisecond), 900*time.Millisecond, 1100*time.Millisecond)
+	advanceHeadWait(sess, sc, base.Add(1200*time.Millisecond), 900*time.Millisecond, 1500*time.Millisecond)
+	setEffective(sc, "A", 10, base.Add(2700*time.Millisecond))
+	setOrdered(sess, 10, base.Add(2700*time.Millisecond))
+	rep := advanceHeadWait(sess, sc, base.Add(2700*time.Millisecond), 900*time.Millisecond, 1500*time.Millisecond)
 	if !exitActive(rep, "B") {
 		t.Fatalf("startup with sustained HOL wait and real delivery should allow controlled upgrade: %+v detail=%s demand=%s progress=%s adv=%v wait=%.2f reason=%s", rep.Exits, rep.DemandDetail, rep.DemandState, rep.ProgressState, rep.ProgressAdvancing, rep.HeadWaitRatio, rep.Reason)
 	}
@@ -73,7 +73,7 @@ func TestV052PerExitNoBenefitCooldownThenP3TakesOver(t *testing.T) {
 	rep := advanceHeadWait(sess, sc, tt, 400*time.Millisecond, 1000*time.Millisecond)
 	// Allow first upgrade window to open P2 validation.
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
-	for i := 0; i < 4 && !exitActive(rep, "B"); i++ {
+	for i := 0; i < 6 && !exitActive(rep, "B"); i++ {
 		tt = tt.Add(350 * time.Millisecond)
 		setEffective(sc, "A", 15, tt)
 		setOrdered(sess, 15, tt)

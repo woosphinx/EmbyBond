@@ -603,10 +603,13 @@ func TestV057GateStateDistinguishesZeroFromUnlimited(t *testing.T) {
 	setOrdered(sess, 40, now)
 	sc.mu.Lock()
 	a, b := sc.order[0], sc.order[1]
-	for _, se := range sc.order[:2] {
-		se.active = true
-		se.enabledAt = sc.started.Add(-time.Minute)
-	}
+	sc.order[0].active = true
+	sc.order[0].enabledAt = sc.started.Add(-time.Minute)
+	sc.order[1].active = true
+	// Keep the just-started lower line inside its cooldown so this test
+	// exercises gate-state reporting (zero vs unlimited) rather than the
+	// capacity-driven drain probe introduced in v0.5.10.
+	sc.order[1].enabledAt = sc.started
 	b.limited = true
 	b.gate = &rateGate{burst: 64 * 1024}
 	a.capacityMbps, a.capacityConfidence, a.capacityUpdatedAt = 30, 1, now
@@ -810,6 +813,10 @@ func TestV057VerifiedUpgradeCandidateActivatesWithoutSecondWait(t *testing.T) {
 			}
 			a.enabledAt = sc.started
 			a.inflight = sc.cfg.ExitConcurrency
+			// v0.5.10 requires a continuous saturation observation window;
+			// this test starts from an already-observed saturated P1.
+			a.saturationSince = now.Add(-sc.saturationWindow())
+			a.saturationEff = 10
 			b.verifyState = "verifying"
 			sc.shortageSince = now.Add(-2 * sc.cfg.UpgradeWait())
 			sc.mu.Unlock()
