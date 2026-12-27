@@ -1,0 +1,31 @@
+name: Temporary sync v0.5.15
+
+on:
+  push:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    if: contains(github.event.head_commit.message, '[sync-v0.5.15]')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download and apply v0.5.15 changes
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://aka.doubaocdn.com/s/nBCjoXATZ1" -o /tmp/sync.tar.gz
+          tar -xzf /tmp/sync.tar.gz -C .
+          rm -f .github/release-trigger-v0.5.14
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "release: v0.5.15 key-chunk rescue and quota fixes [skip ci]"
+          git push
