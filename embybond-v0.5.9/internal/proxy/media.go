@@ -849,15 +849,20 @@ func (s *Server) verifyExitForMapping(ctx context.Context, m *mapping, e *Exit) 
 	return finish(verifyOutcome{ok: true})
 }
 
-func (sc *adaptiveScheduler) startExitVerificationLocked(se *schedExit, now time.Time) bool {
+func (sc *adaptiveScheduler) startExitVerificationLocked(se *schedExit, now time.Time, force bool) bool {
 	if se == nil || sc.m == nil || se.verifyState == "verifying" || se.verifyState == "rejected" {
 		return false
 	}
-	if se.verified && sc.canUseExitLocked(se, now) {
+	if !force && se.verified && sc.canUseExitLocked(se, now) {
 		return false
 	}
 	se.verifyState = "verifying"
-	se.reason = fmt.Sprintf("verifying: P%d standby candidate, checking entity/length/content consistency on demand", se.e.Priority)
+	se.verifyActive = se.active
+	if se.active {
+		se.reason = fmt.Sprintf("refreshing: P%d active line, rechecking entity/length/content consistency", se.e.Priority)
+	} else {
+		se.reason = fmt.Sprintf("verifying: P%d standby candidate, checking entity/length/content consistency on demand", se.e.Priority)
+	}
 	sc.lastReason = fmt.Sprintf("P%d（%s）待命候选：按需验证内容一致性后才允许参与聚合", se.e.Priority, se.e.Name)
 	sc.emit("schedule-verify-start", sc.lastReason)
 	m, e, ctx, s := sc.m, se.e, sc.ctx, sc.s
@@ -895,7 +900,9 @@ func (sc *adaptiveScheduler) finishExitVerification(e *Exit, out verifyOutcome) 
 		sc.mu.Unlock()
 		return
 	}
+	wasActive := se.active
 	se.verifyState = ""
+	se.verifyActive = false
 	if out.ok {
 		se.verified = true
 		se.verifiedAt = now
@@ -904,6 +911,9 @@ func (sc *adaptiveScheduler) finishExitVerification(e *Exit, out verifyOutcome) 
 			se.verifiedETag = sc.m.meta.etag
 		}
 		se.reason = "standby-verified: lazy entity verification passed"
+		if wasActive {
+			se.reason = "active-verified: periodic consistency refresh passed"
+		}
 		if sc.activeCountLocked() == 0 {
 			se.active = true
 			se.enabledAt = now

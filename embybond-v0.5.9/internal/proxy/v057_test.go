@@ -354,6 +354,87 @@ func TestV057SupplementQuotaLimitedSampleDoesNotLockCapacity(t *testing.T) {
 	}
 }
 
+func TestV058TopLineEffectiveThroughputReducesLowerGap(t *testing.T) {
+	sc, _, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
+		c.AllocationMode = "supplement"
+		c.SafetyFactor = 1.0
+		c.ExitConcurrency = 4
+	})
+	setProfile(sc, &MediaProfile{BitrateBps: 30_000_000, MediaSourceID: "ms1", ItemID: "item1"})
+	now := time.Now()
+	setOrdered(sess, 45, now)
+	for i := 0; i < 3; i++ {
+		sc.order[i].active = true
+		sc.order[i].enabledAt = sc.started.Add(-time.Minute)
+	}
+	sc.order[1].limited = true
+	sc.order[1].gate = &rateGate{burst: 64 * 1024}
+	sc.order[2].limited = true
+	sc.order[2].gate = &rateGate{burst: 64 * 1024}
+	// Production snapshot: P1 cap estimate is still converging at 8.7 but
+	// effective is 22; P2 cap 3.8; P3 cap 21.5. At a 30Mbps target P3 should
+	// cover ~4.2Mbps (after P1's real 22 + P2 3.8) rather than ~9Mbps.
+	setCapacity(sc, "A", 8.7, 0.469, now)
+	setCapacity(sc, "B", 3.8, 0.35, now)
+	setCapacity(sc, "C", 21.5, 0.35, now)
+	sc.order[1].capacitySamples = 1
+	setEffective(sc, "A", 22, now)
+	setEffective(sc, "B", 3.8, now)
+	setEffective(sc, "C", 0, now)
+	sc.lastDemandState = "demand"
+	sc.demandDetail = "normal_playback"
+	rep := sc.evaluate(now)
+	if rep.Exits[2].GateMbps > 4.5 || rep.Exits[2].GateMbps < 3.5 {
+		t.Fatalf("P3 gate=%.2f, want ~4.2Mbps (remaining gap after P1's actual 22Mbps + P2 3.8)", rep.Exits[2].GateMbps)
+	}
+	if rep.Exits[0].GateState != "unlimited" {
+		t.Fatalf("P1 top line should remain unlimited, got gate_state=%q gate=%.2f", rep.Exits[0].GateState, rep.Exits[0].GateMbps)
+	}
+}
+
+func TestV058ActiveLineRefreshesVerificationWithoutDrop(t *testing.T) {
+	sc, _, _ := newAdaptiveTestScheduler(t, 1, nil)
+	now := time.Now()
+	m := &mapping{
+		id: "map-refresh", lazyVerify: true,
+		meta:          &mediaMeta{total: 100, etag: `"v1"`},
+		verifiedExits: map[string]time.Time{"A": now},
+		verifyResults: map[string]verifyOutcome{},
+	}
+	sc.mu.Lock()
+	sc.m = m
+	a := sc.order[0]
+	a.active = true
+	a.verified = true
+	a.verifiedAt = now
+	a.verifiedTotal = 100
+	a.verifiedETag = `"v1"`
+	fresh := sc.needsActiveVerificationRefreshLocked(a, now)
+	staleAt := now.Add(verificationTTL)
+	stale := sc.needsActiveVerificationRefreshLocked(a, staleAt)
+	// Simulate a stale active line whose background refresh is in flight.
+	a.verifiedAt = now.Add(-verificationTTL - 5*time.Second)
+	m.verifiedExits["A"] = a.verifiedAt
+	a.verifyState = "verifying"
+	a.verifyActive = true
+	usableDuringRefresh := sc.canUseExitLocked(a, now)
+	a.verifyActive = false
+	usableAfterDrop := sc.canUseExitLocked(a, now)
+	sc.mu.Unlock()
+	if fresh {
+		t.Fatal("fresh active line should not request a refresh")
+	}
+	if !stale {
+		t.Fatal("active line approaching verification TTL should request a refresh")
+	}
+	if !usableDuringRefresh {
+		t.Fatal("active line should keep serving while its background consistency refresh is in flight")
+	}
+	if usableAfterDrop {
+		t.Fatal("expired unrefreshed active line must not remain usable")
+	}
+}
+
 func TestV057BalancedReallocatesSlowExitWithoutPrematureP4(t *testing.T) {
 	sc, _, sess := newAdaptiveTestScheduler(t, 4, func(c *config.Config) {
 		c.AllocationMode = "balanced"

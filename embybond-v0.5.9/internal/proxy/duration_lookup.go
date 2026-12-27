@@ -18,7 +18,7 @@ const (
 	durationLookupTimeout        = 1500 * time.Millisecond
 	durationLookupMaxBody        = 1 << 20
 	durationSuccessTTL           = 30 * time.Minute
-	durationFailureTTL           = 10 * time.Minute
+	durationFailureTTL           = 60 * time.Second
 	durationLookupCap            = 128
 	maxConcurrentDurationLookups = 4
 )

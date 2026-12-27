@@ -211,6 +211,7 @@ type schedExit struct {
 	verifiedTotal      int64
 	verifiedETag       string
 	verifyState        string // "" | verifying | rejected
+	verifyActive       bool   // verification is refreshing an already-active exit
 	// v0.5.7 independent passive capacity estimate. effective throughput is a
 	// recent delivery sample; capacity is a slower EWMA of saturated samples.
 	capacityMbps       float64
@@ -421,6 +422,11 @@ func (sc *adaptiveScheduler) setRangeTotal(total int64) {
 	sc.mu.Unlock()
 }
 
+const (
+	verificationTTL         = 2 * time.Minute
+	verificationRefreshLead = 30 * time.Second
+)
+
 func (sc *adaptiveScheduler) canUseExitLocked(se *schedExit, now time.Time) bool {
 	if se == nil || se.e == nil || !se.e.Enabled {
 		return false
@@ -428,24 +434,62 @@ func (sc *adaptiveScheduler) canUseExitLocked(se *schedExit, now time.Time) bool
 	if !se.e.healthyNow() || se.e.inCooldown() {
 		return false
 	}
-	if se.verifyState == "rejected" || se.verifyState == "verifying" {
+	if se.verifyState == "rejected" {
+		return false
+	}
+	// A standby candidate must wait for its verification result; an active exit
+	// being periodically refreshed may keep serving while the probe is in flight.
+	if se.verifyState == "verifying" && !se.verifyActive {
 		return false
 	}
 	if sc.m != nil && sc.m.lazyVerify {
-		if !se.verified || se.verifiedAt.IsZero() || now.Sub(se.verifiedAt) > 2*time.Minute {
+		metaOK := sc.m.meta == nil || (se.verifiedTotal == sc.m.meta.total && se.verifiedETag == sc.m.meta.etag)
+		if !metaOK {
 			return false
 		}
-		if sc.m.meta != nil && (se.verifiedTotal != sc.m.meta.total || se.verifiedETag != sc.m.meta.etag) {
-			return false
-		}
+		freshSelf := se.verified && !se.verifiedAt.IsZero() && now.Sub(se.verifiedAt) <= verificationTTL
 		sc.m.verifyMu.Lock()
 		vt, ok := sc.m.verifiedExits[se.e.Name]
 		sc.m.verifyMu.Unlock()
-		if !ok || time.Since(vt) > 2*time.Minute {
+		freshMap := ok && now.Sub(vt) <= verificationTTL
+		if !freshSelf || !freshMap {
+			// Previously verified active line: allow a bounded grace window
+			// while its background refresh is running instead of dropping the
+			// line (and possibly never re-admitting it) merely due to TTL age.
+			if se.active && se.verified && se.verifyActive && !se.verifiedAt.IsZero() && now.Sub(se.verifiedAt) <= 2*verificationTTL {
+				return true
+			}
 			return false
 		}
 	}
 	return true
+}
+
+// needsActiveVerificationRefreshLocked reports whether an active verified line
+// should start its background consistency refresh before the TTL expires.
+func (sc *adaptiveScheduler) needsActiveVerificationRefreshLocked(se *schedExit, now time.Time) bool {
+	if se == nil || se.e == nil || !se.active || sc.m == nil || !sc.m.lazyVerify {
+		return false
+	}
+	if se.verifyState == "verifying" || se.verifyState == "rejected" {
+		return false
+	}
+	if !se.noBenefitUntil.IsZero() && now.Before(se.noBenefitUntil) {
+		return false
+	}
+	if !se.verified || se.verifiedAt.IsZero() {
+		return true
+	}
+	if now.Sub(se.verifiedAt) >= verificationTTL-verificationRefreshLead {
+		return true
+	}
+	if sc.m.meta != nil && (se.verifiedTotal != sc.m.meta.total || se.verifiedETag != sc.m.meta.etag) {
+		return true
+	}
+	sc.m.verifyMu.Lock()
+	vt, ok := sc.m.verifiedExits[se.e.Name]
+	sc.m.verifyMu.Unlock()
+	return !ok || now.Sub(vt) >= verificationTTL-verificationRefreshLead
 }
 
 func (sc *adaptiveScheduler) activeExits() []*Exit {
@@ -513,7 +557,7 @@ func (sc *adaptiveScheduler) ensureActiveOrVerifyLocked(now time.Time) bool {
 			continue
 		}
 		if sc.m != nil && sc.m.lazyVerify && !se.verified {
-			sc.startExitVerificationLocked(se, now)
+			sc.startExitVerificationLocked(se, now, false)
 			return true
 		}
 		// Non-lazy mode needs no online verification.
@@ -740,9 +784,8 @@ func (sc *adaptiveScheduler) reliableCapacityLocked(se *schedExit, now time.Time
 	if eff > 0 {
 		return eff
 	}
-	if se.capacityMbps > 0 && conf > 0 {
-		return se.capacityMbps * conf
-	}
+	// A stale or low-confidence estimate is "unknown", not a tiny hard cap;
+	// callers give unknown lines a full remaining-gap learning allowance.
 	return 0
 }
 
@@ -1201,6 +1244,16 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	sc.lastDemandState = state
 	sc.demandDetail = classifyDemandDetail(state, sc.progressState, sc.progressAdvancing, !sc.lastSeekAt.IsZero() && now.Sub(sc.lastSeekAt) <= 5*time.Second)
 
+	// Keep active verified lines fresh: start a background consistency probe
+	// before the 2-minute validation TTL expires. The line keeps serving while
+	// the probe runs; a mismatch result may still revoke it below.
+	if sc.m != nil && sc.m.lazyVerify {
+		for _, se := range sc.order {
+			if sc.needsActiveVerificationRefreshLocked(se, now) {
+				sc.startExitVerificationLocked(se, now, true)
+			}
+		}
+	}
 	// Remove failed/cooling or unverified active lines. Expired lazy
 	// verification is re-checked asynchronously before the line may return.
 	changed := false
@@ -1242,9 +1295,11 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			continue
 		}
 		if !sc.canUseExitLocked(se, now) {
-			if sc.m != nil && sc.m.lazyVerify && !se.verified && se.verifyState == "" && (se.noBenefitUntil.IsZero() || now.After(se.noBenefitUntil)) {
-				// trigger verification only when demand actually needs it below;
-				// recovery activation itself requires canUse.
+			// Previously verified higher-priority lines may have lost their TTL
+			// while lower lines were serving; revalidate them so priority order
+			// can recover instead of leaving them permanently standby.
+			if sc.m != nil && sc.m.lazyVerify && se.verified && se.verifyState == "" && se.e.healthyNow() && !se.e.inCooldown() {
+				sc.startExitVerificationLocked(se, now, true)
 			}
 			continue
 		}
@@ -1649,7 +1704,7 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 						continue
 					}
 					if sc.m != nil && sc.m.lazyVerify && !se.verified {
-						if sc.startExitVerificationLocked(se, now) {
+						if sc.startExitVerificationLocked(se, now, false) {
 							candidate = nil
 							break
 						}
@@ -1832,6 +1887,13 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 					se.gate.setUnlimited(true, now)
 				}
 				capMbps := sc.reliableCapacityLocked(se, now, eff[se.e.Name])
+				// The unlimited top line is already delivering at least its
+				// recent effective rate; subtract the larger of the two so a
+				// still-converging capacity estimate does not inflate the gap
+				// handed to lower-priority lines.
+				if e := eff[se.e.Name]; e > capMbps {
+					capMbps = e
+				}
 				if capMbps <= 0 {
 					capMbps = remaining // allow this line to reveal its capacity first
 				}
