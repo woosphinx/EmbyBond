@@ -16,20 +16,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
-      - name: Download and verify v0.4.0 sync bundle
+          ref: main
+      - name: Download and verify v0.4.0 source bundle
         run: |
           set -euo pipefail
-          curl -fsSL --retry 3 --retry-delay 2 -o /tmp/embybond-sync.tar.gz 'https://aka.doubaocdn.com/s/2xhRDQAcvT'
-          echo '4f57432c1a94ede0de6bf419f9ad6ba206be191c9d73e9fbb695784b9d83d5f0  /tmp/embybond-sync.tar.gz' | sha256sum -c -
-          tar -xzf /tmp/embybond-sync.tar.gz -C .
+          curl -fsSL --retry 3 --retry-delay 2 -o /tmp/embybond-files.tar.gz 'https://aka.doubaocdn.com/s/KHDBbvAPih'
+          echo 'f4f56568227901f85aa9afb1730f75826d7011b53fc571f84a60f93b63dc3474  /tmp/embybond-files.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/embybond-files.tar.gz -C .
           git status --short
       - name: Commit and push synced project files
         run: |
           set -euo pipefail
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -A
+          git add -A -- . ':(exclude).github/workflows'
           if git diff --cached --quiet; then
             echo 'No changed files after bundle extraction'
             exit 0
