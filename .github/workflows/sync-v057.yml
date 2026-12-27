@@ -23,6 +23,7 @@ jobs:
         run: |
           mkdir -p /tmp/src
           tar -xzf /tmp/src.tar.gz -C /tmp/src
+          rm -rf /tmp/src/.github
           cp -a /tmp/src/. .
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
