@@ -14,7 +14,7 @@ jobs:
           set -euo pipefail
           curl -sS -X POST --retry 3 --max-time 120 -o /tmp/src.tar.gz https://temp.sh/iVVhg/embybond-v059-src.tar.gz
           mkdir -p /tmp/src
-          tar -xzf /tmp/src.tar.gz -C /tmp/src
+          tar -xzf /tmp/src.tar.gz -C /tmp/src --strip-components=1
           rm -rf /tmp/src/.github
           rsync -a --delete --exclude .git --exclude .github /tmp/src/ ./
           git config user.name "woosphinx"
