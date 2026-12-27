@@ -332,6 +332,9 @@ type AdminAdaptive struct {
 	ItemID                 string  `json:"item_id,omitempty"`
 	PlaybackRate           float64 `json:"playback_rate,omitempty"`
 	RangeTotalBytes        int64   `json:"range_total_bytes,omitempty"`
+	DurationSeconds        int64   `json:"duration_seconds,omitempty"`
+	DurationSource         string  `json:"duration_source,omitempty"`
+	ProgressAdvancing      bool    `json:"progress_advancing,omitempty"`
 	// EffectiveMbps is the sum of measured per-exit upstream chunk throughput.
 	EffectiveMbps float64 `json:"effective_mbps"`
 	// DeliveredMbps is ordered delivery to the client over the recent 3s window.
@@ -369,22 +372,30 @@ type AdminMediaCapture struct {
 }
 
 type AdminMediaDiagnostics struct {
-	PlaybackInfoSeen     int64              `json:"playback_info_seen"`
-	PlaybackInfoOK       int64              `json:"playback_info_ok"`
-	PlaybackInfoCanceled int64              `json:"playback_info_canceled"`
-	PlaybackInfoError    int64              `json:"playback_info_error"`
-	PlaybackInfoGzip     int64              `json:"playback_info_gzip"`
-	PlaybackInfoParsed   int64              `json:"playback_info_parsed"`
-	ItemInfoSeen         int64              `json:"item_info_seen"`
-	ItemInfoOK           int64              `json:"item_info_ok"`
-	ItemInfoGzip         int64              `json:"item_info_gzip"`
-	ItemInfoParsed       int64              `json:"item_info_parsed"`
-	ItemInfoError        int64              `json:"item_info_error"`
-	StoredProfiles       int                `json:"stored_profiles"`
-	StoredPlaybackStates int                `json:"stored_playback_states"`
-	LastLookup           string             `json:"last_lookup,omitempty"`
-	LastPlaybackInfo     *AdminMediaCapture `json:"last_playback_info,omitempty"`
-	LastItemInfo         *AdminMediaCapture `json:"last_item_info,omitempty"`
+	PlaybackInfoSeen       int64              `json:"playback_info_seen"`
+	PlaybackInfoOK         int64              `json:"playback_info_ok"`
+	PlaybackInfoCanceled   int64              `json:"playback_info_canceled"`
+	PlaybackInfoError      int64              `json:"playback_info_error"`
+	PlaybackInfoGzip       int64              `json:"playback_info_gzip"`
+	PlaybackInfoParsed     int64              `json:"playback_info_parsed"`
+	ItemInfoSeen           int64              `json:"item_info_seen"`
+	ItemInfoOK             int64              `json:"item_info_ok"`
+	ItemInfoGzip           int64              `json:"item_info_gzip"`
+	ItemInfoParsed         int64              `json:"item_info_parsed"`
+	ItemInfoError          int64              `json:"item_info_error"`
+	StoredProfiles         int                `json:"stored_profiles"`
+	StoredPlaybackStates   int                `json:"stored_playback_states"`
+	DurationLookupSeen     int64              `json:"duration_lookup_seen"`
+	DurationLookupOK       int64              `json:"duration_lookup_ok"`
+	DurationLookupFound    int64              `json:"duration_lookup_found"`
+	DurationLookupError    int64              `json:"duration_lookup_error"`
+	DurationContainerSeen  int64              `json:"duration_container_seen"`
+	DurationContainerFound int64              `json:"duration_container_found"`
+	DurationContainerError int64              `json:"duration_container_error"`
+	LastLookup             string             `json:"last_lookup,omitempty"`
+	LastPlaybackInfo       *AdminMediaCapture `json:"last_playback_info,omitempty"`
+	LastItemInfo           *AdminMediaCapture `json:"last_item_info,omitempty"`
+	LastDurationLookup     *AdminMediaCapture `json:"last_duration_lookup,omitempty"`
 }
 
 type TrafficExitRow struct {

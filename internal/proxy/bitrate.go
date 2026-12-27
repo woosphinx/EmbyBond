@@ -51,6 +51,7 @@ type MediaProfile struct {
 	BitrateBps     int64     `json:"bitrate_bps,omitempty"`
 	SizeBytes      int64     `json:"size_bytes,omitempty"`
 	RunTimeTicks   int64     `json:"run_time_ticks,omitempty"`
+	DurationSource string    `json:"duration_source,omitempty"`
 	StreamsBitrate int64     `json:"streams_bitrate,omitempty"`
 	Path           string    `json:"-"`
 	IsStrm         bool      `json:"is_strm,omitempty"`
@@ -81,6 +82,8 @@ type TargetInfo struct {
 	Mandatory       bool    `json:"mandatory,omitempty"`
 	PlaybackRate    float64 `json:"playback_rate,omitempty"`
 	RangeTotalBytes int64   `json:"range_total_bytes,omitempty"`
+	DurationSeconds int64   `json:"duration_seconds,omitempty"`
+	DurationSource  string  `json:"duration_source,omitempty"`
 }
 
 // ProgressUpdate is the parsed, credential-free subset of Emby playback
@@ -200,6 +203,9 @@ func parsePlaybackInfoResponseDetailed(clientIP, itemID string, body []byte) ([]
 			BitrateBps:    br, SizeBytes: size, RunTimeTicks: rt,
 			Path: ms.Path, UpdatedAt: now,
 		}
+		if rt > 0 {
+			p.DurationSource = "playback-info"
+		}
 		lp := strings.ToLower(strings.TrimSpace(ms.Path))
 		lp = strings.SplitN(lp, "?", 2)[0]
 		p.IsStrm = strings.HasSuffix(lp, ".strm") || strings.EqualFold(ms.Protocol, "strm")
@@ -314,6 +320,9 @@ func (st *mediaProfileStore) putProfile(p *MediaProfile) {
 		}
 		if p.RunTimeTicks > 0 {
 			merged.RunTimeTicks = p.RunTimeTicks
+			if p.DurationSource != "" {
+				merged.DurationSource = p.DurationSource
+			}
 		}
 		if p.StreamsBitrate > 0 {
 			merged.StreamsBitrate = p.StreamsBitrate

@@ -133,16 +133,31 @@ func advanceHeadWait(sess *sessionRun, sc *adaptiveScheduler, at time.Time, wait
 	return sc.evaluate(at)
 }
 
+// advanceProgress simulates a real client reporting a forward-moving playback
+// position. Unknown-bitrate upgrades require this evidence plus delivery/HOL.
+func advanceProgress(sc *adaptiveScheduler, srv *Server, posSec float64) {
+	// Ensure the test's real-time progress timestamp advances even on Windows
+	// where time.Now has sub-millisecond resolution.
+	time.Sleep(2 * time.Millisecond)
+	srv.profiles.updateProgress(sc.clientIP, ProgressUpdate{
+		ItemID: "item1", MediaSourceID: "ms1", PlaySessionID: "ps1",
+		PositionTicks: int64(posSec * 1e7), HasPosition: true,
+		PlaybackRate: 1, HasPlaybackRate: true,
+	})
+}
+
 func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
-	sc, _, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
+	sc, srv, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
 		c.StartWindowMS = 1000
 		c.UpgradeWaitMS = 1000
 		c.CooldownMS = 8000
 	})
 	// No MediaProfile: unknown bitrate, fallback reference only.
 	base := sc.started
+	advanceProgress(sc, srv, 10)
 	sc.evaluate(base)
 	t1 := base.Add(1200 * time.Millisecond)
+	advanceProgress(sc, srv, 11)
 	setEffective(sc, "A", 10, t1)
 	setOrdered(sess, 10, t1)
 	rep := advanceHeadWait(sess, sc, t1, 600*time.Millisecond, 1200*time.Millisecond)
@@ -153,6 +168,7 @@ func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
 		t.Fatalf("P2 joined before UpgradeWait: %+v", rep.Exits)
 	}
 	t2 := t1.Add(1100 * time.Millisecond)
+	advanceProgress(sc, srv, 12)
 	setEffective(sc, "A", 10, t2)
 	setOrdered(sess, 10, t2)
 	rep = advanceHeadWait(sess, sc, t2, 550*time.Millisecond, 1100*time.Millisecond)
@@ -161,6 +177,7 @@ func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
 	}
 	// Validation ends after 2s with zero improvement: P2 is rolled back.
 	t3 := t2.Add(2200 * time.Millisecond)
+	advanceProgress(sc, srv, 13)
 	setEffective(sc, "A", 10, t3)
 	setEffective(sc, "B", 0, t3)
 	setOrdered(sess, 10, t3)
@@ -174,6 +191,7 @@ func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
 	// During the no-benefit cooldown P3 must not be tried either.
 	for i := 1; i <= 6; i++ {
 		tt := t3.Add(time.Duration(i) * 1200 * time.Millisecond)
+		advanceProgress(sc, srv, float64(13+i))
 		setEffective(sc, "A", 10, tt)
 		setOrdered(sess, 10, tt)
 		rep = advanceHeadWait(sess, sc, tt, 600*time.Millisecond, 1200*time.Millisecond)
@@ -184,6 +202,7 @@ func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
 	// After cooldown expires, sustained HOL wait can retry P2 (still from the
 	// priority order, never skipping straight to P3).
 	t4 := t3.Add(9 * time.Second)
+	advanceProgress(sc, srv, 20)
 	setEffective(sc, "A", 10, t4)
 	setOrdered(sess, 10, t4)
 	rep = advanceHeadWait(sess, sc, t4, 600*time.Millisecond, 600*time.Millisecond)
@@ -200,12 +219,13 @@ func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
 }
 
 func TestAdaptiveUnknownReferenceGrowsGateWhenStillShort(t *testing.T) {
-	sc, _, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
+	sc, srv, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
 		c.FallbackBitrateMbps = 60
 		c.CooldownMS = 1000
 	})
 	setProfile(sc, &MediaProfile{}) // explicitly no bitrate/size/duration => adaptive-reference
 	base := sc.started
+	advanceProgress(sc, srv, 10)
 	// Simulate P1+P2 active after validation, both at 30 Mbps, reaching the
 	// 60 Mbps fallback, yet HOL waits continue: the next tier must receive a
 	// non-zero allowance instead of being capped at zero.
@@ -214,10 +234,12 @@ func TestAdaptiveUnknownReferenceGrowsGateWhenStillShort(t *testing.T) {
 	sc.evaluate(base.Add(2 * time.Second))
 	// Manually activate P2/P3 through normal shortage path first.
 	t0 := base.Add(3 * time.Second)
+	advanceProgress(sc, srv, 11)
 	setEffective(sc, "A", 30, t0)
 	setOrdered(sess, 30, t0)
 	advanceHeadWait(sess, sc, t0, 600*time.Millisecond, time.Second)
 	t1 := t0.Add(1100 * time.Millisecond)
+	advanceProgress(sc, srv, 12)
 	setEffective(sc, "A", 30, t1)
 	setOrdered(sess, 30, t1)
 	rep := advanceHeadWait(sess, sc, t1, 550*time.Millisecond, 1100*time.Millisecond)
@@ -227,6 +249,7 @@ func TestAdaptiveUnknownReferenceGrowsGateWhenStillShort(t *testing.T) {
 	// P2 delivers 30 Mbps and ordered rises to 60 (validation benefit), but
 	// HOL wait continues; P3 must wait a fresh UpgradeWait after validation.
 	t2 := t1.Add(2200 * time.Millisecond)
+	advanceProgress(sc, srv, 13)
 	setEffective(sc, "A", 30, t2)
 	setEffective(sc, "B", 30, t2)
 	setOrdered(sess, 60, t2)
@@ -235,6 +258,7 @@ func TestAdaptiveUnknownReferenceGrowsGateWhenStillShort(t *testing.T) {
 		t.Fatalf("C must wait a new shortage window after B validation: %+v", rep.Exits)
 	}
 	t3 := t2.Add(1100 * time.Millisecond)
+	advanceProgress(sc, srv, 14)
 	setEffective(sc, "A", 30, t3)
 	setEffective(sc, "B", 30, t3)
 	setOrdered(sess, 60, t3)

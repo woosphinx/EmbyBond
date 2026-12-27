@@ -377,4 +377,38 @@ http://<你的路由器局域网IP>:8098/__embybond/status
 - 未知码率（`bitrate_source=unknown` 且无 Range 总长）真实播放路径未在路由器实机单独复现；由单元/端到端自动化测试覆盖。
 - 未做 4 小时以上长时间播放与多会话同时播放实机长测；未在 amd64/armv7/mipsle 硬件实机运行。
 - 未实际执行路由器 v0.4.0 回滚脚本（快照哈希已验证）。
+
+## 十五、v0.5.1 时长补查与未知码率调度收敛验证（2026-12-27）
+
+### 15.1 根因与修复
+
+- 生产复现媒体为一次真实 Emby 外链条目（`Type=Episode`，`container=strm`）：`Content-Range` 总长 10,878,344,415 字节；播放器显示时长 2 小时 14 分 17 秒（8057 秒）；但 Emby 条目详情即使带 `Fields=RunTimeTicks,MediaSources` 仍返回 `RunTimeTicks=null`、`Size=0`、`Bitrate=null`。v0.5.0 因此落入 `bitrate_source=unknown`、`target=60 Mbps（adaptive-reference）`，并在真实播放中一度出现四条线路活跃、P4 验证中的情况。
+- v0.5.1 增加两层时长获取：先从客户端已代理请求中临时捕获的授权异步补查 `/Users/{uid}/Items/{itemId}?Fields=RunTimeTicks,MediaSources`（1.5 秒超时、1 MiB 上限、成功缓存 30 分钟、失败冷却 10 分钟、按 `clientIP|itemID|msid` 去重，授权只在内存按客户端 IP 缓存 30 分钟/最多 64 条，不记录日志、状态或磁盘）；API 仍无时长时，用已签名 URL 通过工作线路做小范围 Range 解析容器头，支持 MKV EBML `Info/Duration`（含 `TimestampScale`）与 MP4 `mvhd`（前 256 KiB，MP4 必要时再读尾部 256 KiB，总超时 2 秒，仅对 ≥16 MiB 媒体执行），`DurationSource=container-range`。
+- 拿到时长后：刷新目标、取消未知码率验证、回滚候选、清除排空/短缺/冷却；若目标为强制且最高优先级活动线路有效吞吐 ≥ 目标 95%，立即释放其余低优先级线路。
+- 未知码率升档要求 `holEvidence && ordered > 0.05 Mbps && progressAdvancing`；`progressAdvancing` 在 20 秒有效期内要求位置与更新时间同时前进。自适应评估改为 300ms 独立后台循环，客户端暂停/不读取导致媒体写阻塞时，报告仍持续更新并释放低优先级线路。
+
+### 15.2 实机验证（Redmi AX6S / MT7622 / ARM64 / 244,280 kB 内存，生产 4 路真实节点）
+
+使用真实代理入口、真实 Emby 账号登录、真实媒体流 `GET /Videos/{itemId}/stream?static=true&MediaSourceId={mediaSourceId}`（206，`Content-Range: bytes 0-10878344414/10878344415`，`video/x-matroska`）与真实播放进度上报完成。
+
+1. **冷启动时长补查（首次播放）**
+   - `media_diagnostics`: `duration_lookup_seen=1`、`duration_lookup_found=1`、`duration_container_seen=1`、`duration_container_found=1`、`duration_container_error=0`；
+   - `last_duration_lookup`: `kind=container-range`、`status=206`、`raw_bytes=262144`、`encoding=mkv`、`had_duration=true`；
+   - 会话：`bitrate_mbps=10.76`、`bitrate_source=http-range-duration`、`duration_seconds=8089`、`duration_source=container-range`、`target_mbps=16.14`、`target_source=bitrate-aware`、`target_mandatory=true`；原因“已补查媒体时长 8088 秒，实际媒体码率 10.76 Mbps，目标 16.14 Mbps”；P1 `working`，P2～P4 `standby`。
+2. **复播 48 秒（读取 → 暂停 → 恢复）**
+   - 客户端共读取 46,792,704 字节；媒体码率 10.76 Mbps、目标 16.14 Mbps 全程稳定。
+   - 播放阶段 P1 默认唯一工作线路；其中一次 P1 有效吞吐测到约 7 Mbps、`demand_state=demand`、`supply_state=shortage`、`target_met=false`、`upgrade_state=waiting` 时，P2 被短暂启用验证；随后 P1 有效吞吐恢复，P2 回到 `standby`。未再出现未知码率 60 Mbps 驱动的长期多路全开。
+   - 暂停读取 10 秒期间：`delivered_bytes` 停在 40,370,176 字节，客户端交付速率 0；采样在暂停后约 1 个周期内即显示 `demand_state=backpressure`、`supply_state=no_demand`、`target_met=true`，P2～P4 待命，无陈旧 shortage 报告。
+   - 恢复读取 12 秒：P1 单独恢复，P2～P4 待命；`/Sessions/Playing/Stopped` 后 `active_sessions` 归零。
+3. **服务与资源**
+   - 升级后生产版本 `embybond 0.5.1`，SHA-256 `8ea613bdbce17d34572a0344ed2bd756d196a9cb1c848e3325639607adb3cb16`；健康检查 `ok`。
+   - 两轮探测后空闲时：主进程 `VmRSS=31,360 kB`、管理进程 `VmRSS=9,804 kB`，系统可用内存约 43.9 MB；无 OOM。
+   - 升级前已创建 v0.5.0 回滚快照 `/root/embybond-rollback-v0.5.0/`（`embybond` SHA-256 `d24805bd2ecb6ca9c6f55263b88b5e41a00280b2e774acb6aca5ac93465435f1`、`etc-embybond.tar.gz`、`rollback.sh`）；未实际执行回滚。
+
+### 15.3 自动化与边界
+
+- `gofmt` 后 `go test ./... -count=1` 全部通过（`internal/admin`、`internal/config`、`internal/passwall`、`internal/proxy`），`go vet ./...` 无输出；`TestAdaptiveEndToEndSmartGapFill` 连续 3 轮通过。
+- 自动化覆盖：条目详情补查成功/去重/401 冷却/超时上限、无进度不升档、晚到时长收敛并释放低优先级线路、MKV/MP4 头尾解析及无 scale 合理时长、容器探测 16 MiB 门槛。
+- 未执行项：未在电视端人工逐项暂停/恢复/拖动；未做 4 小时以上长稳与多会话并发长测；容器时长兜底仅覆盖 MKV 与 MP4，其他容器继续依赖 API 时长、消耗学习与非强制参考调度。
+
 > 本文所有数据均为特定测试环境下的实测结果，网络状况、服务器负载和客户端行为都会影响最终体验，不构成长期速度保证或服务等级承诺。

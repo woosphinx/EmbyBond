@@ -313,6 +313,12 @@ type originState struct {
 	playbackInfoGzip []byte
 	itemDetailGzip   []byte
 	playbackInfoReqs int
+	// Optional response for the targeted late-duration lookup.
+	durationLookupJSON   []byte
+	durationLookupStatus int // 0/200 = OK; other = HTTP error
+	durationLookupDelay  time.Duration
+	durationLookupReqs   int
+	durationLookupAuth   string
 }
 
 func (os *originState) setMediaURL(u string) {
@@ -351,6 +357,31 @@ func (os *originState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Encoding", "gzip")
 		_, _ = w.Write(body)
+	case r.URL.Path == "/Users/u1/Items/item1" && r.Method == http.MethodGet && r.URL.Query().Get("Fields") != "":
+		os.mu.Lock()
+		body := append([]byte(nil), os.durationLookupJSON...)
+		status := os.durationLookupStatus
+		delay := os.durationLookupDelay
+		os.durationLookupReqs++
+		os.durationLookupAuth = r.Header.Get("X-Emby-Token")
+		os.mu.Unlock()
+		if delay > 0 {
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if status != 0 && status != http.StatusOK {
+			http.Error(w, "lookup failed", status)
+			return
+		}
+		if len(body) == 0 {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(body)
 	case r.URL.Path == "/Users/u1/Items/item1" && r.Method == http.MethodGet:
 		os.mu.Lock()
 		body := append([]byte(nil), os.itemDetailGzip...)
@@ -362,6 +393,8 @@ func (os *originState) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Encoding", "gzip")
 		_, _ = w.Write(body)
+	case strings.HasPrefix(r.URL.Path, "/Users/u1/Sessions/Playing"):
+		w.WriteHeader(http.StatusNoContent)
 	case r.URL.Path == "/Videos/item1/stream":
 		os.mu.Lock()
 		os.streamCalls++

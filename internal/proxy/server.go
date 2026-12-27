@@ -38,6 +38,9 @@ type reqInfo struct {
 	itemID         string
 	mediaSourceReq string
 	playSessionReq string
+	userID         string
+	authToken      string
+	authHeader     string
 }
 
 type mediaMeta struct {
@@ -127,12 +130,20 @@ type Server struct {
 	bufWake  chan struct{}
 	sessSem  chan struct{}
 
-	profiles  *mediaProfileStore
-	diagMu    sync.Mutex
-	diag      mediaDiagState
-	traffic   *trafficStore
-	statsStop chan struct{}
-	closeOnce sync.Once
+	profiles *mediaProfileStore
+	diagMu   sync.Mutex
+	diag     mediaDiagState
+	// authMu protects a short-lived in-memory Emby client credential cache used
+	// only for the targeted duration lookup. Tokens are never logged, persisted
+	// or exposed in status responses.
+	authMu    sync.Mutex
+	authCache map[string]embyClientAuth
+	// durMu deduplicates duration lookups and enforces success/failure cooldowns.
+	durMu      sync.Mutex
+	durLookups map[string]durationLookupEntry
+	traffic    *trafficStore
+	statsStop  chan struct{}
+	closeOnce  sync.Once
 }
 
 // BufferStats is exposed in the status response so operators can see how much
@@ -150,17 +161,19 @@ func NewServer(cfg *config.Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		cfg:       cfg,
-		started:   time.Now(),
-		mappings:  map[string]*mapping{},
-		active:    map[string]*sessionRun{},
-		events:    newEventRing(200, true),
-		bufLimit:  cfg.GlobalBufferBytes(),
-		bufWake:   make(chan struct{}),
-		sessSem:   make(chan struct{}, cfg.MaxActiveSessions),
-		profiles:  newMediaProfileStore(),
-		traffic:   newTrafficStore(cfg.StatsFile),
-		statsStop: make(chan struct{}),
+		cfg:        cfg,
+		started:    time.Now(),
+		mappings:   map[string]*mapping{},
+		active:     map[string]*sessionRun{},
+		events:     newEventRing(200, true),
+		bufLimit:   cfg.GlobalBufferBytes(),
+		bufWake:    make(chan struct{}),
+		sessSem:    make(chan struct{}, cfg.MaxActiveSessions),
+		profiles:   newMediaProfileStore(),
+		authCache:  map[string]embyClientAuth{},
+		durLookups: map[string]durationLookupEntry{},
+		traffic:    newTrafficStore(cfg.StatsFile),
+		statsStop:  make(chan struct{}),
 	}
 	chunkSize := cfg.ChunkSize()
 	s.bufPool.New = func() any {
@@ -254,7 +267,9 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 			path:      out.URL.Path,
 			rangeReq:  out.Header.Get("Range"),
 			itemID:    itemIDFromPath(out.URL.Path),
+			userID:    userIDFromPathOrQuery(out.URL.Path, out.URL.Query()),
 		}
+		info.authToken, info.authHeader = extractEmbyAuth(out.Header, out.URL.Query())
 		lp := strings.ToLower(out.URL.Path)
 		// Learn media bitrate metadata and pause/stop state only from API
 		// requests already passing through us. Small JSON bodies are restored
@@ -272,10 +287,14 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 						var pr struct {
 							MediaSourceID string `json:"MediaSourceId"`
 							PlaySessionID string `json:"PlaySessionId"`
+							UserID        string `json:"UserId"`
 						}
 						if json.Unmarshal(raw, &pr) == nil {
 							info.mediaSourceReq = pr.MediaSourceID
 							info.playSessionReq = pr.PlaySessionID
+							if info.userID == "" {
+								info.userID = strings.TrimSpace(pr.UserID)
+							}
 						}
 					}
 				}
@@ -299,6 +318,7 @@ func (s *Server) buildAPIProxy() *httputil.ReverseProxy {
 		}
 		origDirector(out)
 		out.Host = target.Host
+		s.rememberEmbyAuth(info.clientIP, info.userID, info.authToken, info.authHeader)
 		// Management credentials share the LAN IP with the Emby proxy port;
 		// cookies are not port-scoped, so they must never reach upstream Emby.
 		stripAdminCredentials(out.Header)

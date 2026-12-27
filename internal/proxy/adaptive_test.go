@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -648,7 +649,47 @@ func TestAdaptiveEndToEndSmartGapFill(t *testing.T) {
 	// Throttle P1 to ~80 KiB/s so it carries real chunks but cannot meet target.
 	env.socksA.throttleBPS.Store(80 * 1024)
 	client := &http.Client{Timeout: 20 * time.Second}
-	_, mediaPath := env.loginAndGetMapping(t, client)
+	token, mediaPath := env.loginAndGetMapping(t, client)
+	// Real playback reports a forward-moving position while media downloads.
+	// Unknown-bitrate upgrades require that demand evidence.
+	progressStop := make(chan struct{})
+	progressDone := make(chan struct{})
+	go func() {
+		defer close(progressDone)
+		tk := time.NewTicker(250 * time.Millisecond)
+		defer tk.Stop()
+		pos := int64(1000)
+		post := func() {
+			body := fmt.Sprintf(`{"ItemId":"item1","MediaSourceId":"ms1","PositionTicks":%d,"PlaybackRate":1}`, pos*10000000)
+			req, _ := http.NewRequest("POST", env.httpSrv.URL+"/Users/u1/Sessions/Playing", strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Emby-Token", token)
+			if resp, err := client.Do(req); err == nil {
+				_, _ = io.Copy(io.Discard, resp.Body)
+				resp.Body.Close()
+			}
+			pos++
+		}
+		post()
+		for {
+			select {
+			case <-progressStop:
+				return
+			case <-tk.C:
+				post()
+			}
+		}
+	}()
+	stopProgress := func() {
+		select {
+		case <-progressDone:
+			return
+		default:
+			close(progressStop)
+		}
+		<-progressDone
+	}
+	defer stopProgress()
 	const want = 1 << 20
 	req, _ := http.NewRequest("GET", env.httpSrv.URL+mediaPath, nil)
 	req.Header.Set("Range", "bytes=0-1048575")
@@ -664,6 +705,7 @@ func TestAdaptiveEndToEndSmartGapFill(t *testing.T) {
 	if !bytes.Equal(body, env.data[:want]) {
 		t.Fatal("aggregated body mismatch")
 	}
+	stopProgress()
 	// Wait for the completed session to be recorded.
 	deadline := time.Now().Add(3 * time.Second)
 	var last SessionSummary

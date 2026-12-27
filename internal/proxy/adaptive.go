@@ -50,6 +50,9 @@ type AdaptiveReport struct {
 	ItemID                 string  `json:"item_id,omitempty"`
 	PlaybackRate           float64 `json:"playback_rate,omitempty"`
 	RangeTotalBytes        int64   `json:"range_total_bytes,omitempty"`
+	DurationSeconds        int64   `json:"duration_seconds,omitempty"`
+	DurationSource         string  `json:"duration_source,omitempty"`
+	ProgressAdvancing      bool    `json:"progress_advancing,omitempty"`
 	// EffectiveMbps is the sum of measured per-exit upstream throughput samples.
 	EffectiveMbps float64 `json:"effective_mbps"`
 	// DeliveredMbps is ordered delivery to the client over the recent 3s window.
@@ -215,6 +218,11 @@ type adaptiveScheduler struct {
 	learning      learningEstimate
 	progressState string
 	lastPaused    bool
+	// Playback-progress advancement evidence for unknown-bitrate upgrades.
+	progressAdvancing bool
+	lastProgTicks     int64
+	lastProgAt        time.Time
+	lastProgAdvanceAt time.Time
 
 	shortageSince  time.Time
 	stableSince    time.Time
@@ -226,6 +234,7 @@ type adaptiveScheduler struct {
 	lastReason     string
 	report         AdaptiveReport
 	closed         bool
+	stopCh         chan struct{}
 
 	validation      validationState
 	drain           drainState
@@ -242,6 +251,7 @@ func newScheduler(s *Server, sess *sessionRun, m *mapping, active []*Exit, hint 
 		s: s, mode: mode, cfg: s.cfg, sess: sess, m: m,
 		clientIP: clientIP, psid: hint.PlaySessionID, msid: hint.MediaSourceID,
 		notify: make(chan struct{}), started: time.Now(),
+		stopCh: make(chan struct{}),
 	}
 	sc.estimator = newConsumptionEstimator(sess, sc.started)
 	if hint.PlaySessionID == "" && hint.Profile != nil {
@@ -294,6 +304,28 @@ func newScheduler(s *Server, sess *sessionRun, m *mapping, active []*Exit, hint 
 	sc.updateReportLocked(sc.started, "startup", 0, 0, 0, 0, "observing", "observing", false)
 	sc.emit("schedule-start", sc.lastReason)
 	return sc
+}
+
+// startBackground decouples the 300ms scheduling evaluation from the media
+// writer loop. A downstream ResponseWriter.Write can block on a slow/paused
+// player for a long time; the scheduler must still observe that backpressure
+// and refresh the status report instead of freezing at its last demand state.
+func (sc *adaptiveScheduler) startBackground() {
+	if sc == nil || sc.stopCh == nil {
+		return
+	}
+	go func() {
+		t := time.NewTicker(300 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-sc.stopCh:
+				return
+			case now := <-t.C:
+				sc.evaluate(now)
+			}
+		}
+	}()
 }
 
 func (sc *adaptiveScheduler) emit(kind, msg string) {
@@ -639,6 +671,7 @@ func (sc *adaptiveScheduler) refreshTargetLocked(now time.Time) {
 	default:
 		sc.progressState = "missing"
 	}
+	sc.trackProgressLocked(now, progress, hasProg, paused)
 	base := sc.s.resolveTargetWithTotal(sc.clientIP, sc.m.hint, sc.rangeTotal, rate)
 	if sc.mode == "smart" && base.TargetSource == "adaptive-reference" {
 		est := sc.estimator.observe(now, progress, hasProg, paused)
@@ -664,8 +697,34 @@ func (sc *adaptiveScheduler) refreshTargetLocked(now time.Time) {
 	sc.target = base
 }
 
-// evaluate runs every ~300 ms from the aggregate loop. It never blocks on I/O
-// and never starts goroutines.
+// trackProgressLocked records whether the client's media position is actually
+// moving forward. A stale/unchanged position or pause is not playback demand.
+func (sc *adaptiveScheduler) trackProgressLocked(now time.Time, p playbackState, hasProg, paused bool) {
+	if !hasProg || paused {
+		sc.progressAdvancing = false
+		return
+	}
+	if p.HasPosition {
+		if sc.lastProgAt.IsZero() || p.UpdatedAt.After(sc.lastProgAt) || p.PositionTicks != sc.lastProgTicks {
+			if !sc.lastProgAt.IsZero() && p.PositionTicks > sc.lastProgTicks {
+				adv := p.UpdatedAt
+				if adv.IsZero() {
+					adv = now
+				}
+				sc.lastProgAdvanceAt = adv
+			}
+			sc.lastProgTicks = p.PositionTicks
+			if p.UpdatedAt.After(sc.lastProgAt) {
+				sc.lastProgAt = p.UpdatedAt
+			}
+		}
+	}
+	const progressAdvanceTTL = 20 * time.Second
+	sc.progressAdvancing = !sc.lastProgAdvanceAt.IsZero() && now.Sub(sc.lastProgAdvanceAt) <= progressAdvanceTTL
+}
+
+// evaluate runs every ~300ms from the background scheduler loop. It never
+// blocks on I/O and never starts goroutines.
 func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	sc.mu.Lock()
 	if sc.closed {
@@ -884,7 +943,11 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	case learned:
 		shortage = holEvidence && ordered < target.TargetMbps*0.95
 	default:
-		shortage = holEvidence
+		// Unknown bitrate: the 60 Mbps fallback is only a reference. Upgrade is
+		// justified only by simultaneous evidence of actual playback: media
+		// progress is moving, recent ordered delivery is non-zero, and the
+		// head-of-line chunk is still waiting.
+		shortage = holEvidence && ordered > 0.05 && sc.progressAdvancing
 	}
 	shortage = shortage && !clientLimited && !sc.lastPaused && !localLimited
 
@@ -1240,7 +1303,9 @@ func (sc *adaptiveScheduler) updateReportLocked(now time.Time, demand string, or
 		BitrateConfidence: round3(sc.target.BitrateConfidence),
 		MediaSourceKind:   sc.target.SourceKind, MediaSourceID: sc.msid, ItemID: sc.targetItem(),
 		PlaybackRate: sc.target.PlaybackRate, RangeTotalBytes: sc.target.RangeTotalBytes,
-		DemandState: demand, Backpressure: demand == "backpressure",
+		DurationSeconds: sc.target.DurationSeconds, DurationSource: sc.target.DurationSource,
+		ProgressAdvancing: sc.progressAdvancing,
+		DemandState:       demand, Backpressure: demand == "backpressure",
 		LocalResourceLimited: demand == "local_resource",
 		SupplyState:          supply, TargetStatus: targetStatus, ProgressState: sc.progressState,
 		DeliveredMbps: round1(ordered), DeliveredWindowSec: 3,
@@ -1375,6 +1440,9 @@ func (sc *adaptiveScheduler) stop() {
 	sc.mu.Lock()
 	if !sc.closed {
 		sc.closed = true
+		if sc.stopCh != nil {
+			close(sc.stopCh)
+		}
 		sc.wakeLocked()
 	}
 	rep := sc.report
@@ -1426,6 +1494,10 @@ func (s *Server) resolveTargetWithTotal(clientIP string, hint MediaHint, rangeTo
 			info.SourceKind = "strm"
 		} else {
 			info.SourceKind = "file"
+		}
+		if p.RunTimeTicks > 0 {
+			info.DurationSeconds = int64(float64(p.RunTimeTicks)/1e7 + 0.5)
+			info.DurationSource = p.DurationSource
 		}
 		// Priority follows the product spec:
 		// 1) API total media bitrate

@@ -4,7 +4,7 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 
 你只需要在原来的 Emby 客户端里，把服务器地址改成一个局域网地址，然后继续使用原来的账号和密码即可。
 
-> 当前版本：v0.5.0，运行在 **OpenWrt 路由器**上。v0.2.0 完成 ARM64 双线路聚合实机验证；v0.3.x 完成安全、内存、并发、VMess 与 LuCI 入口整改；v0.4.0 实现 1～4 条线路自适应优先级聚合；**v0.5.0 是 Demand-Aware Bonding（需求感知）版本**：修复 gzip 压缩的 Emby PlaybackInfo/单片详情无法解析导致的码率识别失败，新增 HTTP Range 完整长度+时长码率估算、播放消耗自学习、未知码率非强制参考调度、新增线路收益验证与无收益回退、低优先级主动退线观察、速率口径区分及媒体识别诊断。另提供 x86_64、ARMv7、MIPSel 构建。
+> 当前版本：v0.5.1，运行在 **OpenWrt 路由器**上。v0.2.0 完成 ARM64 双线路聚合实机验证；v0.3.x 完成安全、内存、并发、VMess 与 LuCI 入口整改；v0.4.0 实现 1～4 条线路自适应优先级聚合；v0.5.0 引入 Demand-Aware Bonding（需求感知）；**v0.5.1 修复 STRM/外链媒体 API 缺时长导致的码率未知问题**：新增 Emby 条目时长补查与 MKV/MP4 容器头时长兜底、拿到时长后立即收敛线路、未知码率必须进度真实前进才允许升档，并把自适应状态评估改为独立后台循环，暂停/反压时报告不再陈旧。另提供 x86_64、ARMv7、MIPSel 构建。
 > 在 v0.2.0 家庭网络实测中，两条线路合并后的单视频流速度约为单条较快线路的 **1.7–2.2 倍**；实际效果取决于你的宽带、上游 Emby 服务器和线路质量，不承诺固定倍数。v0.3.x 不把“能正常播放”当作聚合成功，必须同时看到两条线路交付数据且存在并行重叠；v0.4.0 起智能模式以实际码率/消耗、动态目标、有序交付、各优先级线路状态与交付字节作为判据，不以“能播放”代替聚合验证。
 
 ## 它能做什么
@@ -12,8 +12,8 @@ EmbyBond 是一款运行在家庭路由器上的 Emby 播放加速工具。它�
 - **原生客户端直接用**：手机、电脑、平板、电视上的 Emby 客户端不需要改动，照常登录、浏览媒体库和播放。
 - **1～4 条线路通用节点池**：在管理面板添加、移除、启用/停用或上下调整线路顺序；顺序即优先级，P1 最高，P4 最低。
 - **按需逐级启用与缺口补充**：P1 满足目标时 P2～P4 待命；只有存在真实下载需求且 P1 有效供给持续不足时，才按 P1→P4 顺序启用下一路，低优先级线路的令牌配额只等于高优先级线路剩余的带宽缺口，不会因为更快而抢占高优先级线路任务。
-- **多层级媒体码率识别**：按优先级使用 Emby API 有效总码率 → API 文件大小/时长 → HTTP `Content-Range` 完整长度 + Emby `RunTimeTicks` → 媒体轨道元数据 → 实际播放消耗自学习 → 未知码率自适应调度。支持 gzip/deflate 解码，不再因压缩的 PlaybackInfo/单片详情解析失败而直接落入固定兜底值；STRM 指针文件大小不会当作真实媒体大小。
-- **未知码率不再固定追 60/80 Mbps**：`fallback_bitrate_mbps` 在智能模式中仅作为非强制初始参考，系统以真实有序交付、持续供给缺口、播放风险及收益验证决定是否补线；固定目标模式仍保留原有强制目标语义。
+- **多层级媒体码率识别**：按优先级使用 Emby API 有效总码率 → API 文件大小/时长 → HTTP `Content-Range` 完整长度 + 时长（Emby `RunTimeTicks`；缺失时异步补查条目详情，仍缺失则通过小范围 Range 解析 MKV/MP4 容器时长，`duration_source=playback-info/item-detail/metadata-lookup/container-range`）→ 媒体轨道元数据 → 实际播放消耗自学习 → 未知码率自适应调度。支持 gzip/deflate 解码，不再因压缩的 PlaybackInfo/单片详情解析失败而直接落入固定兜底值；STRM 指针文件大小不会当作真实媒体大小。
+- **未知码率不再固定追 60/80 Mbps**：`fallback_bitrate_mbps` 在智能模式中仅作为非强制初始参考；未知码率下除持续供给缺口外，还要求播放进度真实前进才允许升档，暂停/反压/无进度不会升档。拿到时长后立即重算目标并收敛多余线路；固定目标模式仍保留原有强制目标语义。
 - **需求自学习与闭环调度**：只使用连续播放、进度可信、缓存量相近、排除暂停/拖动/倍速变化/起播预读/重复下载的有效样本，按 75～270 秒滑动窗口输出低/中/高置信度的估算值；未知码率下新增线路需通过验证窗口，无收益会回退并冷却，稳定后逐步排空并退出低优先级线路，高优先级恢复可及时接管。
 - **恢复观察与故障切换**：高优先级线路恢复后需持续满足目标并通过观察窗口，低优先级线路才按 P4→P3→P2 顺序退出；线路失败/超时会进入冷却并立即启用下一健康线路补位。
 - **区分无需求与带宽不足**：客户端反压（写阻塞）、播放暂停、路由器本地缓冲压力都不会被误判为网络不足而盲目新增线路；管理界面分别展示“客户端有序交付（近 3 秒）”“累计平均交付（含起停/反压）”“上游线路合计速率（不等于实际交付）”，没有可靠样本时显示未知/待评估，不伪造精确值。
@@ -391,12 +391,12 @@ embybond --reset-admin-password [--admin-auth-file 路径]
 “能正常播放”不等于“带宽叠加成功”。播放时在管理面板查看最近会话（或 SSH 到路由器本机查看 `/__embybond/status`）：
 
 - `legacy` 模式：`mode` 为 `aggregate`，必须同时满足 `dual_exit_delivered=true`（两条线路均有有效交付字节），且 `parallel_delivered=true`、`overlap_ms > 0`、`overlap_ratio > 0` 表示确实并行重叠；
-- `smart` / `fixed` 模式：查看 `latest_session.adaptive` / `active_sessions[].adaptive`（管理面板“当前/最近播放会话”）：`target_mbps` 与 `target_source` 是否合理、`bitrate_mbps` 与 `bitrate_source`（`emby-api` / `file-size-duration` / `http-range-duration` / `media-metadata` / `observed-consumption` / `unknown`）与可信度、`target_mandatory`、`demand_state`（startup/demand/backpressure/paused/local_resource）、`supply_state`、`progress_state`、`target_met`、`upgrade_state`、`validation_exit`、`effective_mbps`/`delivered_mbps`，以及各线路 `state`（working/standby/validating/cooldown/draining）、`gate_mbps`、`effective_mbps` 和 `exit_delivered_bytes`；
+- `smart` / `fixed` 模式：查看 `latest_session.adaptive` / `active_sessions[].adaptive`（管理面板“当前/最近播放会话”）：`target_mbps` 与 `target_source` 是否合理、`bitrate_mbps` 与 `bitrate_source`（`emby-api` / `file-size-duration` / `http-range-duration` / `media-metadata` / `observed-consumption` / `unknown`）、`duration_seconds` 与 `duration_source`（`playback-info` / `item-detail` / `metadata-lookup` / `container-range`）与可信度、`target_mandatory`、`demand_state`（startup/demand/backpressure/paused/local_resource）、`supply_state`、`progress_state`、`progress_advancing`、`target_met`、`upgrade_state`、`validation_exit`、`effective_mbps`/`delivered_mbps`，以及各线路 `state`（working/standby/validating/cooldown/draining）、`gate_mbps`、`effective_mbps` 和 `exit_delivered_bytes`；
 - 智能模式验收规则：P1 单独满足目标时 P2～P4 应为 `standby` 且无媒体交付；P1 不足时按缺口逐级启用，低优先级线路的 `gate_mbps` 约等于目标减去所有更高优先级线路有效速率（`0`/不限表示当前最高优先级活跃线路）；高优先级恢复并持续满足目标达到 `recovery_observe_ms` 后低优先级线路按 P4→P3→P2 自动退出进入冷却；
-- v0.5.0 未知码率规则：`bitrate_source=unknown` 时 `target_source=adaptive-reference` 且 `target_mandatory=false`，不因固定兜底目标未达成而升级。只有 `demand_state=demand` 且持续供给不足达到等待窗口，才逐级补线；新线路先进入 `validating`，按验证窗口确认有序交付是否改善，无收益会标记 `validate-fail` 并回退/冷却，避免继续无效扩展；稳定后用排空探测降低低优先级配额，确认高优先级可独立满足则退出；
+- v0.5.0/v0.5.1 未知码率规则：`bitrate_source=unknown` 时 `target_source=adaptive-reference` 且 `target_mandatory=false`，不因固定兜底目标未达成而升级；只有 `demand_state=demand`、持续供给不足达到等待窗口且 `progress_advancing=true`（20 秒内播放位置和更新时间都在前进），才逐级补线。新线路先进入 `validating`，按验证窗口确认有序交付是否改善，无收益会标记 `validate-fail` 并回退/冷却；稳定后用排空探测降低低优先级配额，确认高优先级可独立满足则退出。拿回真实时长后目标变为强制 `bitrate-aware`，若最高优先级活跃线路有效吞吐已达到目标 95%，立即释放其余线路；自适应评估由 300ms 独立后台循环驱动，客户端暂停/不读取时 `demand_state` 仍会及时更新为 `backpressure/no_demand`；
 - 速率口径：面板“客户端有序交付（近 3 秒）”是近 3 秒真正写给客户端的有序媒体字节速率，用于判断播放获得的有效吞吐；“累计平均交付”含起播/暂停/反压/等待，仅作参考；“上游线路合计速率”是各线路上游实测分块吞吐之和，不等于客户端实际交付，也不自动代表带宽叠加成功；
 - 客户端反压/暂停/本地缓冲受限时 `demand_state` 应为 `backpressure`/`paused`/`local_resource`，此时不应新增线路；无可靠样本时显示未知/待评估，不显示假精确值；
-- 媒体码率识别诊断：`media_diagnostics` 显示 PlaybackInfo/单片详情请求数、成功、gzip 解压、解析源数与错误数，以及缓存中的媒体资料和播放进度状态数量；如 `playback_info_gzip` 有计数但 `playback_info_parsed` 为 0，可据此排查客户端 API 响应格式变化；该接口不记录认证信息或完整媒体 URL；
+- 媒体码率识别诊断：`media_diagnostics` 显示 PlaybackInfo/单片详情请求数、成功、gzip 解压、解析源数与错误数，以及时长补查/容器探测的次数、最近结果（`kind=item-api/container-range`）与缓存中的媒体资料和播放进度状态数量；如 `playback_info_gzip` 有计数但 `playback_info_parsed` 为 0，可据此排查客户端 API 响应格式变化；该接口不记录认证信息或完整媒体 URL；
 - 上游实际读取、冗余/重试/探测流量与交付给客户端的有效媒体流量分开统计；错误响应（403/404/429/5xx 等）不计为有效播放；
 - 流量统计按稳定 NodeID 计算本次运行/今日/本月/累计，面板可针对全部节点或单节点、按周期独立重置；
 - 面板在缺少可比基线时不显示“加速倍数”，只显示本会话实际有效吞吐与各线路有效速率/贡献。
@@ -419,11 +419,11 @@ sh /tmp/embybond/embybond-openwrt-arm64/uninstall.sh
 /etc/init.d/embybond-admin stop
 ```
 
-停止后把客户端里的服务器地址改回原来的 Emby 地址即可恢复。卸载脚本不会修改 PassWall 的节点配置和原有网络设置。升级时如果保留 `/etc/embybond/config.json`，原有配置会继续使用（旧配置缺少 `mode` 时自动按 `legacy` 兼容）；旧版本程序会备份到 `/tmp/embybond.bin.bak`（内存盘，不占 overlay 空间）。升级前建议把上一稳定版本程序与 `/etc/embybond` 手工保存到 `/root/embybond-rollback-<版本>/`（例如本机从 v0.4.0 升级到 v0.5.0 前的快照为 `/root/embybond-rollback-v0.4.0/`，其中 `rollback.sh` 可一键恢复旧程序、保留当前配置并打印版本与健康检查）；确认新版正常并观察稳定后再清理更早的旧基线。
+停止后把客户端里的服务器地址改回原来的 Emby 地址即可恢复。卸载脚本不会修改 PassWall 的节点配置和原有网络设置。升级时如果保留 `/etc/embybond/config.json`，原有配置会继续使用（旧配置缺少 `mode` 时自动按 `legacy` 兼容）；旧版本程序会备份到 `/tmp/embybond.bin.bak`（内存盘，不占 overlay 空间）。升级前建议把上一稳定版本程序与 `/etc/embybond` 手工保存到 `/root/embybond-rollback-<版本>/`（例如本机从 v0.5.0 升级到 v0.5.1 前的快照为 `/root/embybond-rollback-v0.5.0/`，其中 `rollback.sh` 可一键恢复旧程序、保留当前配置并打印版本与健康检查）；确认新版正常并观察稳定后再清理更早的旧基线。
 
 ## 性能与资源建议
 
-- **内存要求**：建议整机内存 256 MB 及以上。在 244 MB 实机上，v0.2.0 单路播放时 EmbyBond 常驻内存约 23–33 MB；v0.5.0 在 Redmi AX6S 上刚启动约 7 MB，18 秒真实播放会话结束后主进程 RSS 约 24.5 MB、管理进程约 7.3 MB，剩余可用内存约 50 MB（测试期间另有临时验证进程时仍剩余约 38–45 MB）；64–128 MB 的路由器不建议运行。
+- **内存要求**：建议整机内存 256 MB 及以上。在 244 MB 实机上，v0.2.0 单路播放时 EmbyBond 常驻内存约 23–33 MB；v0.5.0 在 Redmi AX6S 上刚启动约 7 MB，18 秒真实播放会话结束后主进程 RSS 约 24.5 MB、管理进程约 7.3 MB；v0.5.1 首次真实播放加 48 秒探测（含暂停/恢复）后主进程 RSS 约 31.4 MB、管理进程约 9.8 MB，系统可用内存约 43.9 MB；64–128 MB 的路由器不建议运行。
 - **低内存路由器（256 MB）建议参数**：`chunk_size_kb=512`、`window_mb=8`、`exit_concurrency=4`（或 2）、`global_buffer_mb=12`、`max_active_sessions=2`、`hedge_delay_ms=2000`。以上为首轮验证建议值，不是最终最优参数；`global_buffer_mb` 只是媒体缓冲区预算，不包含 Go 运行时、线路进程与连接开销，不能当作整个进程 RSS 上限。`entity_validation` 建议：媒体源提供强 ETag 时用默认 `strict`；自建 Emby/对象存储确认不返回 ETag 时，在管理面板“无 ETag 媒体源的实体校验（高级）”选择 `sampled`（或配置 `"entity_validation": "sampled"`），否则会按安全策略只走单线路。
 - **全局内存控制**：v0.3.x 不再按整部视频总块数预建 Channel；聚合只使用固定大小的滑动窗口与有界全局缓冲池，播放器断开、拖动、错误、对冲取消都会归还预算。实际并发槽位数和 Worker 数还会被 `global_buffer_mb / chunk_size_kb` 进一步封顶，避免“预算只能放 2 块但窗口有 8 个槽”时慢首块与后续块互相等待造成死锁。缓冲区峰值、上限与当前使用量可在管理面板或状态中查看（`buffer.limit_bytes/used_bytes/peak_bytes`）。
 - **并发限制**：超过 `max_active_sessions` 的聚合请求会自动回退为单线路透传，避免路由器内存被多个 4K 原盘会话同时耗尽。

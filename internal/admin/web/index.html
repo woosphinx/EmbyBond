@@ -339,7 +339,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
       <div class="card">
         <h2><span class="num">⌕</span> 媒体码率识别诊断</h2>
         <div id="mediaDiagBox"><span class="hint">暂无媒体 API 捕获记录。</span></div>
-        <p class="hint" style="margin-top:8px">PlaybackInfo 与单片详情响应即使经过 gzip 压缩也会被解码用于识别；此处只保留计数和最近一次捕获概况，不记录账号、令牌或媒体 URL。</p>
+        <p class="hint" style="margin-top:8px">PlaybackInfo 与单片详情响应即使经过 gzip 压缩也会被解码用于识别；如果播放中的媒体仍缺时长，系统会只用内存中的客户端授权向 Emby 补查一次单片详情（1.5 秒超时、响应上限 1 MiB、成功缓存 30 分钟、失败冷却 10 分钟）；若 API 仍不返回时长（例如 STRM 媒体源），再用已签名的媒体地址通过一条工作线路读取前 256 KiB 容器头（必要时再读尾部 256 KiB）解析 MKV/MP4 时长。拿到时长后立即按“总长度 ÷ 时长”计算真实平均码率并收敛线路。此处只保留计数和最近一次捕获概况，不记录账号、令牌或媒体 URL。</p>
       </div>
 
       <div class="card">
@@ -433,6 +433,14 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
   }
   function targetSourceLabel(s){
     return ({'bitrate-aware':'码率感知目标', 'adaptive-reference':'未知码率初始参考（非强制）', 'adaptive-learned':'已学习消耗目标', 'fixed':'固定目标', 'legacy':'传统模式'})[s] || s || '—';
+  }
+  function durationSourceLabel(s){
+    return ({'playback-info':'PlaybackInfo', 'item-detail':'Emby 单片详情', 'metadata-lookup':'播放中 API 补查', 'container-range':'媒体容器 Range 探测'})[s] || s || '—';
+  }
+  function fmtDuration(sec){
+    sec = Math.max(0, Math.round(sec || 0));
+    const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+    return (h ? h + ' 小时 ' : '') + (h || m ? m + ' 分 ' : '') + s + ' 秒';
   }
   function confidenceLabel(level){
     return ({low:'低可信', medium:'中可信', high:'高可信'})[level] || level || '—';
@@ -530,8 +538,9 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
         <tr><th>供给判定</th><td>${esc(supplyLabel(ad.supply_state))}</td><th>达成 / 需求判定</th><td>${ad.target_met ? '<span class="ok">已达成</span>' : (mandatory ? '<span class="warn">未达成</span>' : '<span class="hint">非强制参考</span>')} · ${esc(demandLabel(ad.demand_state))}</td></tr>
         <tr><th>活动线路</th><td>${activeLines} / ${(ad.exits || []).length || '—'}</td><th>调度状态</th><td>${esc(upgradeLabel(ad.upgrade_state))}${ad.validation_exit ? ' · 验证线路 ' + esc(ad.validation_exit) : ''}</td></tr>
         <tr><th>等队占比（队头等待）</th><td>${pct(ad.head_wait_ratio)}</td><th>反压占比 / 缓冲</th><td>${pct(ad.backpressure_ratio)} · ${fmtBytes(ad.buffered_bytes || 0)}</td></tr>
-        <tr><th>播放进度状态</th><td>${esc(ad.progress_state || '—')}</td><th>学习样本</th><td>${ad.learning_samples || 0} 个 · ${ad.learning_window_sec ? ad.learning_window_sec.toFixed(0) + ' 秒窗口' : '—'} ${ad.learning_note ? '<span class="hint">' + esc(ad.learning_note) + '</span>' : ''}</td></tr>
-        ${ad.range_total_bytes ? `<tr><th>媒体总长度</th><td>${fmtBytes(ad.range_total_bytes)}</td><th>本地资源受限</th><td>${ad.local_resource_limited ? '<span class="warn">是</span>' : '否'}</td></tr>` : `<tr><th>本地资源受限</th><td>${ad.local_resource_limited ? '<span class="warn">是</span>' : '否'}</td><th>模式</th><td>${esc(modeLabel(ad.mode))}</td></tr>`}
+        <tr><th>播放进度状态</th><td>${esc(ad.progress_state || '—')}${ad.progress_advancing ? ' · <span class="ok">推进中</span>' : ' · 未确认推进'}</td><th>学习样本</th><td>${ad.learning_samples || 0} 个 · ${ad.learning_window_sec ? ad.learning_window_sec.toFixed(0) + ' 秒窗口' : '—'} ${ad.learning_note ? '<span class="hint">' + esc(ad.learning_note) + '</span>' : ''}</td></tr>
+        <tr><th>媒体时长 / 来源</th><td>${ad.duration_seconds ? esc(fmtDuration(ad.duration_seconds)) + ' <span class="hint">来源：' + esc(durationSourceLabel(ad.duration_source)) + '</span>' : '<span class="hint">尚未获取</span>'}</td><th>媒体总长度</th><td>${ad.range_total_bytes ? fmtBytes(ad.range_total_bytes) : '—'}</td></tr>
+        <tr><th>本地资源受限</th><td>${ad.local_resource_limited ? '<span class="warn">是</span>' : '否'}</td><th>模式</th><td>${esc(modeLabel(ad.mode))}</td></tr>
       </table>`;
     }
     return top + adaptiveHtml + exitDeliveredTable(s);
@@ -572,6 +581,8 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
       <tr><th>最近 PlaybackInfo</th><td>${esc(cap(d.last_playback_info))}</td></tr>
       <tr><th>单片详情（Items）</th><td>请求 ${d.item_info_seen || 0} · 成功 ${d.item_info_ok || 0} · gzip ${d.item_info_gzip || 0} · 已解析 ${d.item_info_parsed || 0} · 错误 ${d.item_info_error || 0}</td></tr>
       <tr><th>最近单片详情</th><td>${esc(cap(d.last_item_info))}</td></tr>
+      <tr><th>播放中时长补查</th><td>请求 ${d.duration_lookup_seen || 0} · API 成功 ${d.duration_lookup_ok || 0} · 容器探测 ${d.duration_container_seen || 0}（${d.duration_container_found || 0} 成功） · 取得时长 ${d.duration_lookup_found || 0} · 错误 ${d.duration_lookup_error || 0}</td></tr>
+      <tr><th>最近时长补查</th><td>${esc(cap(d.last_duration_lookup))}</td></tr>
       <tr><th>缓存与关联</th><td>媒体资料 ${d.stored_profiles || 0} · 播放进度状态 ${d.stored_playback_states || 0} · 最近查找：${esc(d.last_lookup || '—')}</td></tr>
     </table>`;
   }

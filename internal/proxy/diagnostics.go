@@ -10,26 +10,35 @@ import (
 // the admin panel so a failed bitrate association can be diagnosed without
 // logging tokens, query strings or media URLs.
 type MediaDiagnostics struct {
-	PlaybackInfoSeen     int64         `json:"playback_info_seen"`
-	PlaybackInfoOK       int64         `json:"playback_info_ok"`
-	PlaybackInfoCanceled int64         `json:"playback_info_canceled"`
-	PlaybackInfoError    int64         `json:"playback_info_error"`
-	PlaybackInfoGzip     int64         `json:"playback_info_gzip"`
-	PlaybackInfoParsed   int64         `json:"playback_info_parsed"`
-	ItemInfoSeen         int64         `json:"item_info_seen"`
-	ItemInfoOK           int64         `json:"item_info_ok"`
-	ItemInfoGzip         int64         `json:"item_info_gzip"`
-	ItemInfoParsed       int64         `json:"item_info_parsed"`
-	ItemInfoError        int64         `json:"item_info_error"`
-	StoredProfiles       int           `json:"stored_profiles"`
-	StoredPlaybackStates int           `json:"stored_playback_states"`
-	LastLookup           string        `json:"last_lookup,omitempty"`
-	LastPlaybackInfo     *MediaCapture `json:"last_playback_info,omitempty"`
-	LastItemInfo         *MediaCapture `json:"last_item_info,omitempty"`
+	PlaybackInfoSeen       int64         `json:"playback_info_seen"`
+	PlaybackInfoOK         int64         `json:"playback_info_ok"`
+	PlaybackInfoCanceled   int64         `json:"playback_info_canceled"`
+	PlaybackInfoError      int64         `json:"playback_info_error"`
+	PlaybackInfoGzip       int64         `json:"playback_info_gzip"`
+	PlaybackInfoParsed     int64         `json:"playback_info_parsed"`
+	ItemInfoSeen           int64         `json:"item_info_seen"`
+	ItemInfoOK             int64         `json:"item_info_ok"`
+	ItemInfoGzip           int64         `json:"item_info_gzip"`
+	ItemInfoParsed         int64         `json:"item_info_parsed"`
+	ItemInfoError          int64         `json:"item_info_error"`
+	StoredProfiles         int           `json:"stored_profiles"`
+	StoredPlaybackStates   int           `json:"stored_playback_states"`
+	DurationLookupSeen     int64         `json:"duration_lookup_seen"`
+	DurationLookupOK       int64         `json:"duration_lookup_ok"`
+	DurationLookupFound    int64         `json:"duration_lookup_found"`
+	DurationLookupError    int64         `json:"duration_lookup_error"`
+	DurationContainerSeen  int64         `json:"duration_container_seen"`
+	DurationContainerFound int64         `json:"duration_container_found"`
+	DurationContainerError int64         `json:"duration_container_error"`
+	LastLookup             string        `json:"last_lookup,omitempty"`
+	LastPlaybackInfo       *MediaCapture `json:"last_playback_info,omitempty"`
+	LastItemInfo           *MediaCapture `json:"last_item_info,omitempty"`
+	LastDurationLookup     *MediaCapture `json:"last_duration_lookup,omitempty"`
 }
 
 type MediaCapture struct {
 	At           string `json:"at,omitempty"`
+	Kind         string `json:"kind,omitempty"`
 	Status       int    `json:"status,omitempty"`
 	RawBytes     int    `json:"raw_bytes,omitempty"`
 	Encoding     string `json:"encoding,omitempty"`
@@ -45,6 +54,7 @@ type mediaDiagState struct {
 	counters MediaDiagnostics
 	lastPI   *MediaCapture
 	lastItem *MediaCapture
+	lastDur  *MediaCapture
 }
 
 func nowDiagTime() string { return time.Now().UTC().Format(time.RFC3339Nano) }
@@ -102,6 +112,49 @@ func (s *Server) diagItem(status, rawBytes int, encoding string, decodedBytes, p
 	}
 }
 
+func (s *Server) diagDurationStart() {
+	s.diagMu.Lock()
+	s.diag.counters.DurationLookupSeen++
+	s.diagMu.Unlock()
+}
+
+func (s *Server) diagDuration(status, rawBytes int, encoding string, decodedBytes, parsed int, errMsg string, hadDuration bool) {
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	d := &s.diag
+	if status == http.StatusOK {
+		d.counters.DurationLookupOK++
+		if hadDuration {
+			d.counters.DurationLookupFound++
+		}
+	}
+	if errMsg != "" {
+		d.counters.DurationLookupError++
+	}
+	d.lastDur = &MediaCapture{
+		At: nowDiagTime(), Kind: "item-api", Status: status, RawBytes: rawBytes, Encoding: encoding,
+		DecodedBytes: decodedBytes, Parsed: parsed, HadDuration: hadDuration, Error: errMsg,
+	}
+}
+
+func (s *Server) diagContainerDuration(status, rawBytes int, container string, found bool, errMsg string) {
+	s.diagMu.Lock()
+	defer s.diagMu.Unlock()
+	d := &s.diag
+	d.counters.DurationContainerSeen++
+	if found {
+		d.counters.DurationContainerFound++
+		d.counters.DurationLookupFound++
+	}
+	if errMsg != "" {
+		d.counters.DurationContainerError++
+	}
+	d.lastDur = &MediaCapture{
+		At: nowDiagTime(), Kind: "container-range", Status: status, RawBytes: rawBytes,
+		Encoding: container, HadDuration: found, Error: errMsg,
+	}
+}
+
 func (s *Server) diagLookup(note string) {
 	s.diagMu.Lock()
 	s.diag.counters.LastLookup = note
@@ -118,6 +171,10 @@ func (s *Server) mediaDiagnostics() MediaDiagnostics {
 	if s.diag.lastItem != nil {
 		cp := *s.diag.lastItem
 		out.LastItemInfo = &cp
+	}
+	if s.diag.lastDur != nil {
+		cp := *s.diag.lastDur
+		out.LastDurationLookup = &cp
 	}
 	s.diagMu.Unlock()
 	out.StoredProfiles, out.StoredPlaybackStates = s.profiles.stats()
@@ -177,6 +234,9 @@ func (s *Server) capturePlaybackInfoResponse(resp *http.Response, info reqInfo, 
 		if p.MediaSourceID == "" && info.mediaSourceReq != "" {
 			p.MediaSourceID = info.mediaSourceReq
 		}
+		if p.RunTimeTicks > 0 {
+			p.DurationSource = "playback-info"
+		}
 		s.profiles.putProfile(p)
 		parsed++
 	}
@@ -200,6 +260,9 @@ func (s *Server) captureItemDetailResponse(resp *http.Response, info reqInfo, it
 	for _, p := range profs {
 		if p == nil {
 			continue
+		}
+		if p.RunTimeTicks > 0 {
+			p.DurationSource = "item-detail"
 		}
 		s.profiles.putProfile(p)
 		parsed++

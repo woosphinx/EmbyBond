@@ -1108,8 +1108,15 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	sess.setBufferCap(s.cfg.WindowBytes())
 	sess.onDelivered = s.noteTraffic
 	s.registerSession(sess)
-	sched := newScheduler(s, sess, m, active, hint, remoteIP(r.RemoteAddr))
+	clientIP := remoteIP(r.RemoteAddr)
+	sched := newScheduler(s, sess, m, active, hint, clientIP)
 	sched.setRangeTotal(meta.total)
+	sched.startBackground()
+	var probeExit *Exit
+	if len(active) > 0 {
+		probeExit = active[0]
+	}
+	s.maybeLookupDurationWithMedia(sched, hint, clientIP, meta.total, m, probeExit, r.Header)
 	finished := false
 	stopAll := func() {
 		sched.stop()
@@ -1187,8 +1194,6 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 
 	headerSent := false
 	var nextWrite int64
-	tick := time.NewTicker(300 * time.Millisecond)
-	defer tick.Stop()
 	for ; nextWrite < totalChunks; nextWrite++ {
 		var res *chunkResult
 		// Record the in-progress ordered wait from the very first chunk too:
@@ -1201,8 +1206,6 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 			case res = <-slotChs[nextWrite%int64(maxSlots)]:
 				<-slots
 				sess.endHeadWait(40 * time.Millisecond)
-			case <-tick.C:
-				sched.evaluate(time.Now())
 			case <-ctx.Done():
 				cancel()
 				wg.Wait()
