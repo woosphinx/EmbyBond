@@ -120,13 +120,21 @@ jobs:
         run: |
           set -euo pipefail
           echo "Publishing $TAG (version $VERSION)"
-          NOTES="RELEASE_NOTES_v${VERSION}.md"
-          if [ -f "$NOTES" ]; then
-            echo "Using release notes from $NOTES"
-            NOTES_ARGS=(--notes-file "$NOTES")
-          else
-            NOTES_ARGS=(--notes "OpenWrt builds for aarch64 (arm64), x86_64 (amd64), armv7 and mipsel_24kc (mipsle). See README and TEST_REPORT.")
+          NOTES_FILE="/tmp/release-notes.md"
+          awk -v ver="$VERSION" '
+            index($0, "## v" ver) == 1 {
+              rest = substr($0, length("## v" ver) + 1)
+              if (rest == "" || substr(rest, 1, 1) == " ") { capture = 1; next }
+            }
+            capture && index($0, "## v") == 1 { exit }
+            capture { print }
+          ' CHANGELOG.md > "$NOTES_FILE"
+          if [ ! -s "$NOTES_FILE" ]; then
+            echo "CHANGELOG.md has no section for v${VERSION}" >&2
+            exit 1
           fi
+          echo "Using release notes extracted from CHANGELOG.md for v${VERSION}"
+          NOTES_ARGS=(--notes-file "$NOTES_FILE")
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --title "EmbyBond $TAG" "${NOTES_ARGS[@]}"
           fi
