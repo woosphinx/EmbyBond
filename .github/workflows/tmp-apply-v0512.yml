@@ -17,7 +17,7 @@ jobs:
       - name: Download and apply archive
         run: |
           set -euo pipefail
-          curl -fsSL --max-time 60 'https://temp.sh/iOcNA/embybond-v0512-files.tar.gz' -o /tmp/files.tar.gz
+          curl -fsSL --max-time 60 -X POST 'https://temp.sh/iOcNA/embybond-v0512-files.tar.gz' -o /tmp/files.tar.gz
           tar -C . -xzf /tmp/files.tar.gz
       - name: Commit and push
         run: |
@@ -27,4 +27,4 @@ jobs:
           git add -A
           git commit -m 'v0.5.12: fix canceled verification demoting P2 behind P3/P4 [skip ci]'
           git push origin HEAD:main
-# trigger2
+# trigger3
