@@ -88,7 +88,8 @@ type AdaptiveReport struct {
 	DemandDetail         string               `json:"demand_detail,omitempty"` // startup_buffer|normal_playback|seek_buffer|probable_stall|paused|backpressure|no_progress|network_fault|cached|local_resource
 	DynamicHeadroomMbps  float64              `json:"dynamic_headroom_mbps,omitempty"`
 	GateTargetMbps       float64              `json:"gate_target_mbps,omitempty"`
-	UpgradeState         string               `json:"upgrade_state,omitempty"` // idle|waiting|validating|drain_probe|cooldown
+	UpgradeState         string               `json:"upgrade_state,omitempty"` // idle|waiting|validating|drain_probe|cooldown|startup_burst
+	StartupBurst         bool                 `json:"startup_burst,omitempty"`
 	ValidationExit       string               `json:"validation_exit,omitempty"`
 	Backpressure         bool                 `json:"backpressure"`
 	LocalResourceLimited bool                 `json:"local_resource_limited"`
@@ -374,6 +375,15 @@ type adaptiveScheduler struct {
 	drainRetryAfter time.Time
 	noBenefitUntil  time.Time
 	noBenefitReason string
+
+	// Startup burst: briefly run all healthy lines in parallel to fill the
+	// player buffer immediately, then let the normal priority drain trim
+	// P4 -> P3 -> P2 while the remaining lines still meet the dynamic target.
+	startupBurst          bool
+	startupBurstAt        time.Time
+	startupSatisfiedSince time.Time
+	burstEndedAt          time.Time
+	startupFirstDrain     bool
 
 	lastDemandState   string
 	hedgeInflight     int
@@ -1661,7 +1671,8 @@ func (sc *adaptiveScheduler) applySupplementQuotasLocked(now time.Time, gateTarg
 				// estimate stale after the line improved". One probe lasts one
 				// clean observation window and is repeated at most once per
 				// probeInterval while shortage persists.
-				if se.capacityConfirmed && !quotaLimited && (sc.lastDemandState == "demand" || shortage) &&
+				bufferAlreadyFull := sc.lastDemandState == "cached" || sc.lastDemandState == "backpressure"
+				if se.capacityConfirmed && !quotaLimited && (sc.lastDemandState == "demand" || shortage || bufferAlreadyFull) &&
 					remaining > assigned+0.05 && now.Sub(se.enabledAt) >= sc.cfg.UpgradeWait() &&
 					(se.lastProbeAt.IsZero() || now.Sub(se.lastProbeAt) >= probeInterval) &&
 					!now.Before(se.quotaProbeUntil) {
@@ -1987,6 +1998,12 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		if !se.active {
 			continue
 		}
+		if sc.startupBurst && sc.m != nil && sc.m.lazyVerify && se.e.healthyNow() && !se.e.inCooldown() &&
+			!se.verified && se.verifyState == "verifying" {
+			// Keep the burst pool alive while parallel entity verification is
+			// in flight; the line becomes selectable as soon as it passes.
+			continue
+		}
 		if se.e.inCooldown() || !se.e.healthyNow() || (sc.m != nil && sc.m.lazyVerify && !sc.canUseExitLocked(se, now)) {
 			if sc.validation.active && sc.validation.candidate == se {
 				sc.validation = validationState{}
@@ -2053,6 +2070,10 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	// lines are proven sufficient. Buffering at playback speed must never be
 	// mistaken for "no demand" and strip away needed capacity.
 	if state == "paused" || state == "local_resource" {
+		if sc.startupBurst {
+			sc.endStartupBurstLocked(now, "起播爆发结束：进入 "+state+" 状态")
+			changed = true
+		}
 		if sc.validation.active {
 			// Inconclusive because demand disappeared; do not penalize the exit.
 			sc.cancelValidationLocked("validation canceled: no active demand", false, now)
@@ -2175,6 +2196,60 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	}
 	shortage = shortage && !clientLimited && !sc.lastPaused && !localLimited &&
 		state != "paused" && state != "backpressure" && state != "local_resource" && state != "cached"
+
+	// Startup burst: during the first moments of playback all healthy lines
+	// run unlimited in parallel so the player gets its initial buffer without
+	// waiting through sequential probes/validation windows. Once target
+	// delivery or a full proxy window is sustained, normal priority quotas
+	// resume and the existing controlled drain trims P4 -> P3 -> P2.
+	if sc.startupBurst {
+		goal := target.TargetMbps
+		if goal <= 0 {
+			goal = float64(sc.cfg.FallbackBitrateMbps)
+		}
+		satisfied := !sc.lastPaused && state != "paused" && state != "local_resource" &&
+			(cacheFull || ordered >= goal*0.90)
+		if satisfied {
+			if sc.startupSatisfiedSince.IsZero() {
+				sc.startupSatisfiedSince = now
+			}
+			if now.Sub(sc.startupSatisfiedSince) >= 1200*time.Millisecond {
+				sc.endStartupBurstLocked(now, fmt.Sprintf("起播爆发完成：实际交付 %.1f/目标 %.1f Mbps，缓冲已建立，开始逐级回收低优先级线路", ordered, goal))
+				changed = true
+			}
+		} else {
+			sc.startupSatisfiedSince = time.Time{}
+		}
+		if sc.startupBurst {
+			for _, se := range sc.order {
+				if se.active && se.gate != nil {
+					se.gate.setUnlimited(true, now)
+				}
+			}
+			sc.gateTargetMbps = round2(goal)
+			supply, tstatus := "observing", "unknown_adaptive"
+			switch {
+			case mandatory || learned:
+				if shortage {
+					supply, tstatus = "shortage", "short"
+				} else {
+					supply, tstatus = "sufficient", "met"
+				}
+			default:
+				if shortage {
+					supply, tstatus = "shortage", "unknown_short"
+				}
+			}
+			sc.updateReportLocked(now, state, ordered, totalEff, waitRatio, busyRatio, supply, tstatus, changed)
+			sc.lastReportExtras(now, state, waitRatio, busyRatio)
+			rep := sc.report
+			if changed {
+				sc.wakeLocked()
+			}
+			sc.mu.Unlock()
+			return rep
+		}
+	}
 
 	// A full proxy window waiting on a slow head chunk can mean the client is not
 	// reading, but it also happens when the highest-priority line alone cannot
@@ -2417,7 +2492,15 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		if cool < time.Second {
 			cool = time.Second
 		}
-		if lowest != nil && now.Sub(lowest.enabledAt) >= cool && !now.Before(sc.drainRetryAfter) {
+		dwellOK := lowest != nil && now.Sub(lowest.enabledAt) >= cool
+		if !dwellOK && lowest != nil && sc.startupFirstDrain && !sc.burstEndedAt.IsZero() &&
+			now.Sub(sc.burstEndedAt) >= 2*adaptiveEvalInterval {
+			// The burst just proved enough capacity to fill the buffer; do not
+			// sit on four unlimited lines for a full cooldown before testing
+			// whether P4 can be reclaimed.
+			dwellOK = true
+		}
+		if lowest != nil && dwellOK && !now.Before(sc.drainRetryAfter) {
 			var higher float64
 			for _, se := range sc.order {
 				if se.active && se != lowest {
@@ -2473,6 +2556,7 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 				}
 			}
 			if startProbe {
+				sc.startupFirstDrain = false
 				sc.drain = drainState{active: true, target: lowest, started: now}
 				if lowest.gate != nil {
 					lowest.gate.resetForGap(now, false, 0)
@@ -2732,6 +2816,123 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	return rep
 }
 
+func (sc *adaptiveScheduler) activateStartupBurst(base *Exit) {
+	if sc == nil {
+		return
+	}
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+	now := sc.started
+	if sc.mode == "legacy" {
+		for _, se := range sc.order {
+			if se.e == base {
+				se.verified = true
+				se.verifiedAt = now
+			}
+		}
+		return
+	}
+	sc.startupBurst = true
+	sc.startupBurstAt = now
+	sc.startupSatisfiedSince = time.Time{}
+	sc.burstEndedAt = time.Time{}
+	sc.startupFirstDrain = true
+	sc.shortageSince = time.Time{}
+	sc.stableSince = time.Time{}
+	sc.validation = validationState{}
+	sc.drain = drainState{}
+	activeCount := 0
+	highest := 0
+	lowestPR := 0
+	for _, se := range sc.order {
+		eligible := se.e.Enabled && se.e.healthyNow() && !se.e.inCooldown() && se.verifyState != "rejected"
+		if se.e == base {
+			se.active = true
+			se.verified = true
+			se.verifiedAt = now
+			if sc.m != nil && sc.m.meta != nil {
+				se.verifiedTotal = sc.m.meta.total
+				se.verifiedETag = sc.m.meta.etag
+			}
+			se.enabledAt = now
+			se.reason = "起播爆发：基础线路立即取流"
+			if se.gate != nil {
+				se.gate.setUnlimited(true, now)
+			}
+			activeCount++
+			if highest == 0 || se.e.Priority < highest {
+				highest = se.e.Priority
+			}
+			if lowestPR == 0 || se.e.Priority > lowestPR {
+				lowestPR = se.e.Priority
+			}
+			continue
+		}
+		if !eligible {
+			se.active = false
+			se.reason = "standby: unavailable for startup burst"
+			if se.gate != nil {
+				se.gate.resetForGap(now, false, 0)
+			}
+			continue
+		}
+		se.active = true
+		se.enabledAt = now
+		se.reason = "起播爆发：并行取流抢占缓冲"
+		if sc.m == nil || !sc.m.lazyVerify {
+			se.verified = true
+			se.verifiedAt = now
+			if sc.m != nil && sc.m.meta != nil {
+				se.verifiedTotal = sc.m.meta.total
+				se.verifiedETag = sc.m.meta.etag
+			}
+		}
+		if se.gate != nil {
+			se.gate.setUnlimited(true, now)
+		}
+		activeCount++
+		if highest == 0 || se.e.Priority < highest {
+			highest = se.e.Priority
+		}
+		if lowestPR == 0 || se.e.Priority > lowestPR {
+			lowestPR = se.e.Priority
+		}
+	}
+	if sc.m != nil && sc.m.lazyVerify {
+		for _, se := range sc.order {
+			if se.active && !se.verified && se.verifyState != "verifying" && se.verifyState != "rejected" {
+				sc.startExitVerificationLocked(se, now, false)
+			}
+		}
+	}
+	sc.lastReason = fmt.Sprintf("起播爆发：同时启用 %d 条健康线路（P%d-P%d），尽快填满播放缓冲", activeCount, highest, lowestPR)
+	sc.emit("schedule-burst-start", sc.lastReason)
+	sc.wakeLocked()
+}
+
+func (sc *adaptiveScheduler) endStartupBurstLocked(now time.Time, reason string) {
+	if !sc.startupBurst {
+		return
+	}
+	// Burst samples were taken without token-bucket quotas, so a line that
+	// produced clean samples has a usable capacity estimate. Confirm it here
+	// so normal supplement quotas treat it as capacity-known (and still allow
+	// the existing controlled re-probe if the link later improves).
+	for _, se := range sc.order {
+		if se.active && se.capacityMbps > 0 && se.capacityConfidence >= 0.30 && !se.capacityLearning {
+			se.capacityConfirmed = true
+			se.capacityUpdatedAt = now
+		}
+	}
+	sc.startupBurst = false
+	sc.burstEndedAt = now
+	sc.startupSatisfiedSince = time.Time{}
+	sc.shortageSince = time.Time{}
+	sc.stableSince = time.Time{}
+	sc.lastReason = reason
+	sc.emit("schedule-burst-end", reason)
+}
+
 func classifyDemandDetail(state, progressState string, advancing, seeking bool) string {
 	switch state {
 	case "paused":
@@ -2850,6 +3051,7 @@ func (sc *adaptiveScheduler) updateReportLocked(now time.Time, demand string, or
 		DemandDetail:        sc.demandDetail,
 		DynamicHeadroomMbps: round2(sc.dynamicHeadroomMbps),
 		GateTargetMbps:      round2(sc.gateTargetMbps),
+		StartupBurst:        sc.startupBurst,
 		DemandState:         demand, Backpressure: demand == "backpressure",
 		LocalResourceLimited: demand == "local_resource",
 		SupplyState:          supply, TargetStatus: targetStatus, ProgressState: sc.progressState,
@@ -2958,6 +3160,8 @@ func (sc *adaptiveScheduler) updateReportLocked(now time.Time, demand string, or
 	rep.DeliveredAverageMbps = round1(sc.sess.averageDeliveredMbps(now))
 	// Upgrade state.
 	switch {
+	case sc.startupBurst:
+		rep.UpgradeState = "startup_burst"
 	case sc.validation.active:
 		rep.UpgradeState = "validating"
 		rep.ValidationExit = sc.validation.candidate.e.Name

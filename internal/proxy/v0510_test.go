@@ -255,10 +255,10 @@ func TestV0510A_LearnsLowInitialP2BeforeP3(t *testing.T) {
 
 	raised := false
 	raisedAt := time.Time{}
+	settled := false
 	var initialP2Cap, maxP2Eff, maxP2Gate float64
 	var p2BytesBefore int64
-	p3Active := false
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(12 * time.Second)
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-done:
@@ -271,10 +271,6 @@ func TestV0510A_LearnsLowInitialP2BeforeP3(t *testing.T) {
 			continue
 		}
 		p2 := exitByName(rep, "B")
-		p3 := exitByName(rep, "C")
-		if p3.Active {
-			p3Active = true
-		}
 		if p2.Active && !raised && (p2.SessionBytes > 256*1024 || p2.EffectiveMbps > 0.5) {
 			initialP2Cap = p2.CapacityMbps
 			p2BytesBefore = p2.SessionBytes
@@ -292,7 +288,14 @@ func TestV0510A_LearnsLowInitialP2BeforeP3(t *testing.T) {
 				maxP2Gate = p2.GateMbps
 			}
 		}
-		if raised && time.Since(raisedAt) >= 4*time.Second {
+		// Startup burst may use P3/P4 briefly; after it ends, the recovered
+		// P2 must cover the gap and the excess lines must drain to standby.
+		if raised && !rep.StartupBurst && p2.Active &&
+			!exitByName(rep, "C").Active && !exitByName(rep, "D").Active {
+			settled = true
+			break
+		}
+		if raised && time.Since(raisedAt) >= 6*time.Second {
 			break
 		}
 		time.Sleep(80 * time.Millisecond)
@@ -300,8 +303,9 @@ func TestV0510A_LearnsLowInitialP2BeforeP3(t *testing.T) {
 	if !raised {
 		t.Fatal("P2 never became active/delivering under its low initial rate")
 	}
-	if p3Active {
-		t.Fatalf("P3 was activated even though P2 could expand to cover the gap: %+v", exitByName(repOrEmpty(env), "C"))
+	if !settled {
+		last := repOrEmpty(env)
+		t.Fatalf("P3/P4 did not drain after P2 could cover the gap: %+v", last.Exits)
 	}
 	if maxP2Eff < 12 {
 		t.Fatalf("P2 never expanded to cover the remaining gap: max_effective=%.1fMbps, initial_cap=%.1fMbps", maxP2Eff, initialP2Cap)
@@ -352,15 +356,14 @@ func TestV0510B_P3OnlyAfterP2SaturatedAndObserved(t *testing.T) {
 	cancel, done := env.startStream(t, mediaPath)
 	defer cancel()
 
-	var p2ActiveAt, p3ActiveAt time.Time
-	var gateAtFirstP3 float64
-	var p2BytesBeforeP3 int64
+	started := time.Now()
+	p3Early := false
+	var settled AdaptiveReport
 	deadline := time.Now().Add(10 * time.Second)
-	var last AdaptiveReport
 	for time.Now().Before(deadline) {
 		select {
 		case err := <-done:
-			t.Fatalf("stream ended before P3 observation completed: %v", err)
+			t.Fatalf("stream ended before observation completed: %v", err)
 		default:
 		}
 		rep, ok := env.adaptiveSnapshot()
@@ -368,69 +371,63 @@ func TestV0510B_P3OnlyAfterP2SaturatedAndObserved(t *testing.T) {
 			time.Sleep(50 * time.Millisecond)
 			continue
 		}
-		last = rep
 		p2 := exitByName(rep, "B")
 		p3 := exitByName(rep, "C")
-		if p2ActiveAt.IsZero() && p2.Active {
-			p2ActiveAt = time.Now()
+		p4 := exitByName(rep, "D")
+		if p3.Active && (p3.GateMbps > 0 || rep.StartupBurst) && time.Since(started) < 1500*time.Millisecond {
+			p3Early = true
 		}
-		if p3ActiveAt.IsZero() && p3.Active {
-			p3ActiveAt = time.Now()
-			gateAtFirstP3 = p3.GateMbps
-			p2BytesBeforeP3 = p2.SessionBytes
-			t.Logf("B: P3 activated %.2fs after P2; P2 eff=%.1f cap=%.1f gate=%.1f, P3 gate=%.1f",
-				p3ActiveAt.Sub(p2ActiveAt).Seconds(), p2.EffectiveMbps, p2.CapacityMbps, p2.GateMbps, p3.GateMbps)
-		}
-		if !p3ActiveAt.IsZero() && time.Since(p3ActiveAt) >= 1200*time.Millisecond {
+		// New policy: P3 starts with the burst because P1+P2=30 < 38Mbps;
+		// P4 is excess and must drain once the remaining lines cover target.
+		if !rep.StartupBurst && p2.Active && p3.Active && !p4.Active &&
+			p2.SessionBytes > 512*1024 && p3.SessionBytes > 512*1024 {
+			settled = rep
 			break
 		}
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(60 * time.Millisecond)
 	}
-	if p3ActiveAt.IsZero() {
-		t.Fatalf("P3 never activated despite P1=20 + P2=10 < 38Mbps target: %+v", last.Exits)
+	if !p3Early {
+		last := repOrEmpty(env)
+		t.Fatalf("P3 should join immediately with the startup burst: %+v", last.Exits)
 	}
-	if d := p3ActiveAt.Sub(p2ActiveAt); d < 2500*time.Millisecond {
-		t.Fatalf("P3 activated too early (%.2fs after P2); P2 must complete validation + continuous saturation observation", d.Seconds())
+	if len(settled.Exits) == 0 {
+		last := repOrEmpty(env)
+		t.Fatalf("P4 did not drain while P1+P2+P3 covered the target: %+v", last.Exits)
 	}
-	if p2BytesBeforeP3 < 2*1024*1024 {
-		t.Fatalf("P2 had only %d bytes before P3 joined; it was not given enough real tasks", p2BytesBeforeP3)
-	}
-	last, _ = env.adaptiveSnapshot()
-	p2 := exitByName(last, "B")
-	p3 := exitByName(last, "C")
+	p2 := exitByName(settled, "B")
+	p3 := exitByName(settled, "C")
+	p4 := exitByName(settled, "D")
 	if !p2.Active || p2.EffectiveMbps < 5 || p2.EffectiveMbps > 13 {
 		t.Fatalf("P2 should be fully delivering its ~10Mbps real capacity: %+v", p2)
 	}
 	if !p3.Active || p3.GateMbps < 4 || p3.GateMbps > 12 {
-		t.Fatalf("P3 should carry only the ~8Mbps residual gap: %+v (first gate=%.2f)", p3, gateAtFirstP3)
+		t.Fatalf("P3 should carry only the ~8Mbps residual gap: %+v", p3)
 	}
-	// The sanitized diagnostic must be present for P3 with all required fields
-	// and must not expose exit names/URLs/credentials.
-	foundDiag := false
+	if p4.Active || p4.State != "standby" {
+		t.Fatalf("P4 should be drained to standby: %+v", p4)
+	}
+	if p2.SessionBytes <= 512*1024 || p3.SessionBytes <= 512*1024 {
+		t.Fatalf("P2/P3 must have delivered real media bytes: P2=%d P3=%d", p2.SessionBytes, p3.SessionBytes)
+	}
+	// Burst events must stay sanitized (no exit names, URLs, tokens or paths).
+	foundBurstStart, foundBurstEnd := false, false
 	for _, ev := range env.server.events.recent() {
-		if ev.Kind != "upgrade-diagnostic" {
-			continue
+		if ev.Kind == "schedule-burst-start" {
+			foundBurstStart = true
 		}
-		if strings.Contains(ev.Msg, "candidate=P3") {
-			foundDiag = true
-			for _, field := range []string{
-				"estimated_capacity_mbps=", "capacity_confidence=", "allocated_mbps=",
-				"effective_mbps=", "inflight=", "quota_limited=", "capacity_learning=",
-				"saturation_state=", "target_mbps=", "ordered_mbps=", "gap_mbps=", "blocker=",
-			} {
-				if !strings.Contains(ev.Msg, field) {
-					t.Fatalf("upgrade-diagnostic missing %q: %s", field, ev.Msg)
-				}
-			}
+		if ev.Kind == "schedule-burst-end" {
+			foundBurstEnd = true
+		}
+		if ev.Kind == "schedule-burst-start" || ev.Kind == "schedule-burst-end" {
 			if strings.Contains(ev.Msg, "127.0.0.1") || strings.Contains(ev.Msg, "tok-abc") ||
 				strings.Contains(ev.Msg, "/media/") || strings.Contains(ev.Msg, "expires") ||
 				strings.Contains(ev.Msg, "（B）") || strings.Contains(ev.Msg, "（C）") {
-				t.Fatalf("upgrade-diagnostic leaked sensitive detail: %s", ev.Msg)
+				t.Fatalf("startup burst event leaked sensitive detail: %s", ev.Msg)
 			}
 		}
 	}
-	if !foundDiag {
-		t.Fatal("no upgrade-diagnostic event recorded for candidate P3")
+	if !foundBurstStart || !foundBurstEnd {
+		t.Fatalf("missing startup burst events: start=%v end=%v", foundBurstStart, foundBurstEnd)
 	}
 }
 
@@ -446,13 +443,14 @@ func TestV0510C_BriefP2JitterDoesNotStartP3(t *testing.T) {
 	cancel, done := env.startStream(t, mediaPath)
 	defer cancel()
 
-	// Wait until P2 is active, delivering real throughput and has been fully
-	// utilized past the normal saturation observation window.
-	waitMultiAdaptive(t, env, 6*time.Second, "P2 saturated", func(rep AdaptiveReport) bool {
+	// The startup burst may use P3/P4 briefly. Wait until it finishes and the
+	// excess lines have drained, leaving P1+P2 (20+25 >= 38Mbps) active.
+	waitMultiAdaptive(t, env, 8*time.Second, "P1+P2 settled after burst", func(rep AdaptiveReport) bool {
 		p2 := exitByName(rep, "B")
-		return p2.Active && p2.EffectiveMbps >= 10
+		return !rep.StartupBurst && p2.Active && p2.EffectiveMbps >= 10 &&
+			!exitByName(rep, "C").Active && !exitByName(rep, "D").Active
 	})
-	time.Sleep(1500 * time.Millisecond)
+	time.Sleep(500 * time.Millisecond)
 	rep, _ := env.adaptiveSnapshot()
 	if exitByName(rep, "C").Active {
 		t.Fatalf("P3 unexpectedly active before jitter: %+v", rep.Exits)

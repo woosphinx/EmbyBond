@@ -1706,8 +1706,8 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	// maxSlots still caps total workers by the configured memory window.
 	workerCount := aggregateWorkerCount(len(pool), s.cfg.ExitConcurrency, maxSlots)
 	sched := newSchedulerWithContext(ctx, s, sess, m, pool, hint, clientIP)
-	if m.lazyVerify && len(active) > 0 {
-		sched.setInitialActive(active[0])
+	if len(active) > 0 {
+		sched.activateStartupBurst(active[0])
 	}
 	sched.setRangeTotal(meta.total)
 	sched.startBackground()

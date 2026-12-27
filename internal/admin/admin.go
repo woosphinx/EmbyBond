@@ -353,6 +353,7 @@ type AdminAdaptive struct {
 	SupplyState          string              `json:"supply_state,omitempty"`
 	ProgressState        string              `json:"progress_state,omitempty"`
 	UpgradeState         string              `json:"upgrade_state,omitempty"`
+	StartupBurst         bool                `json:"startup_burst,omitempty"`
 	ValidationExit       string              `json:"validation_exit,omitempty"`
 	TargetMet            bool                `json:"target_met"`
 	Backpressure         bool                `json:"backpressure"`

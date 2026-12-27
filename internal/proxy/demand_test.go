@@ -546,8 +546,13 @@ func TestGzipPlaybackInfoCaptureRangeTargetEndToEnd(t *testing.T) {
 	if ad.BitrateMbps < 0.16 || ad.BitrateMbps > 0.175 {
 		t.Fatalf("HTTP range bitrate = %.3f Mbps want ~0.168 (6MiB/300s); range_total=%d target=%.3f", ad.BitrateMbps, ad.RangeTotalBytes, ad.TargetMbps)
 	}
-	if len(ad.Exits) < 1 || ad.Exits[0].Active != true || (len(ad.Exits) > 1 && ad.Exits[1].Active) {
-		t.Fatalf("low bitrate should keep only P1 active: %+v", ad.Exits)
+	// v0.5.11 startup burst intentionally starts all healthy exits for the
+	// first moments of a stream; after the burst only P1 may remain active.
+	if len(ad.Exits) < 1 || !ad.Exits[0].Active {
+		t.Fatalf("P1 must be active for low bitrate playback: %+v", ad.Exits)
+	}
+	if !ad.StartupBurst && len(ad.Exits) > 1 && ad.Exits[1].Active {
+		t.Fatalf("low bitrate should keep only P1 active after startup burst: %+v", ad.Exits)
 	}
 }
 

@@ -456,7 +456,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     return ({low:'低可信', medium:'中可信', high:'高可信'})[level] || level || '—';
   }
   function upgradeLabel(u){
-    return ({validating:'新增线路收益验证中', waiting:'等待缺口持续', 'validate-pass':'验证通过', 'validate-fail':'无收益已回退', drain_probe:'低优先级退线观察中', cooldown:'无收益升级冷却中', idle:'按需'})[u] || u || '—';
+    return ({startup_burst:'起播并行抢速中', validating:'新增线路收益验证中', waiting:'等待缺口持续', 'validate-pass':'验证通过', 'validate-fail':'无收益已回退', drain_probe:'低优先级退线观察中', cooldown:'无收益升级冷却中', idle:'按需'})[u] || u || '—';
   }
   function stateBadge(s){
     let cls = 'warn';

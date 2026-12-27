@@ -649,6 +649,16 @@ func TestV057ThrottledHTTPRangeIntegration(t *testing.T) {
 		c.CooldownMS = 1000
 		c.MaxTargetMbps = 0
 	})
+	// Use a longer stream than the default tiny fixture so the post-burst
+	// steady quota phase is long enough to measure meaningful byte shares.
+	larger := makeTestFile(12 * 1024 * 1024)
+	env.data = larger
+	env.stateA.mu.Lock()
+	env.stateA.data = larger
+	env.stateA.mu.Unlock()
+	env.stateB.mu.Lock()
+	env.stateB.data = larger
+	env.stateB.mu.Unlock()
 	// Per-exit network caps: P1 4Mbps (500kB/s), P2 20Mbps (2.5MB/s).
 	env.socksA.throttleBPS.Store(500 * 1000)
 	env.socksB.throttleBPS.Store(2500 * 1000)
@@ -718,9 +728,9 @@ func TestV057ThrottledHTTPRangeIntegration(t *testing.T) {
 	if firstBMS < 0 {
 		t.Fatal("chunk log has no P2 entry")
 	}
-	// Skip the first second after P2 joins so the token-bucket gate reaches its
-	// steady allocation before measuring the actual byte-share ratio.
-	steadyFrom := firstBMS + 1000
+	// Skip the 1.2s startup burst plus a short quota stabilization margin before
+	// measuring the actual byte-share ratio.
+	steadyFrom := firstBMS + 1600
 	var steadyA, steadyB int64
 	for _, rec := range summary.ChunkLog {
 		if rec.StartMS < steadyFrom {
