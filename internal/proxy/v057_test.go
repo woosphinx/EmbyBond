@@ -291,6 +291,69 @@ func TestV057SupplementAllocatesByPriorityAndRemainingGap(t *testing.T) {
 	}
 }
 
+func TestV057SupplementQuotaLimitedSampleDoesNotLockCapacity(t *testing.T) {
+	sc, _, sess := newAdaptiveTestScheduler(t, 4, func(c *config.Config) {
+		c.AllocationMode = "supplement"
+		c.SafetyFactor = 1.0
+		c.ExitConcurrency = 4
+	})
+	setProfile(sc, &MediaProfile{BitrateBps: 30_000_000, MediaSourceID: "ms1", ItemID: "item1"})
+	now := time.Now()
+	setOrdered(sess, 45, now)
+	// P1=15, P2 started with a single quota-limited sample of 2.5Mbps,
+	// P3=20. P2 still has room to grow, so P3 should only carry the
+	// conservative gap while P2 receives a bounded learning allowance.
+	sc.order[0].active = true
+	sc.order[0].enabledAt = sc.started.Add(-time.Minute)
+	sc.order[1].active = true
+	sc.order[1].enabledAt = sc.started.Add(-time.Minute)
+	sc.order[1].limited = true
+	sc.order[1].gate = &rateGate{burst: 64 * 1024}
+	sc.order[1].capacityMbps = 2.5
+	sc.order[1].capacityConfidence = 0.35
+	sc.order[1].capacityUpdatedAt = now
+	sc.order[1].capacitySamples = 1
+	sc.order[2].active = true
+	sc.order[2].enabledAt = sc.started.Add(-time.Minute)
+	sc.order[2].limited = true
+	sc.order[2].gate = &rateGate{burst: 64 * 1024}
+	setCapacity(sc, "A", 15, 1, now)
+	setCapacity(sc, "C", 20, 1, now)
+	setEffective(sc, "A", 15, now)
+	setEffective(sc, "B", 2.5, now)
+	setEffective(sc, "C", 15, now)
+	sc.lastDemandState = "demand"
+	sc.demandDetail = "normal_playback"
+
+	rep := sc.evaluate(now)
+	if rep.Exits[1].GateMbps < 4.9 {
+		t.Fatalf("P2 gate=%.2f, want bounded learning allowance >=5Mbps", rep.Exits[1].GateMbps)
+	}
+	if !almost(rep.Exits[2].GateMbps, 12.5, 0.3) {
+		t.Fatalf("P3 gate=%.2f, want conservative gap 12.5Mbps", rep.Exits[2].GateMbps)
+	}
+
+	// P2 proves higher throughput under its quota. Its capacity estimate and
+	// allowance must climb while P3's conservative gap shrinks.
+	prevB := rep.Exits[1].GateMbps
+	prevC := rep.Exits[2].GateMbps
+	for _, sample := range []float64{5, 8, 10} {
+		b := sc.order[1]
+		sc.observeChunk(b.e, int64(sample*1e6/8), now, now.Add(time.Second), false)
+		setEffective(sc, "B", sample, now.Add(time.Second))
+		now = now.Add(time.Second)
+		rep = sc.evaluate(now)
+		if rep.Exits[1].GateMbps <= prevB {
+			t.Fatalf("P2 gate did not grow after sample %.1f: %.2f -> %.2f", sample, prevB, rep.Exits[1].GateMbps)
+		}
+		if rep.Exits[2].GateMbps >= prevC {
+			t.Fatalf("P3 conservative gate did not shrink after P2 sample %.1f: %.2f -> %.2f", sample, prevC, rep.Exits[2].GateMbps)
+		}
+		prevB = rep.Exits[1].GateMbps
+		prevC = rep.Exits[2].GateMbps
+	}
+}
+
 func TestV057BalancedReallocatesSlowExitWithoutPrematureP4(t *testing.T) {
 	sc, _, sess := newAdaptiveTestScheduler(t, 4, func(c *config.Config) {
 		c.AllocationMode = "balanced"

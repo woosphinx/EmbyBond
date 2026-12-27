@@ -4,7 +4,7 @@ package version
 // Version and Commit are injected at build time with -ldflags. Keep the
 // defaults usable for local `go run` builds.
 var (
-	Version = "0.5.7"
+	Version = "0.5.8"
 	Commit  = "unknown"
 )
 

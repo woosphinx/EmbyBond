@@ -683,9 +683,15 @@ func (sc *adaptiveScheduler) updateCapacityLocked(se *schedExit, sample float64,
 	// Any observed throughput above the estimate is a valid lower-bound update.
 	if sample > old {
 		se.capacityMbps = old*0.8 + sample*0.2
-		se.capacityConfidence += 0.2
-		if se.capacityConfidence > 1 {
-			se.capacityConfidence = 1
+		// Quota-limited samples only raise a lower bound; they must not turn
+		// a self-imposed quota into a high-confidence capacity estimate.
+		if !limited {
+			se.capacityConfidence += 0.2
+			if se.capacityConfidence > 1 {
+				se.capacityConfidence = 1
+			}
+		} else if se.capacityConfidence < 0.35 {
+			se.capacityConfidence = 0.35
 		}
 		se.capacityUpdatedAt = now
 		se.capacitySamples++
@@ -1851,7 +1857,25 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			if assigned < 0 {
 				assigned = 0
 			}
-			se.gate.setRate(assigned*1e6/8.0, now)
+			quota := assigned
+			// A quota-limited line only reveals a lower bound on its true
+			// capacity. Give an unproven line temporary learning headroom so
+			// it can discover spare capacity; lower-priority lines are still
+			// planned against the conservative "assigned" share, so a truly
+			// slow line does not lose its backup coverage.
+			if assigned > 0 && remaining > assigned && se.capacitySamples > 0 && sc.capacityConfidenceLocked(se, now) < 0.60 {
+				probe := assigned * 2
+				if probe < assigned+2 {
+					probe = assigned + 2
+				}
+				if probe > remaining {
+					probe = remaining
+				}
+				if probe > quota {
+					quota = probe
+				}
+			}
+			se.gate.setRate(quota*1e6/8.0, now)
 			remaining -= assigned
 			if remaining < 0 {
 				remaining = 0
