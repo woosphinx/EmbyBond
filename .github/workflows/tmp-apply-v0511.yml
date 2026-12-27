@@ -1,0 +1,29 @@
+name: Apply v0.5.11 source
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/tmp-apply-v0511.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download and apply archive
+        run: |
+          set -euo pipefail
+          curl -fsSL 'https://aka.doubaocdn.com/s/OirmAfYOE5' -o /tmp/files.tar.gz
+          tar -C . -xzf /tmp/files.tar.gz
+      - name: Commit and push
+        run: |
+          set -euo pipefail
+          git config user.name 'woosphinx'
+          git config user.email 'mike25cn@gmail.com'
+          git add -A
+          git commit -m 'v0.5.11: startup burst and gradual drain [skip ci]'
+          git push origin HEAD:main
