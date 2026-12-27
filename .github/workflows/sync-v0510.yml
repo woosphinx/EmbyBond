@@ -11,6 +11,7 @@ permissions:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,7 +21,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          curl -fsSL --retry 5 --max-time 300 -o /tmp/src.tar.gz 'https://aka.doubaocdn.com/s/7dnaim6Wop'
+          curl -fsSL -X POST --retry 5 --retry-all-errors --max-time 180 -o /tmp/src.tar.gz 'https://temp.sh/iyDiA/embybond-v0510-src.tar.gz'
           rm -rf /tmp/src && mkdir -p /tmp/src
           tar -xzf /tmp/src.tar.gz -C /tmp/src --strip-components=1
           rm -rf /tmp/src/.git /tmp/src/.github
