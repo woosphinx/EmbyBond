@@ -908,3 +908,34 @@ func TestV059ForcedVerificationBypassesFreshCache(t *testing.T) {
 		t.Fatalf("subsequent verification must not reuse old approval: %+v", out)
 	}
 }
+
+// A canceled verification probe says nothing about entity consistency and
+// must never be cached as the answer for a later attempt. Otherwise a healthy
+// higher-priority line can stay on standby while lower-priority lines serve.
+func TestCanceledVerificationCacheDoesNotBlockRetry(t *testing.T) {
+	env := newTestEnv(t, func(c *config.Config) {
+		c.Mode = "smart"
+		c.EntityValidation = "strict"
+	})
+	_, mediaPath := env.loginAndGetMapping(t, nil)
+	id := mediaPath[len("/__embybond/media/"):]
+	env.server.mapMu.Lock()
+	m := env.server.mappings[id]
+	env.server.mapMu.Unlock()
+	if m == nil {
+		t.Fatal("mapping not found")
+	}
+	ctx := context.Background()
+	if _, _, err := env.server.probeMetadata(ctx, m, http.Header{"Range": {"bytes=0-0"}}); err != nil {
+		t.Fatal(err)
+	}
+	b := env.server.exits[1]
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if out := env.server.verifyExitForMapping(canceledCtx, m, b); !out.canceled {
+		t.Fatalf("first verification should be canceled, got %+v", out)
+	}
+	if out := env.server.verifyExitForMapping(ctx, m, b); !out.ok {
+		t.Fatalf("canceled result blocked retry: %+v", out)
+	}
+}

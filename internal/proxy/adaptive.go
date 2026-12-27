@@ -272,6 +272,7 @@ type schedExit struct {
 	verifiedETag       string
 	verifyState        string // "" | verifying | rejected
 	verifyActive       bool   // verification is refreshing an already-active exit
+	verifyRetryAfter   time.Time
 	// v0.5.7 independent passive capacity estimate. effective throughput is a
 	// recent delivery sample; capacity is a slower EWMA of saturated samples.
 	capacityMbps       float64
@@ -1991,6 +1992,17 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			}
 		}
 	}
+	// Keep active unverified lines retrying after a transient canceled probe.
+	// Without this, a canceled P2 verification can leave P2 on standby while
+	// lower-priority P3/P4 carry the stream for the whole session.
+	if sc.m != nil && sc.m.lazyVerify {
+		for _, se := range sc.order {
+			if se.active && !se.verified && se.verifyState == "" && se.e.healthyNow() && !se.e.inCooldown() &&
+				!now.Before(se.verifyRetryAfter) {
+				sc.startExitVerificationLocked(se, now, false)
+			}
+		}
+	}
 	// Remove failed/cooling or unverified active lines. Expired lazy
 	// verification is re-checked asynchronously before the line may return.
 	changed := false
@@ -1999,9 +2011,11 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			continue
 		}
 		if sc.startupBurst && sc.m != nil && sc.m.lazyVerify && se.e.healthyNow() && !se.e.inCooldown() &&
-			!se.verified && se.verifyState == "verifying" {
+			!se.verified && se.verifyState != "rejected" &&
+			(se.verifyState == "verifying" || now.Before(se.verifyRetryAfter)) {
 			// Keep the burst pool alive while parallel entity verification is
-			// in flight; the line becomes selectable as soon as it passes.
+			// in flight or waiting for a short retry; the line becomes
+			// selectable as soon as it passes.
 			continue
 		}
 		if se.e.inCooldown() || !se.e.healthyNow() || (sc.m != nil && sc.m.lazyVerify && !sc.canUseExitLocked(se, now)) {
@@ -2038,11 +2052,12 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			continue
 		}
 		if !sc.canUseExitLocked(se, now) {
-			// Previously verified higher-priority lines may have lost their TTL
-			// while lower lines were serving; revalidate them so priority order
-			// can recover instead of leaving them permanently standby.
-			if sc.m != nil && sc.m.lazyVerify && se.verified && se.verifyState == "" && se.e.healthyNow() && !se.e.inCooldown() {
-				sc.startExitVerificationLocked(se, now, true)
+			// Higher-priority standby lines must retry verification even if
+			// their first probe was canceled/failed and they never obtained a
+			// verified timestamp. Otherwise P2 can stay on standby while P3/P4
+			// remain active, violating the P4->P3->P2 stop order.
+			if sc.m != nil && sc.m.lazyVerify && se.verifyState == "" && se.e.healthyNow() && !se.e.inCooldown() && !now.Before(se.verifyRetryAfter) {
+				sc.startExitVerificationLocked(se, now, se.verified)
 			}
 			continue
 		}

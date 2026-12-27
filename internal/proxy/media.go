@@ -752,7 +752,11 @@ func (s *Server) verifyExitForMappingRefresh(ctx context.Context, m *mapping, e 
 	}
 	if res, ok := m.verifyResults[e.Name]; ok {
 		age := time.Since(res.at)
-		if (res.mismatch && age < 5*time.Minute) || (res.ok && !refresh && age < verificationTTL) || (!res.mismatch && !res.ok && age < 3*time.Second) {
+		// A canceled verification says nothing about entity consistency. Never
+		// reuse it as a cached answer; a new call must be allowed to retry
+		// immediately instead of leaving a healthy higher-priority line stuck
+		// on standby while lower-priority lines carry the stream.
+		if !res.canceled && ((res.mismatch && age < 5*time.Minute) || (res.ok && !refresh && age < verificationTTL) || (!res.mismatch && !res.ok && age < 3*time.Second)) {
 			m.verifyMu.Unlock()
 			return res
 		}
@@ -862,6 +866,9 @@ func (sc *adaptiveScheduler) startExitVerificationLocked(se *schedExit, now time
 	if sc.closed || (sc.ctx != nil && sc.ctx.Err() != nil) {
 		return false
 	}
+	if !force && now.Before(se.verifyRetryAfter) {
+		return false
+	}
 	if !force && se.verified && sc.canUseExitLocked(se, now) {
 		return false
 	}
@@ -937,10 +944,13 @@ func (sc *adaptiveScheduler) finishExitVerification(e *Exit, out verifyOutcome) 
 		sc.lastReason = fmt.Sprintf("P%d（%s）按需验证通过，允许参与聚合", se.e.Priority, se.e.Name)
 		sc.emit("schedule-verify-pass", sc.lastReason)
 	} else if out.canceled {
-		// Cancellation is not an entity mismatch and carries no penalty.
+		// Cancellation is not an entity mismatch and carries no penalty. Retry
+		// shortly so a transient cancellation cannot demote P2 behind P3/P4
+		// for the rest of the playback session.
 		se.validationResult = "canceled"
-		se.reason = "verification canceled; eligible again on next demand"
-		sc.emit("schedule-verify-cancel", fmt.Sprintf("P%d（%s）按需验证已取消，未判定内容不一致", se.e.Priority, se.e.Name))
+		se.verifyRetryAfter = now.Add(time.Second)
+		se.reason = "verification canceled; will retry automatically"
+		sc.emit("schedule-verify-cancel", fmt.Sprintf("P%d（%s）按需验证已取消，未判定内容不一致，将自动重试", se.e.Priority, se.e.Name))
 	} else if out.mismatch {
 		se.verifyState = "rejected"
 		se.reason = "excluded: " + out.reason
