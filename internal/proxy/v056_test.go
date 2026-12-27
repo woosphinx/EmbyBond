@@ -7,8 +7,8 @@ import (
 	"embybond/internal/config"
 )
 
-// v0.5.6: default allocation is supplement. P1 stays unlimited and every lower
-// active line is capped only to the remaining gap after higher-priority lines.
+// v0.5.6/0.5.13: default allocation is supplement. P1+P2 are the mandatory core
+// and stay unlimited; P3/P4 are capped only to the remaining gap after core capacity.
 func TestV056SupplementIsDefaultAndCapsOnlyLowerGaps(t *testing.T) {
 	sc, _, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
 		c.SafetyFactor = 1.5
@@ -45,13 +45,13 @@ func TestV056SupplementIsDefaultAndCapsOnlyLowerGaps(t *testing.T) {
 	if rep.GateTargetMbps < 59.9 || rep.GateTargetMbps > 60.1 {
 		t.Fatalf("gate target = %.2f, want 60", rep.GateTargetMbps)
 	}
-	// v0.5.7 capacity-aware supplement: P1 unlimited, P2 is capped by its
-	// reliable capacity (14), and P3 takes min(remaining gap 31, its capacity 20).
+	// P1+P2 are the baseline aggregation pair: both stay unlimited. P3 gets
+	// min(remaining gap after P1/P2 60-15-14=31, its capacity 20) = 20.
 	if g := rep.Exits[0].GateMbps; g != 0 || rep.Exits[0].GateState != "unlimited" {
 		t.Fatalf("P1 gate = %.1f state=%s, want unlimited", g, rep.Exits[0].GateState)
 	}
-	if g := rep.Exits[1].GateMbps; !almost(g, 14, 0.6) {
-		t.Fatalf("P2 supplement gate = %.1f, want 14", g)
+	if g := rep.Exits[1].GateMbps; g != 0 || rep.Exits[1].GateState != "unlimited" {
+		t.Fatalf("P2 core gate = %.1f state=%s, want unlimited", g, rep.Exits[1].GateState)
 	}
 	if g := rep.Exits[2].GateMbps; !almost(g, 20, 0.6) {
 		t.Fatalf("P3 supplement gate = %.1f, want 20", g)

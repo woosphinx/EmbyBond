@@ -62,41 +62,46 @@ func TestV055FullWindowHeadWaitDoesNotActivateLowerPriority(t *testing.T) {
 	base := sc.started
 	tt := base.Add(1100 * time.Millisecond)
 	setSchedInflight(sc, "A", conc)
+	setSchedInflight(sc, "B", conc)
 	setEffective(sc, "A", 10, tt)
-	setOrdered(sess, 10, tt)
-	sess.addHeadWait(1100 * time.Millisecond)
-	sc.evaluate(tt)
-
-	// Bring up P2 after a full UpgradeWait of saturated P1 and let its
-	// validation pass with a genuine delivery gain.
-	tt = tt.Add(1100 * time.Millisecond)
-	setSchedInflight(sc, "A", conc)
-	setEffective(sc, "A", 10, tt)
-	setOrdered(sess, 10, tt)
-	sess.addHeadWait(1100 * time.Millisecond)
-	sc.evaluate(tt)
-	tt = tt.Add(1100 * time.Millisecond)
-	setSchedInflight(sc, "A", conc)
-	setEffective(sc, "A", 10, tt)
+	setEffective(sc, "B", 5, tt)
 	setOrdered(sess, 10, tt)
 	sess.addHeadWait(1100 * time.Millisecond)
 	rep := sc.evaluate(tt)
-	if !exitActive(rep, "B") {
-		t.Fatalf("P2 should be active after sustained shortage: %+v", rep.Exits)
+
+	// Bring up optional P3 after sustained P1+P2 shortage and let its
+	// validation pass with a genuine delivery gain.
+	for i := 0; i < 8 && !exitActive(rep, "C"); i++ {
+		tt = tt.Add(400 * time.Millisecond)
+		setSchedInflight(sc, "A", conc)
+		setSchedInflight(sc, "B", conc)
+		setEffective(sc, "A", 10, tt)
+		setEffective(sc, "B", 5, tt)
+		setOrdered(sess, 10, tt)
+		sess.addHeadWait(400 * time.Millisecond)
+		rep = sc.evaluate(tt)
 	}
-	tt = tt.Add(2200 * time.Millisecond)
-	setSchedInflight(sc, "A", conc)
-	setSchedInflight(sc, "B", conc)
-	setEffective(sc, "A", 10, tt)
-	setEffective(sc, "B", 10, tt)
-	setOrdered(sess, 20, tt)
-	rep = sc.evaluate(tt)
-	if rep.Exits[1].ValidationResult != "passed" {
-		t.Fatalf("P2 validation should pass with real gain: %+v", rep.Exits)
+	if !exitActive(rep, "C") {
+		t.Fatalf("P3 should be active after sustained P1+P2 shortage: %+v", rep.Exits)
+	}
+	setSchedInflight(sc, "C", conc)
+	for i := 0; i < 8 && exitState(rep, "C") == "working"; i++ {
+		tt = tt.Add(500 * time.Millisecond)
+		setSchedInflight(sc, "A", conc)
+		setSchedInflight(sc, "B", conc)
+		setSchedInflight(sc, "C", conc)
+		setEffective(sc, "A", 10, tt)
+		setEffective(sc, "B", 10, tt)
+		setEffective(sc, "C", 10, tt)
+		setOrdered(sess, 30, tt)
+		rep = sc.evaluate(tt)
+	}
+	if rep.Exits[2].ValidationResult != "passed" {
+		t.Fatalf("P3 validation should pass with real gain: %+v", rep.Exits)
 	}
 
-	// Now a slow head chunk fills the window while P1 and P2 are both blocked
-	// (0 in-flight): ordered delivery is 0 and HOL wait is 100%, but P3/P4 must
+	// Now a slow head chunk fills the window while P1, P2 and P3 are all blocked
+	// (0 in-flight): ordered delivery is 0 and HOL wait is 100%, but P4 must
 	// not be activated.
 	win := int64(sc.cfg.WindowBytes())
 	sess.addBuffered(win)
@@ -105,20 +110,22 @@ func TestV055FullWindowHeadWaitDoesNotActivateLowerPriority(t *testing.T) {
 		tt = tt.Add(1100 * time.Millisecond)
 		setEffective(sc, "A", 5, tt)
 		setEffective(sc, "B", 5, tt)
+		setEffective(sc, "C", 5, tt)
 		setSchedInflight(sc, "A", 0)
 		setSchedInflight(sc, "B", 0)
+		setSchedInflight(sc, "C", 0)
 		setOrdered(sess, 0, tt)
 		sess.addHeadWait(1100 * time.Millisecond)
 		rep = sc.evaluate(tt)
-		if exitActive(rep, "C") || exitActive(rep, "D") {
-			t.Fatalf("full-window HOL wait must not activate P3/P4 (step %d): %+v", i, rep.Exits)
+		if exitActive(rep, "D") {
+			t.Fatalf("full-window HOL wait must not activate P4 (step %d): %+v", i, rep.Exits)
 		}
 	}
 }
 
-// v0.5.5: when the highest-priority line really is using all its concurrency
-// slots (P1 saturated) and the full window still waits on a slow head chunk,
-// the next priority line must be allowed to join after the normal upgrade wait.
+// v0.5.5: when the two baseline lines really are using all their concurrency
+// slots and the full window still waits on a slow head chunk, the next
+// priority line (P3) must be allowed to join after the normal upgrade wait.
 func TestV055FullWindowHeadWaitWithSaturatedTopUpgrades(t *testing.T) {
 	sc, _, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
 		c.StartWindowMS = 1000
@@ -133,21 +140,35 @@ func TestV055FullWindowHeadWaitWithSaturatedTopUpgrades(t *testing.T) {
 	sess.addBuffered(win)
 	defer sess.addBuffered(-win)
 	setSchedInflight(sc, "A", conc)
+	setSchedInflight(sc, "B", conc)
 	defer setSchedInflight(sc, "A", 0)
-	tt := base.Add(1100 * time.Millisecond)
+	defer setSchedInflight(sc, "B", 0)
+	ttEnd := base.Add(2400 * time.Millisecond)
 	var rep AdaptiveReport
-	for i := 0; i < 3; i++ {
-		setEffective(sc, "A", 15, tt)
-		setOrdered(sess, 10, tt)
-		sess.addHeadWait(1100 * time.Millisecond)
-		rep = sc.evaluate(tt)
-		if i < 2 && exitActive(rep, "B") {
-			t.Fatalf("P2 activated before UpgradeWait elapsed (step %d): %+v", i, rep.Exits)
+	activatedAt := time.Duration(-1)
+	for tick := base.Add(adaptiveEvalInterval); !tick.After(ttEnd); tick = tick.Add(adaptiveEvalInterval) {
+		setEffective(sc, "A", 15, tick)
+		setEffective(sc, "B", 5, tick)
+		setOrdered(sess, 10, tick)
+		sess.addHeadWait(adaptiveEvalInterval)
+		rep = sc.evaluate(tick)
+		if exitActive(rep, "C") {
+			activatedAt = tick.Sub(base)
+			break
 		}
-		tt = tt.Add(sc.observationWindowFor(sc.order[0], 15) + adaptiveEvalInterval)
 	}
-	if !exitActive(rep, "B") {
-		t.Fatalf("P2 must join when saturated P1 is still below target on a full-window HOL wait: %+v", rep.Exits)
+	// P1+P2 together deliver 20 Mbps against a 30 Mbps target. Head wait is
+	// evidenced once the 500ms wait history fills (~800ms); P3 must then respect
+	// both the 800ms saturation observation and the 1000ms UpgradeWait grace.
+	if activatedAt < 0 {
+		t.Fatalf("P3 must join when saturated P1+P2 are still below target on a full-window HOL wait: exits=%+v reason=%s demand=%s/%s progress=%s/%v wait=%.2f supply=%s upgrade=%s target=%.1f gate=%.1f",
+			rep.Exits, rep.Reason, rep.DemandState, rep.DemandDetail, rep.ProgressState, rep.ProgressAdvancing, rep.HeadWaitRatio, rep.SupplyState, rep.UpgradeState, rep.TargetMbps, rep.GateTargetMbps)
+	}
+	if activatedAt < 1600*time.Millisecond || activatedAt > 2200*time.Millisecond {
+		t.Fatalf("P3 joined at %v, want after observation + UpgradeWait (1600-2200ms)", activatedAt)
+	}
+	if !exitActive(rep, "A") || !exitActive(rep, "B") {
+		t.Fatalf("P1+P2 baseline must stay active when P3 joins: %+v", rep.Exits)
 	}
 }
 
@@ -164,31 +185,10 @@ func TestV055CapacitySatisfiedDoesNotActivateLowerPriority(t *testing.T) {
 	base := sc.started
 	tt := base.Add(1100 * time.Millisecond)
 	var rep AdaptiveReport
-	for i := 0; i < 3; i++ {
-		setSchedInflight(sc, "A", conc)
-		setEffective(sc, "A", 10, tt)
-		setOrdered(sess, 10, tt)
-		rep = sc.evaluate(tt)
-		tt = tt.Add(1100 * time.Millisecond)
-	}
-	if !exitActive(rep, "B") {
-		t.Fatalf("P2 should be active after sustained shortage: %+v", rep.Exits)
-	}
-	tt = tt.Add(1100 * time.Millisecond)
-	setSchedInflight(sc, "A", conc)
-	setSchedInflight(sc, "B", conc)
-	setEffective(sc, "A", 15, tt)
-	setEffective(sc, "B", 15, tt)
-	setOrdered(sess, 20, tt)
-	rep = sc.evaluate(tt)
-	if rep.Exits[1].ValidationResult != "passed" {
-		t.Fatalf("P2 validation should pass with real gain: %+v", rep.Exits)
-	}
 	// P1+P2 = 30 Mbps = 1.5x target. Ordered delivery dips to 20 Mbps for a
 	// couple of evaluations, but active capacity already meets target: don't
-	// add P3.
-	for i := 0; i < 2; i++ {
-		tt = tt.Add(1100 * time.Millisecond)
+	// add P3. Both P1 and P2 are the mandatory baseline pair.
+	for i := 0; i < 3; i++ {
 		setSchedInflight(sc, "A", conc)
 		setSchedInflight(sc, "B", conc)
 		setEffective(sc, "A", 15, tt)
@@ -198,6 +198,10 @@ func TestV055CapacitySatisfiedDoesNotActivateLowerPriority(t *testing.T) {
 		if exitActive(rep, "C") {
 			t.Fatalf("P3 must not activate while P1+P2 already deliver target capacity (step %d): %+v", i, rep.Exits)
 		}
+		if !exitActive(rep, "A") || !exitActive(rep, "B") {
+			t.Fatalf("P1+P2 baseline must remain active (step %d): %+v", i, rep.Exits)
+		}
+		tt = tt.Add(1100 * time.Millisecond)
 	}
 	setSchedInflight(sc, "A", 0)
 	setSchedInflight(sc, "B", 0)

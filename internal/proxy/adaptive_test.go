@@ -266,100 +266,55 @@ func TestAdaptivePriorityStrictOrderGapAndRecovery(t *testing.T) {
 	setProfile(sc, &MediaProfile{BitrateBps: 80_000_000, MediaSourceID: "ms1", ItemID: "item1"})
 	base := sc.started
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
-	rep := sc.evaluate(base)
-	if !exitActive(rep, "A") || exitActive(rep, "B") || exitActive(rep, "C") || exitActive(rep, "D") {
-		t.Fatalf("start should only activate P1: %+v", rep.Exits)
-	}
-	// Start window must pass before P2 is considered even with a shortage.
-	setEffective(sc, "A", 35, base.Add(500*time.Millisecond))
-	setOrdered(sess, 35, base.Add(500*time.Millisecond))
-	rep = sc.evaluate(base.Add(500 * time.Millisecond))
-	if exitActive(rep, "B") {
-		t.Fatal("P2 activated before start window elapsed")
-	}
-	// P1 35 Mbps alone is below the mandatory 80 Mbps target; after
-	// UpgradeWait P2 joins in validation state.
-	setEffective(sc, "A", 35, base.Add(1100*time.Millisecond))
-	setOrdered(sess, 35, base.Add(1100*time.Millisecond))
-	rep = sc.evaluate(base.Add(1100 * time.Millisecond))
-	if exitActive(rep, "B") {
-		t.Fatalf("P2 activated before shortage persisted: %+v", rep.Exits)
-	}
-	setEffective(sc, "A", 35, base.Add(2200*time.Millisecond))
-	setOrdered(sess, 35, base.Add(2200*time.Millisecond))
-	rep = sc.evaluate(base.Add(2200 * time.Millisecond))
-	if !exitActive(rep, "B") || exitActive(rep, "C") {
-		t.Fatalf("expected P2 only after shortage wait; got %+v", rep.Exits)
-	}
-	if rep.UpgradeState != "validating" {
-		t.Fatalf("upgrade state = %q want validating", rep.UpgradeState)
-	}
-	// Next evaluation sizes P2's token bucket to the remaining 45 Mbps gap.
-	setEffective(sc, "A", 35, base.Add(2500*time.Millisecond))
-	setEffective(sc, "B", 0, base.Add(2500*time.Millisecond))
-	setOrdered(sess, 63, base.Add(2500*time.Millisecond))
-	// v0.5.10: upgrade readiness observes full concurrency utilization over a
-	// continuous window, so keep P2's test workers saturated like a real run.
 	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
-	rep = sc.evaluate(base.Add(2500 * time.Millisecond))
-	p2 := schedExitByName(sc, "B")
-	if p2 == nil || p2.gate == nil {
-		t.Fatal("P2 gate missing")
+	rep := sc.evaluate(base)
+	if !exitActive(rep, "A") || !exitActive(rep, "B") || exitActive(rep, "C") || exitActive(rep, "D") {
+		t.Fatalf("P1+P2 must be the baseline aggregation pair at start: %+v", rep.Exits)
 	}
-	if got := p2.gate.currentRateMbps(); !almost(got, 45, 0.5) {
-		t.Fatalf("P2 gate = %.2f Mbps, want 45 (80-35): %+v", got, rep.Exits)
-	}
-	// P2 delivers 30 Mbps upstream and ordered rises to 63; validation window
-	// (2s) has not finished yet, so P3 must wait.
-	setEffective(sc, "A", 35, base.Add(3100*time.Millisecond))
-	setEffective(sc, "B", 30, base.Add(3100*time.Millisecond))
-	setOrdered(sess, 63, base.Add(3100*time.Millisecond))
-	rep = sc.evaluate(base.Add(3100 * time.Millisecond))
-	if !exitActive(rep, "B") || exitActive(rep, "C") {
-		t.Fatalf("C should stay standby during validation: %+v", rep.Exits)
-	}
-	// At +4200ms P2's validation finishes (beneficial: 35 -> 63 ordered).
-	// A new full UpgradeWait starts before considering P3.
-	setEffective(sc, "A", 35, base.Add(4200*time.Millisecond))
-	setEffective(sc, "B", 30, base.Add(4200*time.Millisecond))
-	setOrdered(sess, 63, base.Add(4200*time.Millisecond))
-	rep = sc.evaluate(base.Add(4200 * time.Millisecond))
-	if !exitActive(rep, "B") || exitActive(rep, "C") {
-		t.Fatalf("P3 must not join immediately after validation: %+v", rep.Exits)
-	}
-	setEffective(sc, "A", 35, base.Add(4600*time.Millisecond))
-	setEffective(sc, "B", 30, base.Add(4600*time.Millisecond))
-	setOrdered(sess, 63, base.Add(4600*time.Millisecond))
-	rep = sc.evaluate(base.Add(4600 * time.Millisecond))
+	// P1+P2 together deliver 60 Mbps, below the mandatory 80 Mbps target.
+	// P3 must wait for genuine sustained shortage, not join instantaneously.
+	setEffective(sc, "A", 35, base)
+	setEffective(sc, "B", 25, base)
+	setOrdered(sess, 60, base)
+	rep = sc.evaluate(base)
 	if exitActive(rep, "C") {
-		t.Fatalf("P3 activated before post-validation shortage wait: %+v", rep.Exits)
+		t.Fatalf("P3 joined before sustained P1+P2 shortage: %+v", rep.Exits)
 	}
-	setEffective(sc, "A", 35, base.Add(5300*time.Millisecond))
-	setEffective(sc, "B", 30, base.Add(5300*time.Millisecond))
-	setOrdered(sess, 63, base.Add(5300*time.Millisecond))
-	rep = sc.evaluate(base.Add(5300 * time.Millisecond))
+	setEffective(sc, "A", 35, base.Add(500*time.Millisecond))
+	setEffective(sc, "B", 25, base.Add(500*time.Millisecond))
+	setOrdered(sess, 60, base.Add(500*time.Millisecond))
+	rep = sc.evaluate(base.Add(500 * time.Millisecond))
+	if exitActive(rep, "C") {
+		t.Fatalf("P3 joined before UpgradeWait: %+v", rep.Exits)
+	}
+	// After the shortage persists through UpgradeWait and P1/P2 saturation
+	// observation, P3 joins while P4 stays standby.
+	setEffective(sc, "A", 35, base.Add(1100*time.Millisecond))
+	setEffective(sc, "B", 25, base.Add(1100*time.Millisecond))
+	setEffective(sc, "C", 0, base.Add(1100*time.Millisecond))
+	setOrdered(sess, 60, base.Add(1100*time.Millisecond))
+	rep = sc.evaluate(base.Add(1100 * time.Millisecond))
 	if !exitActive(rep, "C") || exitActive(rep, "D") {
-		t.Fatalf("expected P3 after P1+P2 gap persisted, P4 still standby: %+v", rep.Exits)
+		t.Fatalf("expected P3 after P1+P2 shortage persisted, P4 still standby: %+v", rep.Exits)
 	}
-	// P3's quota is exactly the remaining 15 Mbps.
-	setEffective(sc, "A", 35, base.Add(5600*time.Millisecond))
-	setEffective(sc, "B", 30, base.Add(5600*time.Millisecond))
-	setEffective(sc, "C", 0, base.Add(5600*time.Millisecond))
-	setOrdered(sess, 100, base.Add(5600*time.Millisecond))
-	rep = sc.evaluate(base.Add(5600 * time.Millisecond))
+	// P3's quota is the remaining gap: 80 - 35 - 25 = 20 Mbps.
+	setEffective(sc, "A", 35, base.Add(1400*time.Millisecond))
+	setEffective(sc, "B", 25, base.Add(1400*time.Millisecond))
+	setEffective(sc, "C", 0, base.Add(1400*time.Millisecond))
+	setOrdered(sess, 70, base.Add(1400*time.Millisecond))
+	rep = sc.evaluate(base.Add(1400 * time.Millisecond))
 	p3 := schedExitByName(sc, "C")
 	if p3 == nil || p3.gate == nil {
 		t.Fatal("P3 gate missing")
 	}
-	if got := p3.gate.currentRateMbps(); !almost(got, 15, 0.5) {
-		t.Fatalf("P3 gate = %.2f Mbps, want 15 (80-35-30): %+v", got, rep.Exits)
+	if got := p3.gate.currentRateMbps(); !almost(got, 20, 0.5) {
+		t.Fatalf("P3 gate = %.2f Mbps, want 20 (80-35-25): %+v", got, rep.Exits)
 	}
-	// Even if the low-priority line is very fast, P4 must not join when the
-	// target is already met.
-	for _, off := range []time.Duration{6500 * time.Millisecond, 7400 * time.Millisecond, 8000 * time.Millisecond} {
+	// P3 contributes enough to meet target; P4 must never be activated.
+	for _, off := range []time.Duration{2500 * time.Millisecond, 3500 * time.Millisecond, 4500 * time.Millisecond} {
 		tt := base.Add(off)
 		setEffective(sc, "A", 35, tt)
-		setEffective(sc, "B", 30, tt)
+		setEffective(sc, "B", 25, tt)
 		setEffective(sc, "C", 100, tt)
 		setOrdered(sess, 100, tt)
 		rep = sc.evaluate(tt)
@@ -367,60 +322,58 @@ func TestAdaptivePriorityStrictOrderGapAndRecovery(t *testing.T) {
 			t.Fatalf("fast P3 must not activate P4 when target met at %v: %+v", off, rep.Exits)
 		}
 	}
-	// P1 recovers to 85 Mbps alone; highest-priority lines now satisfy the
-	// target. A drain probe lowers P3's allowance to zero; after the recovery
-	// observe window P3 exits without entering cooldown.
+	// P1 recovers to 85 Mbps; P1+P2 satisfy the target. P3 is drained after
+	// the recovery observation, but P2 is the permanent aggregation floor and
+	// must remain active.
 	recStart := base.Add(9 * time.Second)
 	rep = sc.evaluate(recStart)
 	for _, off := range []time.Duration{2500 * time.Millisecond, 5000 * time.Millisecond, 9000 * time.Millisecond, 12500 * time.Millisecond, 13500 * time.Millisecond} {
 		tt := recStart.Add(off)
 		setEffective(sc, "A", 85, tt)
-		setEffective(sc, "B", 30, tt)
+		setEffective(sc, "B", 25, tt)
 		setEffective(sc, "C", 10, tt)
 		setOrdered(sess, 100, tt)
 		rep = sc.evaluate(tt)
 	}
-	// Drain started on the first evaluation at recStart; after 2s (at +2s)
-	// P3 is released.
 	for _, off := range []time.Duration{14000 * time.Millisecond, 14500 * time.Millisecond} {
 		tt := recStart.Add(off)
 		setEffective(sc, "A", 85, tt)
-		setEffective(sc, "B", 30, tt)
+		setEffective(sc, "B", 25, tt)
 		setEffective(sc, "C", 0, tt)
 		setOrdered(sess, 100, tt)
 		rep = sc.evaluate(tt)
 	}
 	if exitActive(rep, "C") || !exitActive(rep, "A") || !exitActive(rep, "B") {
-		t.Fatalf("P3 should leave after drain observation, P1/P2 remain: %+v", rep.Exits)
+		t.Fatalf("P3 should leave after drain observation, P1+P2 must remain: %+v", rep.Exits)
 	}
 	if st := exitState(rep, "C"); st != "standby" {
 		t.Fatalf("P3 state after downgrade = %q want standby (no cooldown): %+v", st, rep.Exits)
 	}
-	// Next drain probe targets P2 and releases it after another observation.
+	// Further ticks must never drain P2 because P1+P2 is the baseline pair.
 	probeB := recStart.Add(15 * time.Second)
-	for _, off := range []time.Duration{0, 5000 * time.Millisecond, 10000 * time.Millisecond, 10500 * time.Millisecond} {
+	for _, off := range []time.Duration{0, 5000 * time.Millisecond, 10000 * time.Millisecond, 15000 * time.Millisecond} {
 		tt := probeB.Add(off)
 		setEffective(sc, "A", 85, tt)
 		setEffective(sc, "B", 0, tt)
 		setOrdered(sess, 100, tt)
 		rep = sc.evaluate(tt)
+		if !exitActive(rep, "B") {
+			t.Fatalf("P2 must never be drained to standby: %+v", rep.Exits)
+		}
 	}
-	if exitActive(rep, "B") || exitActive(rep, "C") || !exitActive(rep, "A") {
-		t.Fatalf("only P1 should remain after recovery drain: %+v", rep.Exits)
-	}
-	if st := exitState(rep, "B"); st != "standby" {
-		t.Fatalf("P2 state after downgrade = %q want standby: %+v", st, rep.Exits)
+	if exitActive(rep, "C") || exitActive(rep, "D") || !exitActive(rep, "A") || !exitActive(rep, "B") {
+		t.Fatalf("steady state must be exactly P1+P2: %+v", rep.Exits)
 	}
 	evs := sc.s.events.recent()
 	kinds := map[string]int{}
 	for _, ev := range evs {
 		kinds[ev.Kind]++
 	}
-	if kinds["schedule-upgrade"] != 2 || kinds["schedule-downgrade"] != 2 {
-		t.Fatalf("schedule event counts = %+v, want 2 upgrades and 2 downgrades", kinds)
+	if kinds["schedule-upgrade"] != 1 || kinds["schedule-downgrade"] != 1 {
+		t.Fatalf("schedule event counts = %+v, want 1 upgrade and 1 downgrade", kinds)
 	}
-	if kinds["schedule-validate-pass"] != 2 {
-		t.Fatalf("expected 2 validation passes, events = %+v", kinds)
+	if kinds["schedule-validate-pass"] != 1 {
+		t.Fatalf("expected 1 validation pass, events = %+v", kinds)
 	}
 }
 
@@ -429,39 +382,46 @@ func TestAdaptiveDemandStatesDoNotUpgrade(t *testing.T) {
 	setProfile(sc, &MediaProfile{BitrateBps: 80_000_000, MediaSourceID: "ms1", ItemID: "item1"})
 	base := sc.started
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
+	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
 	// 1. Client backpressure: writer blocked >900ms with a full proxy window
-	// and no HOL wait while P1 is short.
+	// and no HOL wait while P1+P2 are short. The P1+P2 aggregation floor stays
+	// active, but optional P3 must not be activated from cached/no-demand state.
 	win := int64(sc.cfg.WindowBytes())
 	sess.addBuffered(win)
 	for i := 0; i < 4; i++ {
 		tt := base.Add(1500*time.Millisecond + time.Duration(i)*1200*time.Millisecond)
 		setEffective(sc, "A", 35, tt)
-		setOrdered(sess, 35, tt)
+		setEffective(sc, "B", 25, tt)
+		setOrdered(sess, 60, tt)
 		sess.writerBusyNano.Store(time.Now().Add(-1200 * time.Millisecond).UnixNano())
 		rep := sc.evaluate(tt)
 		if rep.DemandState != "backpressure" || rep.Backpressure != true {
 			t.Fatalf("expected backpressure, got %s / %+v", rep.DemandState, rep)
 		}
-		if exitActive(rep, "B") {
-			t.Fatalf("P2 activated under client backpressure: %+v", rep.Exits)
+		if !exitActive(rep, "A") || !exitActive(rep, "B") {
+			t.Fatalf("P1+P2 baseline must remain active: %+v", rep.Exits)
+		}
+		if exitActive(rep, "C") {
+			t.Fatalf("P3 activated under client backpressure: %+v", rep.Exits)
 		}
 	}
 	sess.writerBusyNano.Store(0)
 	sess.addBuffered(-win)
 
-	// 2. Paused playback must not trigger upgrades.
+	// 2. Paused playback must not trigger upgrades beyond the P1+P2 baseline.
 	paused := true
 	srv.profiles.updateProgress("192.0.2.10", ProgressUpdate{ItemID: "item1", MediaSourceID: "ms1", PlaySessionID: "ps1", Paused: &paused})
 	for i := 0; i < 4; i++ {
 		tt := base.Add(8*time.Second + time.Duration(i)*1200*time.Millisecond)
 		setEffective(sc, "A", 35, tt)
-		setOrdered(sess, 35, tt)
+		setEffective(sc, "B", 25, tt)
+		setOrdered(sess, 60, tt)
 		rep := sc.evaluate(tt)
 		if rep.DemandState != "paused" {
 			t.Fatalf("expected paused demand state, got %s", rep.DemandState)
 		}
-		if exitActive(rep, "B") {
-			t.Fatalf("P2 activated while paused: %+v", rep.Exits)
+		if exitActive(rep, "C") {
+			t.Fatalf("P3 activated while paused: %+v", rep.Exits)
 		}
 	}
 	paused = false
@@ -474,32 +434,39 @@ func TestAdaptiveDemandStatesDoNotUpgrade(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		tt := base.Add(14*time.Second + time.Duration(i)*1200*time.Millisecond)
 		setEffective(sc, "A", 35, tt)
-		setOrdered(sess, 35, tt)
+		setEffective(sc, "B", 25, tt)
+		setOrdered(sess, 60, tt)
 		rep := sc.evaluate(tt)
 		if rep.DemandState != "local_resource" || !rep.LocalResourceLimited {
 			t.Fatalf("expected local_resource, got %s / %+v", rep.DemandState, rep)
 		}
-		if exitActive(rep, "B") {
-			t.Fatalf("P2 activated under local resource pressure: %+v", rep.Exits)
+		if exitActive(rep, "C") {
+			t.Fatalf("P3 activated under local resource pressure: %+v", rep.Exits)
 		}
 	}
-	// 4. Once genuine demand is observed again, the pending gap is filled.
+	// 4. Once genuine demand is observed again, the pending gap is filled with P3.
 	srv.bufMu.Lock()
 	srv.bufUsed = 0
 	srv.bufMu.Unlock()
 	t1 := base.Add(20 * time.Second)
 	setEffective(sc, "A", 35, t1)
-	setOrdered(sess, 35, t1)
+	setEffective(sc, "B", 25, t1)
+	setOrdered(sess, 60, t1)
 	rep := sc.evaluate(t1)
 	if rep.DemandState != "demand" {
 		t.Fatalf("expected demand after clearing pressure, got %s", rep.DemandState)
 	}
-	t2 := t1.Add(sc.observationWindowFor(sc.order[0], 35) + adaptiveEvalInterval)
-	setEffective(sc, "A", 35, t2)
-	setOrdered(sess, 35, t2)
-	rep = sc.evaluate(t2)
-	if !exitActive(rep, "B") {
-		t.Fatalf("P2 should activate once genuine shortage persists: %+v", rep.Exits)
+	activated := exitActive(rep, "C")
+	for i := 1; i <= 10 && !activated; i++ {
+		tt := t1.Add(time.Duration(i) * adaptiveEvalInterval)
+		setEffective(sc, "A", 35, tt)
+		setEffective(sc, "B", 25, tt)
+		setOrdered(sess, 60, tt)
+		rep = sc.evaluate(tt)
+		activated = exitActive(rep, "C")
+	}
+	if !activated {
+		t.Fatalf("P3 should activate once genuine P1+P2 shortage persists: %+v", rep.Exits)
 	}
 }
 
@@ -507,11 +474,12 @@ func TestAdaptiveFailureCooldownAndRecoveryReAdmit(t *testing.T) {
 	sc, _, _ := newAdaptiveTestScheduler(t, 3, nil)
 	base := sc.started
 	a := schedExitByName(sc, "A").e
-	// P1 fails while active: P2 immediately takes over and P1 cools down.
+	// P1 fails while active: P2 remains and P3 is promoted as the second
+// mandatory healthy line to preserve the two-line aggregation floor.
 	sc.onExitFailure(a, false)
 	rep := sc.evaluate(base.Add(400 * time.Millisecond))
-	if exitActive(rep, "A") || !exitActive(rep, "B") {
-		t.Fatalf("failover should deactivate P1 and activate P2: %+v", rep.Exits)
+	if exitActive(rep, "A") || !exitActive(rep, "B") || !exitActive(rep, "C") {
+		t.Fatalf("failover should deactivate P1 and keep two healthy lines active: %+v", rep.Exits)
 	}
 	if st := exitState(rep, "A"); st != "cooldown" {
 		t.Fatalf("P1 state = %q want cooldown", st)
@@ -525,23 +493,20 @@ func TestAdaptiveFailureCooldownAndRecoveryReAdmit(t *testing.T) {
 	a.mu.Lock()
 	a.cooldownUntil = time.Now().Add(-time.Second)
 	a.mu.Unlock()
-	// First tick after cooldown only re-admits P1 above P2 (no traffic yet).
+	// First tick after cooldown re-admits recovered P1 above the active lines.
 	rep = sc.evaluate(base.Add(1600 * time.Millisecond))
 	if !exitActive(rep, "A") || !exitActive(rep, "B") {
-		t.Fatalf("recovered P1 should re-admit above active P2: %+v", rep.Exits)
+		t.Fatalf("recovered P1 should re-admit above active lines: %+v", rep.Exits)
 	}
-	// Next tick with measured P1=70 and P2=20 gives P2 a 10 Mbps gate.
+	// P1 and P2 are both unlimited core aggregation lines regardless of how
+	// much capacity P1 alone has; P3 is the optional tier above the floor.
 	tt := base.Add(2000 * time.Millisecond)
 	setEffective(sc, "A", 70, tt)
 	setEffective(sc, "B", 20, tt)
 	rep = sc.evaluate(tt)
-	// Recovered P1 becomes the unlimited top tier; P2 is limited again to gap.
 	bGate := schedExitByName(sc, "B").gate
-	if bGate == nil || bGate.isUnlimited() {
-		t.Fatalf("P2 gate should be limited again after P1 recovery: %+v", rep.Exits)
-	}
-	if got := bGate.currentRateMbps(); !almost(got, 10, 0.5) {
-		t.Fatalf("P2 remaining gate after P1 recovery = %.2f, want 10", got)
+	if bGate == nil || !bGate.isUnlimited() {
+		t.Fatalf("P2 is part of the P1+P2 baseline and must stay unlimited: %+v", rep.Exits)
 	}
 	// chooseExit never returns a cooling-down/unhealthy exit and respects slots.
 	got, err := sc.chooseExit(context.Background(), 1024)

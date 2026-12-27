@@ -23,20 +23,26 @@ func TestV052UnknownStartupNoProgressControlledUpgrade(t *testing.T) {
 	setOrdered(sess, 10, base.Add(100*time.Millisecond))
 	sc.evaluate(base.Add(100 * time.Millisecond))
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
+	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
 	setEffective(sc, "A", 10, base.Add(1200*time.Millisecond))
-	setOrdered(sess, 10, base.Add(1200*time.Millisecond))
+	setEffective(sc, "B", 10, base.Add(1200*time.Millisecond))
+	setOrdered(sess, 20, base.Add(1200*time.Millisecond))
 	advanceHeadWait(sess, sc, base.Add(1200*time.Millisecond), 900*time.Millisecond, 1500*time.Millisecond)
 	setEffective(sc, "A", 10, base.Add(2700*time.Millisecond))
-	setOrdered(sess, 10, base.Add(2700*time.Millisecond))
+	setEffective(sc, "B", 10, base.Add(2700*time.Millisecond))
+	setOrdered(sess, 20, base.Add(2700*time.Millisecond))
 	rep := advanceHeadWait(sess, sc, base.Add(2700*time.Millisecond), 900*time.Millisecond, 1500*time.Millisecond)
 	if !exitActive(rep, "B") {
-		t.Fatalf("startup with sustained HOL wait and real delivery should allow controlled upgrade: %+v detail=%s demand=%s progress=%s adv=%v wait=%.2f reason=%s", rep.Exits, rep.DemandDetail, rep.DemandState, rep.ProgressState, rep.ProgressAdvancing, rep.HeadWaitRatio, rep.Reason)
+		t.Fatalf("P1+P2 baseline should be active from the start: %+v", rep.Exits)
+	}
+	if !exitActive(rep, "C") {
+		t.Fatalf("startup with sustained HOL wait and real delivery should allow controlled upgrade above P1+P2: %+v detail=%s demand=%s progress=%s adv=%v wait=%.2f reason=%s", rep.Exits, rep.DemandDetail, rep.DemandState, rep.ProgressState, rep.ProgressAdvancing, rep.HeadWaitRatio, rep.Reason)
 	}
 	if rep.DemandDetail != "startup_buffer" && rep.DemandDetail != "no_progress" {
 		t.Fatalf("demand detail = %q", rep.DemandDetail)
 	}
-	if exitActive(rep, "C") {
-		t.Fatalf("only one controlled validation line should be added: %+v", rep.Exits)
+	if exitActive(rep, "D") {
+		t.Fatalf("only one controlled optional validation line should be added above P1+P2: %+v", rep.Exits)
 	}
 }
 
@@ -52,8 +58,11 @@ func TestV052UnknownNoProgressWithoutSupplyGapDoesNotUpgrade(t *testing.T) {
 		setEffective(sc, "A", 20, tt)
 		setOrdered(sess, 20, tt)
 		rep := advanceHeadWait(sess, sc, tt, 400*time.Millisecond, 1200*time.Millisecond)
-		if exitActive(rep, "B") {
-			t.Fatalf("no progress and no upstream supply gap must not add a line (step %d): %+v", i, rep.Exits)
+		if exitActive(rep, "C") {
+			t.Fatalf("no progress and no upstream supply gap must not add an optional tier (step %d): %+v", i, rep.Exits)
+		}
+		if !exitActive(rep, "A") || !exitActive(rep, "B") {
+			t.Fatalf("P1+P2 baseline must remain active (step %d): %+v", i, rep.Exits)
 		}
 	}
 }
@@ -68,59 +77,64 @@ func TestV052PerExitNoBenefitCooldownThenP3TakesOver(t *testing.T) {
 	setProfile(sc, &MediaProfile{BitrateBps: 70_000_000, MediaSourceID: "ms1", ItemID: "item1"})
 	tt := base.Add(1100 * time.Millisecond)
 	setEffective(sc, "A", 15, tt)
-	setOrdered(sess, 15, tt)
+	setEffective(sc, "B", 5, tt)
+	setOrdered(sess, 20, tt)
 	advanceProgress(sc, srv, 1)
 	rep := advanceHeadWait(sess, sc, tt, 400*time.Millisecond, 1000*time.Millisecond)
-	// Allow first upgrade window to open P2 validation.
+	// P1+P2 are the baseline pair; allow the first upgrade window to open P3
+	// validation as the first optional tier.
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
-	for i := 0; i < 6 && !exitActive(rep, "B"); i++ {
+	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
+	for i := 0; i < 10 && !exitActive(rep, "C"); i++ {
 		tt = tt.Add(350 * time.Millisecond)
 		setEffective(sc, "A", 15, tt)
-		setOrdered(sess, 15, tt)
+		setEffective(sc, "B", 5, tt)
+		setOrdered(sess, 20, tt)
 		rep = advanceHeadWait(sess, sc, tt, 400*time.Millisecond, 350*time.Millisecond)
 	}
-	if !exitActive(rep, "B") {
-		t.Fatalf("P2 should enter validation: %+v", rep.Exits)
+	if !exitActive(rep, "C") {
+		t.Fatalf("P3 should enter validation above P1+P2: %+v", rep.Exits)
 	}
-	p2 := schedExitByName(sc, "B")
-	p2.e.markCooldown(0)
-	// P2 is healthy but adds only 1 Mbps: ordered delivery does not improve.
-	for i := 0; i < 6 && exitState(rep, "B") == "working"; i++ {
-		tt = tt.Add(400 * time.Millisecond)
-		setEffective(sc, "A", 15, tt)
-		setEffective(sc, "B", 1, tt)
-		setOrdered(sess, 16, tt)
-		rep = advanceHeadWait(sess, sc, tt, 400*time.Millisecond, 400*time.Millisecond)
-	}
-	if exitActive(rep, "B") {
-		t.Fatalf("P2 should be rolled back after no-benefit validation: %+v", rep.Exits)
-	}
-	if p2.validationResult != "no_benefit" || p2.noBenefitCount < 1 || p2.noBenefitUntil.IsZero() {
-		t.Fatalf("P2 per-exit state = %+v", p2)
-	}
-	// P3 has real capacity: next healthy tier should be validated and take over
-	// while P2 remains in its own no-benefit cooldown.
 	p3 := schedExitByName(sc, "C")
 	p3.e.markCooldown(0)
-	for i := 0; i < 8 && !exitActive(rep, "C"); i++ {
+	// P3 is healthy but adds only 1 Mbps: ordered delivery does not improve.
+	for i := 0; i < 8 && exitState(rep, "C") == "working"; i++ {
 		tt = tt.Add(400 * time.Millisecond)
 		setEffective(sc, "A", 15, tt)
-		setEffective(sc, "B", 0, tt)
+		setEffective(sc, "B", 5, tt)
+		setEffective(sc, "C", 1, tt)
+		setOrdered(sess, 21, tt)
+		rep = advanceHeadWait(sess, sc, tt, 400*time.Millisecond, 400*time.Millisecond)
+	}
+	if exitActive(rep, "C") {
+		t.Fatalf("P3 should be rolled back after no-benefit validation: %+v", rep.Exits)
+	}
+	if p3.validationResult != "no_benefit" || p3.noBenefitCount < 1 || p3.noBenefitUntil.IsZero() {
+		t.Fatalf("P3 per-exit state = %+v", p3)
+	}
+	// P4 has real capacity: next healthy optional tier should be validated and
+	// take over while P3 remains in its own no-benefit cooldown.
+	p4 := schedExitByName(sc, "D")
+	p4.e.markCooldown(0)
+	for i := 0; i < 10 && !exitActive(rep, "D"); i++ {
+		tt = tt.Add(400 * time.Millisecond)
+		setEffective(sc, "A", 15, tt)
+		setEffective(sc, "B", 5, tt)
+		setEffective(sc, "C", 0, tt)
 		setOrdered(sess, 30, tt)
 		rep = advanceHeadWait(sess, sc, tt, 400*time.Millisecond, 400*time.Millisecond)
 	}
-	if !exitActive(rep, "C") || exitActive(rep, "B") {
-		t.Fatalf("P3 should take over while P2 is skipped in cooldown: %+v", rep.Exits)
+	if !exitActive(rep, "D") || exitActive(rep, "C") {
+		t.Fatalf("P4 should take over while P3 is skipped in cooldown: %+v", rep.Exits)
 	}
-	if exitState(rep, "B") != "cooldown" {
-		t.Fatalf("P2 state = %q want cooldown: %+v", exitState(rep, "B"), rep.Exits)
+	if !exitActive(rep, "A") || !exitActive(rep, "B") {
+		t.Fatalf("P1+P2 baseline must remain active: %+v", rep.Exits)
 	}
-	if exitActive(rep, "D") {
-		t.Fatalf("P4 must stay standby while target is satisfied: %+v", rep.Exits)
+	if exitState(rep, "C") != "cooldown" {
+		t.Fatalf("P3 state = %q want cooldown: %+v", exitState(rep, "C"), rep.Exits)
 	}
-	// Priority order never changes.
-	if p2.e.Priority != 2 || p3.e.Priority != 3 {
-		t.Fatalf("priority altered: P2=%d P3=%d", p2.e.Priority, p3.e.Priority)
+	if p3.e.Priority != 3 || p4.e.Priority != 4 {
+		t.Fatalf("priority altered: P3=%d P4=%d", p3.e.Priority, p4.e.Priority)
 	}
 }
 

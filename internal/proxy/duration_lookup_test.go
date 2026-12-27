@@ -167,8 +167,11 @@ func TestAdaptiveUnknownNoProgressDoesNotUpgrade(t *testing.T) {
 		if rep.ProgressAdvancing {
 			t.Fatalf("progress should not be considered advancing without updates: %+v", rep)
 		}
-		if exitActive(rep, "B") || exitActive(rep, "C") || exitActive(rep, "D") {
-			t.Fatalf("unknown bitrate without progress must stay on P1: %+v", rep.Exits)
+		if exitActive(rep, "C") || exitActive(rep, "D") {
+			t.Fatalf("unknown bitrate without progress beyond P1+P2 baseline must not activate optional tiers: %+v", rep.Exits)
+		}
+		if !exitActive(rep, "A") || !exitActive(rep, "B") {
+			t.Fatalf("P1+P2 baseline must stay active: %+v", rep.Exits)
 		}
 	}
 }
@@ -216,12 +219,12 @@ func TestAdaptiveLateDurationLookupConvergesToOneLine(t *testing.T) {
 	if rep.BitrateMbps < 10.79 || rep.BitrateMbps > 10.81 || rep.TargetMbps < 16.19 || rep.TargetMbps > 16.21 {
 		t.Fatalf("resolved bitrate=%.4f target=%.4f want 10.80/16.20", rep.BitrateMbps, rep.TargetMbps)
 	}
-	for _, name := range []string{"B", "C", "D"} {
+	for _, name := range []string{"C", "D"} {
 		if exitActive(rep, name) {
-			t.Fatalf("P1 (21 Mbps) covers resolved target; %s should be released: %+v", name, rep.Exits)
+			t.Fatalf("P1+P2 (21+12 Mbps) cover resolved target; %s should be released: %+v", name, rep.Exits)
 		}
 	}
-	if !exitActive(rep, "A") {
-		t.Fatalf("P1 must remain active: %+v", rep.Exits)
+	if !exitActive(rep, "A") || !exitActive(rep, "B") {
+		t.Fatalf("P1+P2 baseline must remain active: %+v", rep.Exits)
 	}
 }

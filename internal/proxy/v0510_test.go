@@ -543,7 +543,7 @@ func TestV0510D_ExplicitP2FailureAllowsP3(t *testing.T) {
 		if !p2.Active && (p2.State == "cooldown" || p2.State == "fault") {
 			failedP2 = true
 		}
-		if failedP2 && p3.Active && p3.GateMbps > 1 && p3.SessionBytes > 0 {
+		if failedP2 && p3.Active && (p3.GateMbps > 1 || p3.GateState == "unlimited") && p3.SessionBytes > 0 {
 			// Wait until the newly enabled P3 has actually delivered ordered
 			// bytes (out-of-order buffering can delay the first written chunk).
 			p3Rep = rep
@@ -559,8 +559,8 @@ func TestV0510D_ExplicitP2FailureAllowsP3(t *testing.T) {
 	}
 	last, _ := env.adaptiveSnapshot()
 	p3 := exitByName(last, "C")
-	if !p3.Active || p3.GateMbps <= 1 {
-		t.Fatalf("P3 should be active with a real quota after P2 fault: %+v", last.Exits)
+	if !p3.Active || (p3.GateMbps <= 1 && p3.GateState != "unlimited") {
+		t.Fatalf("P3 should be active with usable capacity after P2 fault: %+v", last.Exits)
 	}
 	if p3.SessionBytes <= 0 {
 		t.Fatalf("P3 active after fault but delivered no real media bytes: %+v", p3)

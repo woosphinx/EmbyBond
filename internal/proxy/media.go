@@ -241,6 +241,9 @@ func (s *Server) bufferStats() BufferStats {
 // exit, following only explicitly allow-listed HTTPS redirects.
 func (s *Server) mediaRoundTrip(ctx context.Context, e *Exit, m *mapping, method string, hdr http.Header) (*http.Response, error) {
 	cur := m.currentURL()
+	if cur == nil {
+		return nil, errors.New("media mapping URL unavailable")
+	}
 	for hop := 0; hop <= 3; hop++ {
 		if err := s.validateMediaURL(cur); err != nil {
 			return nil, err

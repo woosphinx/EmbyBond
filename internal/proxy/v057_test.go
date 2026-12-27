@@ -238,7 +238,8 @@ func TestV057BalancedWaterFillingAndUnknownCapacity(t *testing.T) {
 }
 
 func TestV057SupplementAllocatesByPriorityAndRemainingGap(t *testing.T) {
-	// Example 1: target 30, P1=15, P2=14, P3=20 -> 15/14/1/standby.
+	// Example 1: target 30, P1=15, P2=14, P3=20 -> P1/P2 unlimited core, P3 gets
+	// the remaining 1 Mbps gap, P4 standby.
 	sc, _, sess := newAdaptiveTestScheduler(t, 4, func(c *config.Config) {
 		c.AllocationMode = "supplement"
 		c.SafetyFactor = 1.0
@@ -261,14 +262,18 @@ func TestV057SupplementAllocatesByPriorityAndRemainingGap(t *testing.T) {
 	if rep.Exits[0].GateMbps != 0 || rep.Exits[0].GateState != "unlimited" {
 		t.Fatalf("P1 should be unlimited: %+v", rep.Exits[0])
 	}
-	if !almost(rep.Exits[1].GateMbps, 14, 0.3) || !almost(rep.Exits[2].GateMbps, 1, 0.3) {
-		t.Fatalf("supplement gates P2/P3 = %.2f/%.2f, want 14/1", rep.Exits[1].GateMbps, rep.Exits[2].GateMbps)
+	if rep.Exits[1].GateMbps != 0 || rep.Exits[1].GateState != "unlimited" {
+		t.Fatalf("P2 is part of the baseline pair and should be unlimited: %+v", rep.Exits[1])
+	}
+	if !almost(rep.Exits[2].GateMbps, 1, 0.3) {
+		t.Fatalf("supplement gate P3 = %.2f, want 1", rep.Exits[2].GateMbps)
 	}
 	if rep.Exits[3].Active {
 		t.Fatalf("P4 must stay standby, got %+v", rep.Exits[3])
 	}
 
-	// Example 2: target 30, P1=10, P2=25 -> P2 carries exactly 20.
+	// Example 2: target 30, P1=10, P2=25 -> both baseline lines are unlimited;
+	// their combined 35 Mbps covers the target without P3/P4.
 	sc2, _, sess2 := newAdaptiveTestScheduler(t, 4, func(c *config.Config) {
 		c.AllocationMode = "supplement"
 		c.SafetyFactor = 1.0
@@ -287,8 +292,8 @@ func TestV057SupplementAllocatesByPriorityAndRemainingGap(t *testing.T) {
 	setEffective(sc2, "A", 10, now2)
 	setEffective(sc2, "B", 25, now2)
 	rep2 := sc2.evaluate(now2)
-	if !almost(rep2.Exits[1].GateMbps, 20, 0.3) {
-		t.Fatalf("P2 supplement gate = %.2f, want 20", rep2.Exits[1].GateMbps)
+	if rep2.Exits[1].GateState != "unlimited" {
+		t.Fatalf("P2 baseline gate state = %s, want unlimited", rep2.Exits[1].GateState)
 	}
 	if rep2.Exits[2].Active || rep2.Exits[3].Active {
 		t.Fatalf("P3/P4 should stay standby: %+v %+v", rep2.Exits[2], rep2.Exits[3])
@@ -330,16 +335,15 @@ func TestV057SupplementQuotaLimitedSampleDoesNotLockCapacity(t *testing.T) {
 	sc.demandDetail = "normal_playback"
 
 	rep := sc.evaluate(now)
-	if rep.Exits[1].GateMbps < 4.9 {
-		t.Fatalf("P2 gate=%.2f, want bounded learning allowance >=5Mbps", rep.Exits[1].GateMbps)
+	if rep.Exits[1].GateState != "unlimited" {
+		t.Fatalf("P2 is core baseline and must stay unlimited, got %s", rep.Exits[1].GateState)
 	}
 	if !almost(rep.Exits[2].GateMbps, 12.5, 0.3) {
 		t.Fatalf("P3 gate=%.2f, want conservative gap 12.5Mbps", rep.Exits[2].GateMbps)
 	}
 
-	// P2 proves higher throughput under its quota. Its capacity estimate and
-	// allowance must climb while P3's conservative gap shrinks.
-	prevB := rep.Exits[1].GateMbps
+	// P2 proves higher throughput as a core line; its contribution reduces the
+	// remaining gap, so optional P3's conservative gate must shrink.
 	prevC := rep.Exits[2].GateMbps
 	for _, sample := range []float64{5, 8, 10} {
 		b := sc.order[1]
@@ -347,13 +351,12 @@ func TestV057SupplementQuotaLimitedSampleDoesNotLockCapacity(t *testing.T) {
 		setEffective(sc, "B", sample, now.Add(time.Second))
 		now = now.Add(time.Second)
 		rep = sc.evaluate(now)
-		if rep.Exits[1].GateMbps <= prevB {
-			t.Fatalf("P2 gate did not grow after sample %.1f: %.2f -> %.2f", sample, prevB, rep.Exits[1].GateMbps)
+		if rep.Exits[1].GateState != "unlimited" {
+			t.Fatalf("P2 core gate changed to %s", rep.Exits[1].GateState)
 		}
 		if rep.Exits[2].GateMbps >= prevC {
 			t.Fatalf("P3 conservative gate did not shrink after P2 sample %.1f: %.2f -> %.2f", sample, prevC, rep.Exits[2].GateMbps)
 		}
-		prevB = rep.Exits[1].GateMbps
 		prevC = rep.Exits[2].GateMbps
 	}
 }
@@ -466,7 +469,7 @@ func TestV057BalancedReallocatesSlowExitWithoutPrematureP4(t *testing.T) {
 }
 
 func TestV057BalancedDrainCanExitRecoveredLowerPriority(t *testing.T) {
-	sc, _, sess := newAdaptiveTestScheduler(t, 2, func(c *config.Config) {
+	sc, _, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
 		c.AllocationMode = "balanced"
 		c.SafetyFactor = 1.0
 		c.RecoveryObserveMS = 10000
@@ -477,15 +480,19 @@ func TestV057BalancedDrainCanExitRecoveredLowerPriority(t *testing.T) {
 	sc.mu.Lock()
 	a := sc.order[0]
 	b := sc.order[1]
-	a.active = true
-	b.active = true
-	a.enabledAt = base.Add(-time.Minute)
-	b.enabledAt = base.Add(-time.Minute)
-	b.limited = true
-	b.gate = &rateGate{burst: 64 * 1024}
+	cc := sc.order[2]
+	for _, se := range []*schedExit{a, b, cc} {
+		se.active = true
+		se.enabledAt = base.Add(-time.Minute)
+		se.limited = true
+		se.gate = &rateGate{burst: 64 * 1024}
+	}
 	setOrdered(sess, 35, base)
+	// P1+P2 are the permanent core; C is the optional third line that can be
+	// drained once the balanced plan shows the core covers demand.
 	a.capacityMbps, a.capacityConfidence, a.capacityUpdatedAt = 40, 1, base
-	b.capacityMbps, b.capacityConfidence, b.capacityUpdatedAt = 15, 1, base
+	b.capacityMbps, b.capacityConfidence, b.capacityUpdatedAt = 20, 1, base
+	cc.capacityMbps, cc.capacityConfidence, cc.capacityUpdatedAt = 15, 1, base
 	sc.mu.Unlock()
 
 	tt := base
@@ -493,11 +500,12 @@ func TestV057BalancedDrainCanExitRecoveredLowerPriority(t *testing.T) {
 	for i := 0; i < 16; i++ {
 		tt = tt.Add(time.Second)
 		setOrdered(sess, 35, tt)
-		setEffective(sc, "A", 15, tt)
+		setEffective(sc, "A", 20, tt)
 		setEffective(sc, "B", 15, tt)
+		setEffective(sc, "C", 0, tt)
 		sc.evaluate(tt)
 		sc.mu.Lock()
-		if sc.drain.active && sc.drain.target == b {
+		if sc.drain.active && sc.drain.target == cc {
 			draining = true
 		}
 		sc.mu.Unlock()
@@ -506,22 +514,29 @@ func TestV057BalancedDrainCanExitRecoveredLowerPriority(t *testing.T) {
 		}
 	}
 	if !draining {
-		t.Fatal("balanced mode never started controlled drain probe for recovered P1")
+		t.Fatal("balanced mode never started controlled drain probe for optional P3")
 	}
 	for i := 0; i < 14; i++ {
 		tt = tt.Add(time.Second)
 		setOrdered(sess, 35, tt)
-		setEffective(sc, "A", 30, tt)
-		setEffective(sc, "B", 0, tt)
+		setEffective(sc, "A", 20, tt)
+		setEffective(sc, "B", 15, tt)
+		setEffective(sc, "C", 0, tt)
 		sc.evaluate(tt)
 		sc.mu.Lock()
-		inactive := !b.active
+		inactive := !cc.active
 		sc.mu.Unlock()
 		if inactive {
+			sc.mu.Lock()
+			coreOK := a.active && b.active
+			sc.mu.Unlock()
+			if !coreOK {
+				t.Fatal("P1+P2 baseline must remain active after draining optional P3")
+			}
 			return
 		}
 	}
-	t.Fatal("lower-priority exit did not exit after recovered P1 sustained target")
+	t.Fatal("optional lower-priority exit did not exit after P1+P2 sustained target")
 }
 
 func TestV057HedgeAndRetryRespectConcurrencyAndBudget(t *testing.T) {
@@ -594,7 +609,7 @@ func TestV057HedgeAndRetryRespectConcurrencyAndBudget(t *testing.T) {
 }
 
 func TestV057GateStateDistinguishesZeroFromUnlimited(t *testing.T) {
-	sc, _, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
+	sc, _, sess := newAdaptiveTestScheduler(t, 4, func(c *config.Config) {
 		c.AllocationMode = "supplement"
 		c.SafetyFactor = 1.0
 	})
@@ -602,29 +617,35 @@ func TestV057GateStateDistinguishesZeroFromUnlimited(t *testing.T) {
 	now := time.Now()
 	setOrdered(sess, 40, now)
 	sc.mu.Lock()
-	a, b := sc.order[0], sc.order[1]
-	sc.order[0].active = true
-	sc.order[0].enabledAt = sc.started.Add(-time.Minute)
-	sc.order[1].active = true
-	// Keep the just-started lower line inside its cooldown so this test
-	// exercises gate-state reporting (zero vs unlimited) rather than the
-	// capacity-driven drain probe introduced in v0.5.10.
-	sc.order[1].enabledAt = sc.started
+	a, b, cc := sc.order[0], sc.order[1], sc.order[2]
+	a.active = true
+	a.enabledAt = sc.started.Add(-time.Minute)
+	b.active = true
+	b.enabledAt = sc.started.Add(-time.Minute)
+	cc.active = true
+	// Keep the optional line inside its dwell window so this test exercises
+	// gate-state reporting (zero vs unlimited) rather than the drain probe.
+	cc.enabledAt = sc.started
 	b.limited = true
 	b.gate = &rateGate{burst: 64 * 1024}
+	cc.limited = true
+	cc.gate = &rateGate{burst: 64 * 1024}
 	a.capacityMbps, a.capacityConfidence, a.capacityUpdatedAt = 30, 1, now
 	b.capacityMbps, b.capacityConfidence, b.capacityUpdatedAt = 0, 0, now
-	b.gate.resetForGap(now, false, 0)
+	cc.gate.resetForGap(now, false, 0)
 	sc.mu.Unlock()
 	rep := sc.evaluate(now)
 	if rep.Exits[0].GateState != "unlimited" {
 		t.Fatalf("P1 state=%s want unlimited", rep.Exits[0].GateState)
 	}
-	if rep.Exits[1].GateState != "zero" {
-		t.Fatalf("P2 assigned 0 should report zero, got %s (gate=%.2f)", rep.Exits[1].GateState, rep.Exits[1].GateMbps)
+	if rep.Exits[1].GateState != "unlimited" {
+		t.Fatalf("P2 core baseline state=%s want unlimited", rep.Exits[1].GateState)
 	}
-	if rep.Exits[2].GateState != "standby" {
-		t.Fatalf("inactive P3 state=%s want standby", rep.Exits[2].GateState)
+	if rep.Exits[2].GateState != "zero" {
+		t.Fatalf("optional P3 assigned 0 should report zero, got %s (gate=%.2f)", rep.Exits[2].GateState, rep.Exits[2].GateMbps)
+	}
+	if rep.Exits[3].GateState != "standby" {
+		t.Fatalf("inactive P4 state=%s want standby", rep.Exits[3].GateState)
 	}
 }
 
@@ -748,9 +769,11 @@ func TestV057ThrottledHTTPRangeIntegration(t *testing.T) {
 		t.Fatalf("steady overlap missing chunks: A=%d B=%d", steadyA, steadyB)
 	}
 	steadyRatio := float64(steadyA) / float64(steadyA+steadyB)
-	// P1 is throttled at 4Mbps and P2 is allocated ~8Mbps of the 12Mbps target.
-	if steadyRatio < 0.24 || steadyRatio > 0.43 {
-		t.Fatalf("steady actual byte share A=%.3f (A=%d B=%d), want ~0.33", steadyRatio, steadyA, steadyB)
+	// P1 and P2 are the permanent baseline pair and both run unlimited; with
+	// network caps 4Mbps and 20Mbps the steady byte share should reflect their
+	// natural 1:5 capacity ratio (~0.167 for P1), not an artificial P2 quota.
+	if steadyRatio < 0.10 || steadyRatio > 0.23 {
+		t.Fatalf("steady actual byte share A=%.3f (A=%d B=%d), want ~0.17 from P1 4Mbps / P2 20Mbps", steadyRatio, steadyA, steadyB)
 	}
 }
 
@@ -834,8 +857,13 @@ func TestV057VerifiedUpgradeCandidateActivatesWithoutSecondWait(t *testing.T) {
 			setEffective(sc, "A", 10, now)
 			setOrdered(sess, 10, now)
 			rep := sc.evaluate(now)
-			if exitActive(rep, "B") || exitActive(rep, "C") {
-				t.Fatalf("standby must wait for higher-priority B verification: %+v", rep.Exits)
+			if exitActive(rep, "B") {
+				t.Fatalf("unverified B must not join before verification: %+v", rep.Exits)
+			}
+			// P1+P2 is the baseline, but while B is still verifying the next
+			// usable verified line C takes the second core slot as a fallback.
+			if !exitActive(rep, "A") || !exitActive(rep, "C") {
+				t.Fatalf("fallback core P1+P3 should stay active while P2 verifies: %+v", rep.Exits)
 			}
 
 			if recovered {
@@ -850,11 +878,16 @@ func TestV057VerifiedUpgradeCandidateActivatesWithoutSecondWait(t *testing.T) {
 			active, validating, lower := b.active, sc.validation.active && sc.validation.candidate == b, c.active
 			sc.mu.Unlock()
 			if recovered {
-				if active || lower {
-					t.Fatal("verification must not activate standby after demand is satisfied")
+				// New baseline policy: P2 joins the permanent core even when
+				// P1 alone already covers demand; P3 is optional and can stay
+				// until its controlled drain window, so don't require it gone
+				// immediately here.
+				if !active || validating {
+					t.Fatalf("verified P2 must join the P1+P2 baseline after demand satisfied: active=%v validating=%v lower=%v", active, validating, lower)
 				}
-			} else if !active || !validating || lower {
-				t.Fatalf("verified P2 must join without another UpgradeWait; active=%v validating=%v lower=%v", active, validating, lower)
+			if !active && !validating {
+					t.Fatalf("verified P2 must join the P1+P2 baseline without another wait; active=%v validating=%v lower=%v", active, validating, lower)
+				}
 			}
 		})
 	}

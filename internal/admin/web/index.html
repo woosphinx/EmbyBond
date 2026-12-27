@@ -19,6 +19,7 @@ h1{font-size:26px;margin:0 0 4px;letter-spacing:.2px}
 .pill{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:rgba(255,255,255,.03);padding:6px 10px;border-radius:999px;font-size:12px;color:var(--muted)}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
 .dot.ok{background:var(--good);box-shadow:0 0 10px rgba(57,217,138,.6)}
+.dot.warn{background:var(--warn);box-shadow:0 0 10px rgba(255,184,77,.45)}
 .dot.bad{background:var(--bad)}
 .grid{display:grid;grid-template-columns:1.1fr .9fr;gap:18px}
 @media(max-width:860px){.grid{grid-template-columns:1fr}}
@@ -88,6 +89,44 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
 .authCard{width:100%;max-width:420px;background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:24px;box-shadow:var(--shadow)}
 .authCard h2{margin:0 0 6px;font-size:19px}
 .authCard .field{margin-top:14px}
+.tabs{display:flex;gap:8px;overflow-x:auto;padding:4px 0 14px;margin-bottom:4px;border-bottom:1px solid var(--line);scrollbar-width:thin}
+.tabBtn{flex:0 0 auto;background:transparent;border:1px solid transparent;color:var(--muted);box-shadow:none;padding:9px 14px;border-radius:10px;font-size:13.5px;font-weight:600}
+.tabBtn:hover{background:rgba(255,255,255,.04);transform:none;filter:none;color:var(--text)}
+.tabBtn.active{background:linear-gradient(135deg,rgba(91,157,255,.2),rgba(124,108,255,.16));border-color:rgba(91,157,255,.38);color:var(--text)}
+.tabPanel{display:none}
+.tabPanel.active{display:block}
+.dashTop{display:grid;grid-template-columns:minmax(280px,.85fr) minmax(0,1.15fr);gap:18px}
+.dashBottom{display:grid;grid-template-columns:minmax(220px,.55fr) minmax(0,1.45fr);gap:18px}
+@media(max-width:860px){.dashTop,.dashBottom{grid-template-columns:1fr}}
+.dashNodeSelect{margin-bottom:12px}
+.dashNodeDetails{background:var(--panel2);border:1px solid var(--line);border-radius:13px;padding:14px;min-height:132px}
+.dashNodeTitle{font-size:17px;font-weight:700;margin-bottom:8px;word-break:break-word}
+.dashNodeMeta{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.dashNodeLines{font-size:12.5px;color:var(--muted);line-height:1.8}
+.playStateRow{display:flex;align-items:center;gap:10px;font-size:19px;font-weight:700;margin:2px 0 16px}
+.playStateRow .dot{width:11px;height:11px}
+.metricGrid{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
+@media(max-width:560px){.metricGrid{grid-template-columns:1fr}}
+.metric{background:var(--panel2);border:1px solid var(--line);border-radius:13px;padding:13px 14px;min-width:0}
+.metricLabel{font-size:12px;color:var(--muted);margin-bottom:6px}
+.metricValue{font-size:22px;font-weight:750;letter-spacing:.2px;word-break:break-word}
+.metricSub{font-size:11.5px;color:var(--muted);margin-top:5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.targetBig{font-size:34px;font-weight:780;letter-spacing:.4px;margin:4px 0 8px;color:#dbe8ff}
+.targetSub{font-size:12.5px;color:var(--muted);line-height:1.7}
+.nodeStatusGrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+@media(max-width:640px){.nodeStatusGrid{grid-template-columns:1fr}}
+.nodeStatusCard{background:var(--panel2);border:1px solid var(--line);border-radius:13px;padding:12px 13px;min-width:0}
+.nodeStatusCard.working{border-color:rgba(57,217,138,.35);background:rgba(57,217,138,.05)}
+.nodeStatusHead{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px}
+.nodeStatusHead .pri{font-weight:750;color:var(--accent);font-size:13px}
+.nodeStatusName{font-size:13.5px;font-weight:650;margin-bottom:6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nodeStatusMetrics{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--muted)}
+.nodeStatusMetrics b{color:var(--text);font-weight:650}
+.modalOverlay{position:fixed;inset:0;background:rgba(6,11,22,.82);backdrop-filter:blur(8px);display:flex;align-items:center;justify-content:center;z-index:998;padding:18px}
+.modalOverlay.hidden{display:none}
+.modalCard{width:100%;max-width:480px;background:var(--panel);border:1px solid var(--line);border-radius:18px;padding:22px;box-shadow:var(--shadow)}
+.modalHead{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+.modalHead h2{font-size:17px;margin:0}
 </style>
 </head>
 <body>
@@ -153,245 +192,331 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
   <header>
     <div>
       <h1>EmbyBond 管理面板</h1>
-      <div class="sub">1～4 条 PassWall 线路池 · 按优先级逐级启用 · 媒体码率感知的自适应带宽聚合。页面仅用于家庭局域网管理。</div>
+      <div class="sub">媒体码率感知的多线路自适应聚合 · 家庭局域网管理</div>
     </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;align-items:center">
       <span class="pill"><span id="dotProxy" class="dot"></span><span id="txtProxy">主服务</span></span>
       <span class="pill"><span id="dotExits" class="dot"></span><span id="txtExits">专用线路</span></span>
       <button class="ghost small" id="logoutBtn" style="display:none">退出登录</button>
     </div>
   </header>
 
-  <div class="grid">
-    <div>
-      <div class="card" id="curCard">
-        <h2><span class="num">▶</span> 当前服务</h2>
-        <div class="current">
-          <div class="sub" style="margin-bottom:4px">本地 Emby 客户端填写这个地址</div>
-          <div class="url" id="embyUrl">加载中…</div>
-          <div class="btns" style="margin-top:10px">
-            <button class="ghost small" id="copyBtn">复制地址</button>
-            <span style="color:var(--muted);font-size:12px;align-self:center">详细状态仅限路由器本机 / 管理端查看</span>
-          </div>
-        </div>
-        <div class="kv">
-          <div class="k">调度模式</div><div id="curMode">—</div>
-          <div class="k">线路池</div><div id="curExits">—</div>
-          <div class="k">Emby 服务器</div><div id="curOrigin">—</div>
-          <div class="k">媒体域名</div><div id="curHosts">—</div>
-          <div class="k">专用引擎</div><div id="curEngine">—</div>
-        </div>
-      </div>
+  <nav class="tabs" id="mainTabs" aria-label="管理页面导航">
+    <button class="tabBtn active" type="button" data-tab="overview">总览</button>
+    <button class="tabBtn" type="button" data-tab="nodes">节点与线路</button>
+    <button class="tabBtn" type="button" data-tab="server">服务器与测试</button>
+    <button class="tabBtn" type="button" data-tab="scheduling">调度策略</button>
+    <button class="tabBtn" type="button" data-tab="sessions">播放详情</button>
+    <button class="tabBtn" type="button" data-tab="traffic">流量统计</button>
+    <button class="tabBtn" type="button" data-tab="diagnostics">诊断与帮助</button>
+  </nav>
 
+  <section class="tabPanel active" id="tab-overview">
+    <div class="dashTop">
       <div class="card">
-        <h2><span class="num">1</span> 线路池与优先级（最多 4 条）</h2>
-        <p class="hint">从上到下即优先级 P1 → P4。P1 最高：只有 P1 无法满足媒体目标带宽时，系统才会按顺序启用 P2 / P3 / P4 补充缺口；高优先级线路恢复后会自动退出不需要的低优先级线路。可停用某条线路或调整顺序。</p>
-        <div id="exitRows" style="margin-top:12px"></div>
+        <h2><span class="num">◈</span> 选择节点</h2>
+        <label for="dashNodeSelect">当前线路槽位</label>
+        <select id="dashNodeSelect" class="dashNodeSelect"></select>
+        <div class="dashNodeDetails" id="dashNodeDetails">
+          <span class="hint">正在读取节点信息…</span>
+        </div>
         <div class="btns">
-          <button class="ghost small" id="addExitBtn" type="button">＋ 添加线路</button>
-          <span class="hint">最多 4 条；未启用的线路不会启动专用进程，也不消耗内存。</span>
+          <button id="changeNodeBtn" type="button">更改节点</button>
+          <span class="hint" id="changeNodeHint"></span>
         </div>
-        <p class="hint" id="nodeHint" style="margin-top:10px">正在读取 PassWall 节点…</p>
       </div>
 
       <div class="card">
-        <h2><span class="num">2</span> Emby 服务器与本地端口</h2>
-        <div class="field">
-          <label for="serverHost">Emby 服务器地址（主机名或完整 https 地址）</label>
-          <input id="serverHost" type="text" placeholder="例如 emby.example.com 或 https://emby.example.com/emby" autocomplete="off">
-        </div>
-        <div class="row3">
-          <div class="field">
-            <label for="serverPort">服务器端口</label>
-            <input id="serverPort" type="number" min="1" max="65535" value="443">
+        <h2><span class="num">▶</span> 当前播放</h2>
+        <div class="playStateRow"><span class="dot" id="playStateDot"></span><span id="playStateText">未播放</span></div>
+        <div class="metricGrid">
+          <div class="metric">
+            <div class="metricLabel">视频码流</div>
+            <div class="metricValue" id="dashBitrate">—</div>
+            <div class="metricSub" id="dashBitrateSub">等待播放</div>
           </div>
-          <div class="field">
-            <label for="serverPath">服务器路径</label>
-            <input id="serverPath" type="text" placeholder="可留空，例如 /emby" value="">
+          <div class="metric">
+            <div class="metricLabel">视频原始大小</div>
+            <div class="metricValue" id="dashSize">—</div>
+            <div class="metricSub" id="dashSizeSub">媒体总长度</div>
           </div>
-          <div class="field">
-            <label for="listenPort">本地聚合端口</label>
-            <input id="listenPort" type="number" min="1024" max="65535" placeholder="8098">
+          <div class="metric">
+            <div class="metricLabel">实际有序交付</div>
+            <div class="metricValue" id="dashDelivery">—</div>
+            <div class="metricSub">近 3 秒</div>
           </div>
         </div>
-        <div class="btns" style="margin-top:-2px">
-          <button class="ghost small" id="suggestBtn" type="button">使用推荐空闲端口</button>
-          <button class="ghost small" id="checkBtn" type="button">检测端口</button>
-          <span class="hint" id="portMsg"></span>
-        </div>
-        <div class="field" style="margin-top:14px">
-          <label for="mediaHosts">媒体域名白名单（每行一个；测试成功后会自动填入）</label>
-          <textarea id="mediaHosts" placeholder="strm.example.com"></textarea>
-        </div>
-        <label class="hint" id="aggregateWrap" style="display:flex;align-items:center;gap:8px;cursor:pointer">
-          <input type="checkbox" id="aggregate" checked style="width:auto"> 启用多线路聚合（传统模式的兼容开关；取消后仅普通转发）
-        </label>
       </div>
+    </div>
 
+    <div class="dashBottom">
       <div class="card">
-        <h2><span class="num">3</span> 调度策略与码率目标</h2>
-        <div class="row">
-          <div class="field">
-            <label for="mode">聚合模式</label>
-            <select id="mode">
-              <option value="smart">智能优先级（推荐）：读取实际媒体码率并动态补缺口</option>
-              <option value="fixed">固定目标：始终以指定目标带宽拉流</option>
-              <option value="legacy">传统并行：原有双/多线路同时并行（兼容旧行为）</option>
-            </select>
-          </div>
-          <div class="field" id="targetModeField">
-            <label for="targetMode">目标策略（智能模式）</label>
-            <select id="targetMode">
-              <option value="moderate">稳健（安全系数 1.2）</option>
-              <option value="balanced">均衡（安全系数 1.5，建议默认）</option>
-              <option value="fast">快速缓冲（安全系数 2.0）</option>
-              <option value="custom">自定义倍率</option>
-            </select>
-          </div>
+        <h2><span class="num">◎</span> 目标码流</h2>
+        <div class="targetBig" id="dashTarget">—</div>
+        <div class="targetSub" id="dashTargetSub">开始播放后显示动态目标码流</div>
+      </div>
+      <div class="card">
+        <h2><span class="num">▦</span> 节点工作状态</h2>
+        <div id="dashNodeStatus" class="nodeStatusGrid">
+          <span class="hint">正在读取线路状态…</span>
         </div>
-        <div class="row">
-          <div class="field" id="allocationModeField">
-            <label for="allocationMode">带宽分配方式</label>
-            <select id="allocationMode">
-              <option value="supplement">优先级补足（默认）：先跑满 P1，再由 P2/P3/P4 依次补缺口</option>
-              <option value="balanced">均等分摊：在已启用线路之间平均分配目标带宽</option>
-            </select>
-            <span class="hint">补足模式优先用满高优先级线路（如 P1、P2），低优先级线路只补剩余缺口；均等分摊会把目标带宽平均分给当前已启用线路。无论哪种方式，都按 P1→P2→P3→P4 逐级启用。</span>
-          </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="tabPanel" id="tab-nodes">
+    <div class="card">
+      <h2><span class="num">1</span> 线路池与优先级（最多 4 条）</h2>
+      <p class="hint">从上到下即优先级 P1 → P4。P1 和 P2 是基础聚合，只要健康就共同取流；超过基础能力的缺口才按顺序由 P3 / P4 补足。高优先级线路恢复后会按 P4 → P3 的顺序退出不需要的低优先级线路。可停用某条线路或调整顺序。</p>
+      <div id="exitRows" style="margin-top:12px"></div>
+      <div class="btns">
+        <button class="ghost small" id="addExitBtn" type="button">＋ 添加线路</button>
+        <span class="hint">最多 4 条；未启用的线路不会启动专用进程，也不消耗内存。</span>
+      </div>
+      <p class="hint" id="nodeHint" style="margin-top:10px">正在读取 PassWall 节点…</p>
+    </div>
+  </section>
+
+  <section class="tabPanel" id="tab-server">
+    <div class="card" id="curCard">
+      <h2><span class="num">▶</span> 当前服务</h2>
+      <div class="current">
+        <div class="sub" style="margin-bottom:4px">本地 Emby 客户端填写这个地址</div>
+        <div class="url" id="embyUrl">加载中…</div>
+        <div class="btns" style="margin-top:10px">
+          <button class="ghost small" id="copyBtn">复制地址</button>
+          <span style="color:var(--muted);font-size:12px;align-self:center">详细状态仅限路由器本机 / 管理端查看</span>
         </div>
-        <div class="row4">
-          <div class="field" id="safetyField">
-            <label for="safetyFactor">安全倍率</label>
-            <input id="safetyFactor" type="number" min="1" max="3" step="0.05" placeholder="1.5">
-          </div>
-          <div class="field">
-            <label for="fallbackBitrate">未知码率初始参考（Mbps）</label>
-            <input id="fallbackBitrate" type="number" min="1" max="500" step="1" placeholder="80">
-            <span class="hint">仅用于未知码率时的初始估算；不会强制拉满，也不等于真实码率。</span>
-          </div>
-          <div class="field">
-            <label for="maxTarget">目标上限（Mbps，0=不限）</label>
-            <input id="maxTarget" type="number" min="0" max="1000" step="1" placeholder="0">
-          </div>
-          <div class="field" id="fixedTargetField">
-            <label for="fixedTarget">固定目标带宽（Mbps）</label>
-            <input id="fixedTarget" type="number" min="1" max="1000" step="1" placeholder="80">
-          </div>
+      </div>
+      <div class="kv">
+        <div class="k">调度模式</div><div id="curMode">—</div>
+        <div class="k">线路池</div><div id="curExits">—</div>
+        <div class="k">Emby 服务器</div><div id="curOrigin">—</div>
+        <div class="k">媒体域名</div><div id="curHosts">—</div>
+        <div class="k">专用引擎</div><div id="curEngine">—</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2><span class="num">2</span> Emby 服务器与本地端口</h2>
+      <div class="field">
+        <label for="serverHost">Emby 服务器地址（主机名或完整 https 地址）</label>
+        <input id="serverHost" type="text" placeholder="例如 emby.example.com 或 https://emby.example.com/emby" autocomplete="off">
+      </div>
+      <div class="row3">
+        <div class="field">
+          <label for="serverPort">服务器端口</label>
+          <input id="serverPort" type="number" min="1" max="65535" value="443">
         </div>
         <div class="field">
-          <label for="entityValidation">无 ETag 媒体源的实体校验（高级）</label>
-          <select id="entityValidation">
-            <option value="strict">严格（默认）：必须有强 ETag，否则只走单线路</option>
-            <option value="sampled">采样校验：比对首/中/尾各 64 KiB 后允许多线路聚合</option>
+          <label for="serverPath">服务器路径</label>
+          <input id="serverPath" type="text" placeholder="可留空，例如 /emby" value="">
+        </div>
+        <div class="field">
+          <label for="listenPort">本地聚合端口</label>
+          <input id="listenPort" type="number" min="1024" max="65535" placeholder="8098">
+        </div>
+      </div>
+      <div class="btns" style="margin-top:-2px">
+        <button class="ghost small" id="suggestBtn" type="button">使用推荐空闲端口</button>
+        <button class="ghost small" id="checkBtn" type="button">检测端口</button>
+        <span class="hint" id="portMsg"></span>
+      </div>
+      <div class="field" style="margin-top:14px">
+        <label for="mediaHosts">媒体域名白名单（每行一个；测试成功后会自动填入）</label>
+        <textarea id="mediaHosts" placeholder="strm.example.com"></textarea>
+      </div>
+      <label class="hint" id="aggregateWrap" style="display:flex;align-items:center;gap:8px;cursor:pointer">
+        <input type="checkbox" id="aggregate" checked style="width:auto"> 启用多线路聚合（传统模式的兼容开关；取消后仅普通转发）
+      </label>
+    </div>
+
+    <div class="card">
+      <h2><span class="num">4</span> 先测试服务器是否支持聚合</h2>
+      <p class="hint">测试会在路由器临时启动一套独立线路进程（不会打断当前播放），登录你的 Emby 账号，找到一个视频并验证所有已启用线路能否并行、正确地读取同一段数据。账号密码只用于本次测试，不会保存，也不会写入日志。</p>
+      <div class="row" style="margin-top:14px">
+        <div class="field">
+          <label for="testUser">Emby 用户名</label>
+          <input id="testUser" type="text" autocomplete="username" placeholder="仅测试使用">
+        </div>
+        <div class="field">
+          <label for="testPass">Emby 密码</label>
+          <input id="testPass" type="password" autocomplete="current-password" placeholder="仅测试使用，不会保存">
+        </div>
+      </div>
+      <div class="btns">
+        <button id="testBtn" type="button">测试线路与 Emby 聚合支持</button>
+        <span class="hint" id="testHint"></span>
+      </div>
+      <div id="testResult"></div>
+    </div>
+
+    <div class="card">
+      <h2><span class="num">5</span> 保存并应用</h2>
+      <div class="btns">
+        <button id="applyBtn" type="button">保存并应用配置</button>
+        <span class="hint" id="applyHint">应用时只会重启 EmbyBond 自己的服务，不会改动 PassWall 节点或规则；失败会自动回滚到修改前配置。</span>
+      </div>
+      <div id="applyResult"></div>
+    </div>
+  </section>
+
+  <section class="tabPanel" id="tab-scheduling">
+    <div class="card">
+      <h2><span class="num">3</span> 调度策略与码率目标</h2>
+      <div class="row">
+        <div class="field">
+          <label for="mode">聚合模式</label>
+          <select id="mode">
+            <option value="smart">智能优先级（推荐）：读取实际媒体码率并动态补缺口</option>
+            <option value="fixed">固定目标：始终以指定目标带宽拉流</option>
+            <option value="legacy">传统并行：原有双/多线路同时并行（兼容旧行为）</option>
           </select>
-          <span class="hint">部分自建 Emby 或对象存储不返回 ETag / 修改时间。严格模式在这些源站只会单线路转发；采样校验可以启用多线路聚合，但无法识别播放途中源文件被替换的情况。不确定时先用严格模式测试。</span>
         </div>
-        <details>
-          <summary>高级时序参数（默认即可；单位为毫秒）</summary>
-          <div class="row4" style="margin-top:10px">
-            <div class="field"><label for="startWindow">启动观察窗口</label><input id="startWindow" type="number" min="1000" max="30000" step="100" placeholder="2500"></div>
-            <div class="field"><label for="upgradeWait">缺口持续后升级等待</label><input id="upgradeWait" type="number" min="1000" max="60000" step="100" placeholder="3500"></div>
-            <div class="field"><label for="recoveryObserve">高优先级恢复观察</label><input id="recoveryObserve" type="number" min="10000" max="120000" step="500" placeholder="18000"></div>
-            <div class="field"><label for="cooldown">失败线路冷却</label><input id="cooldown" type="number" min="1000" max="120000" step="1000" placeholder="20000"></div>
-          </div>
-          <span class="hint">P1 满足目标时不会启用 P2；缺口持续超过“升级等待”才逐级启用并验证收益；高优先级恢复并满足目标后，低优先级线路经过“高优先级恢复观察”退线观察后退出（不再进入失败冷却）。</span>
-        </details>
+        <div class="field" id="targetModeField">
+          <label for="targetMode">目标策略（智能模式）</label>
+          <select id="targetMode">
+            <option value="moderate">稳健（安全系数 1.2）</option>
+            <option value="balanced">均衡（安全系数 1.5，建议默认）</option>
+            <option value="fast">快速缓冲（安全系数 2.0）</option>
+            <option value="custom">自定义倍率</option>
+          </select>
+        </div>
       </div>
-
-      <div class="card">
-        <h2><span class="num">4</span> 先测试服务器是否支持聚合</h2>
-        <p class="hint">测试会在路由器临时启动一套独立线路进程（不会打断当前播放），登录你的 Emby 账号，找到一个视频并验证所有已启用线路能否并行、正确地读取同一段数据。账号密码只用于本次测试，不会保存，也不会写入日志。</p>
-        <div class="row" style="margin-top:14px">
-          <div class="field">
-            <label for="testUser">Emby 用户名</label>
-            <input id="testUser" type="text" autocomplete="username" placeholder="仅测试使用">
-          </div>
-          <div class="field">
-            <label for="testPass">Emby 密码</label>
-            <input id="testPass" type="password" autocomplete="current-password" placeholder="仅测试使用，不会保存">
-          </div>
+      <div class="row">
+        <div class="field" id="allocationModeField">
+          <label for="allocationMode">带宽分配方式</label>
+          <select id="allocationMode">
+            <option value="supplement">优先级补足（默认）：先跑满 P1+P2，再由 P3/P4 依次补缺口</option>
+            <option value="balanced">均等分摊：在已启用线路之间平均分配目标带宽</option>
+          </select>
+          <span class="hint">补足模式优先用满高优先级线路（P1、P2 为基础聚合），P3/P4 只补剩余缺口；均等分摊会把目标带宽平均分给当前已启用线路。</span>
         </div>
-        <div class="btns">
-          <button id="testBtn" type="button">测试线路与 Emby 聚合支持</button>
-          <span class="hint" id="testHint"></span>
-        </div>
-        <div id="testResult"></div>
       </div>
-
-      <div class="card">
-        <h2><span class="num">5</span> 保存并应用</h2>
-        <div class="btns">
-          <button id="applyBtn" type="button">保存并应用配置</button>
-          <span class="hint" id="applyHint">应用时只会重启 EmbyBond 自己的服务，不会改动 PassWall 节点或规则；失败会自动回滚到修改前配置。</span>
+      <div class="row4">
+        <div class="field" id="safetyField">
+          <label for="safetyFactor">安全倍率</label>
+          <input id="safetyFactor" type="number" min="1" max="3" step="0.05" placeholder="1.5">
         </div>
-        <div id="applyResult"></div>
+        <div class="field">
+          <label for="fallbackBitrate">未知码率初始参考（Mbps）</label>
+          <input id="fallbackBitrate" type="number" min="1" max="500" step="1" placeholder="80">
+          <span class="hint">仅用于未知码率时的初始估算；不会强制拉满，也不等于真实码率。</span>
+        </div>
+        <div class="field">
+          <label for="maxTarget">目标上限（Mbps，0=不限）</label>
+          <input id="maxTarget" type="number" min="0" max="1000" step="1" placeholder="0">
+        </div>
+        <div class="field" id="fixedTargetField">
+          <label for="fixedTarget">固定目标带宽（Mbps）</label>
+          <input id="fixedTarget" type="number" min="1" max="1000" step="1" placeholder="80">
+        </div>
+      </div>
+      <div class="field">
+        <label for="entityValidation">无 ETag 媒体源的实体校验（高级）</label>
+        <select id="entityValidation">
+          <option value="strict">严格（默认）：必须有强 ETag，否则只走单线路</option>
+          <option value="sampled">采样校验：比对首/中/尾各 64 KiB 后允许多线路聚合</option>
+        </select>
+        <span class="hint">部分自建 Emby 或对象存储不返回 ETag / 修改时间。严格模式在这些源站只会单线路转发；采样校验可以启用多线路聚合，但无法识别播放途中源文件被替换的情况。不确定时先用严格模式测试。</span>
+      </div>
+      <details>
+        <summary>高级时序参数（默认即可；单位为毫秒）</summary>
+        <div class="row4" style="margin-top:10px">
+          <div class="field"><label for="startWindow">启动观察窗口</label><input id="startWindow" type="number" min="1000" max="30000" step="100" placeholder="2500"></div>
+          <div class="field"><label for="upgradeWait">缺口持续后升级等待</label><input id="upgradeWait" type="number" min="1000" max="60000" step="100" placeholder="3500"></div>
+          <div class="field"><label for="recoveryObserve">高优先级恢复观察</label><input id="recoveryObserve" type="number" min="10000" max="120000" step="500" placeholder="18000"></div>
+          <div class="field"><label for="cooldown">失败线路冷却</label><input id="cooldown" type="number" min="1000" max="120000" step="1000" placeholder="20000"></div>
+        </div>
+        <span class="hint">起播阶段可短时并行抢速；达到动态目标后按 P4 → P3 顺序做受控退线观察。P1 和 P2 作为基础聚合始终保持共同取流。</span>
+      </details>
+    </div>
+  </section>
+
+  <section class="tabPanel" id="tab-sessions">
+    <div class="card">
+      <h2><span class="num">◎</span> 当前 / 最近播放会话</h2>
+      <div id="sessionBox"><span class="hint">暂无会话记录。正常播放后这里会显示媒体码率与来源、动态目标、实际有序交付、各线路上游速率和调度原因。</span></div>
+      <p class="hint" style="margin-top:10px">判断聚合是否生效：看“媒体码率/来源”“动态目标”“实际有序交付（近 3 秒）”与“上游线路合计”；线路标记“工作中/验证中”才表示参与拉流。不要仅以“能播放”判断带宽叠加成功。</p>
+    </div>
+  </section>
+
+  <section class="tabPanel" id="tab-traffic">
+    <div class="card">
+      <h2><span class="num">Σ</span> 线路流量统计（按 NodeID）</h2>
+      <div id="trafficBox"><span class="hint">暂无统计</span></div>
+      <div class="row" style="margin-top:10px;grid-template-columns:1fr 1fr">
+        <div>
+          <label for="trafficNode">重置范围节点</label>
+          <select id="trafficNode"><option value="*">全部节点</option></select>
+        </div>
+        <div>
+          <label for="trafficScope">统计周期</label>
+          <select id="trafficScope">
+            <option value="all">全部（会话/今日/本月/累计）</option>
+            <option value="session">本次运行</option>
+            <option value="today">今日</option>
+            <option value="month">本月</option>
+            <option value="lifetime">累计持久化</option>
+          </select>
+        </div>
+      </div>
+      <div class="btns">
+        <button class="ghost small danger" id="resetTrafficBtn" type="button">重置所选统计</button>
+        <span class="hint" id="trafficMsg"></span>
       </div>
     </div>
+  </section>
 
-    <div>
-      <div class="card">
-        <h2><span class="num">i</span> 使用步骤</h2>
-        <p class="hint" style="font-size:13px;line-height:1.8">
-          1. 按优先级选择 1～4 条 PassWall 节点（支持 VLESS Reality、VMess、Hysteria2、TUIC），可拖动顺序调整（用上下按钮）。<br>
-          2. 填写 Emby 服务器地址、端口和路径，确认本地聚合端口与调度模式。<br>
-          3. 输入 Emby 用户名和密码，点击“测试”，确认出现“支持多线路聚合”。<br>
-          4. 点击“保存并应用”，然后把本地 Emby 客户端的服务器地址改成上方显示的地址，继续用原来的账号密码登录。
-        </p>
-        <div class="note">安全提示：管理面板需要独立的管理员密码（仅保存加盐哈希，不保存明文，也不使用 Emby 密码）。请只在家庭局域网内访问；不要把 8099 和聚合端口映射到公网。测试时填写的 Emby 密码只用于本次临时测试，不会保存到配置文件。</div>
-      </div>
-
-      <div class="card">
-        <h2><span class="num">◎</span> 当前 / 最近播放会话</h2>
-        <div id="sessionBox"><span class="hint">暂无会话记录。正常播放后这里会显示媒体码率与来源、动态目标、实际有序交付、各线路上游速率和调度原因。</span></div>
-        <p class="hint" style="margin-top:10px">判断聚合是否生效：看“媒体码率/来源”“动态目标”“实际有序交付（近 3 秒）”与“上游线路合计”；线路标记“工作中/验证中”才表示参与拉流。只有确实出现带宽缺口且加入后验证有收益，低优先级线路才会保留；不要仅以“能播放”判断带宽叠加成功。</p>
-      </div>
-
-      <div class="card">
-        <h2><span class="num">⌕</span> 媒体码率识别诊断</h2>
-        <div id="mediaDiagBox"><span class="hint">暂无媒体 API 捕获记录。</span></div>
-        <p class="hint" style="margin-top:8px">PlaybackInfo 与单片详情响应即使经过 gzip 压缩也会被解码用于识别；如果播放中的媒体仍缺时长，系统会只用内存中的客户端授权向 Emby 补查一次单片详情（1.5 秒超时、响应上限 1 MiB、成功缓存 30 分钟、失败冷却 10 分钟）；若 API 仍不返回时长（例如 STRM 媒体源），再用已签名的媒体地址通过一条工作线路读取前 256 KiB 容器头（必要时再读尾部 256 KiB）解析 MKV/MP4 时长。拿到时长后立即按“总长度 ÷ 时长”计算真实平均码率并收敛线路。此处只保留计数和最近一次捕获概况，不记录账号、令牌或媒体 URL。</p>
-      </div>
-
-      <div class="card">
-        <h2><span class="num">Σ</span> 线路流量统计（按 NodeID）</h2>
-        <div id="trafficBox"><span class="hint">暂无统计</span></div>
-        <div class="row" style="margin-top:10px;grid-template-columns:1fr 1fr">
-          <div>
-            <label for="trafficNode">重置范围节点</label>
-            <select id="trafficNode"><option value="*">全部节点</option></select>
-          </div>
-          <div>
-            <label for="trafficScope">统计周期</label>
-            <select id="trafficScope">
-              <option value="all">全部（会话/今日/本月/累计）</option>
-              <option value="session">本次运行</option>
-              <option value="today">今日</option>
-              <option value="month">本月</option>
-              <option value="lifetime">累计持久化</option>
-            </select>
-          </div>
-        </div>
-        <div class="btns">
-          <button class="ghost small danger" id="resetTrafficBtn" type="button">重置所选统计</button>
-          <span class="hint" id="trafficMsg"></span>
-        </div>
-      </div>
-
-      <div class="card">
-        <h2><span class="num">?</span> 常见问题</h2>
-        <p class="hint" style="line-height:1.8">
-          <b>测试提示“未返回外部重定向”</b>：说明这个 Emby 服务器直接在本域返回视频，当前版本只对跳转到媒体域名的视频做聚合。<br><br>
-          <b>测试提示某条线路失败</b>：先在 PassWall 里确认该节点可用，或在面板里停用 / 更换该节点。VMess 与 VLESS Reality 节点由 Xray 独立运行，Hysteria2 / TUIC 及混合组合由 sing-box 独立运行，不会修改 PassWall 的节点配置。<br><br>
-          <b>为什么只有 P1 在工作</b>：智能模式下 P1 已经满足目标带宽（例如媒体码率 20 Mbps，目标 30 Mbps），系统不会无谓启用 P2；当 P1 不足时才按优先级逐级补缺口。<br><br>
-          <b>更换端口后旧地址失效</b>：在本地 Emby 客户端里改成新显示的地址即可。
-        </p>
-      </div>
+  <section class="tabPanel" id="tab-diagnostics">
+    <div class="card">
+      <h2><span class="num">⌕</span> 媒体码率识别诊断</h2>
+      <div id="mediaDiagBox"><span class="hint">暂无媒体 API 捕获记录。</span></div>
+      <p class="hint" style="margin-top:8px">PlaybackInfo 与单片详情响应即使经过 gzip 压缩也会被解码用于识别；如果播放中的媒体仍缺时长，系统会只用内存中的客户端授权向 Emby 补查一次单片详情（1.5 秒超时、响应上限 1 MiB、成功缓存 30 分钟、失败冷却 10 分钟）；若 API 仍不返回时长（例如 STRM 媒体源），再用已签名的媒体地址通过一条工作线路读取前 256 KiB 容器头（必要时再读尾部 256 KiB）解析 MKV/MP4 时长。拿到时长后立即按“总长度 ÷ 时长”计算真实平均码率并收敛线路。此处只保留计数和最近一次捕获概况，不记录账号、令牌或媒体 URL。</p>
     </div>
-  </div>
+
+    <div class="card">
+      <h2><span class="num">i</span> 使用步骤</h2>
+      <p class="hint" style="font-size:13px;line-height:1.8">
+        1. 按优先级选择 1～4 条 PassWall 节点（支持 VLESS Reality、VMess、Hysteria2、TUIC），可调整顺序。<br>
+        2. 填写 Emby 服务器地址、端口和路径，确认本地聚合端口与调度模式。<br>
+        3. 输入 Emby 用户名和密码，点击“测试”，确认出现“支持多线路聚合”。<br>
+        4. 点击“保存并应用”，然后把本地 Emby 客户端的服务器地址改成“当前服务”中显示的地址，继续用原来的账号密码登录。
+      </p>
+      <div class="note">安全提示：管理面板需要独立的管理员密码（仅保存加盐哈希，不保存明文，也不使用 Emby 密码）。请只在家庭局域网内访问；不要把 8099 和聚合端口映射到公网。测试时填写的 Emby 密码只用于本次临时测试，不会保存到配置文件。</div>
+    </div>
+
+    <div class="card">
+      <h2><span class="num">?</span> 常见问题</h2>
+      <p class="hint" style="line-height:1.8">
+        <b>测试提示“未返回外部重定向”</b>：说明这个 Emby 服务器直接在本域返回视频，当前版本只对跳转到媒体域名的视频做聚合。<br><br>
+        <b>测试提示某条线路失败</b>：先在 PassWall 里确认该节点可用，或在面板里停用 / 更换该节点。VMess 与 VLESS Reality 节点由 Xray 独立运行，Hysteria2 / TUIC 及混合组合由 sing-box 独立运行，不会修改 PassWall 的节点配置。<br><br>
+        <b>为什么 P1 和 P2 都在工作</b>：P1+P2 是所有模式的基础聚合，只要两条线路健康就共同取流；P3/P4 只在基础聚合仍不能满足动态目标时按优先级补足。<br><br>
+        <b>更换端口后旧地址失效</b>：在本地 Emby 客户端里改成新显示的地址即可。
+      </p>
+    </div>
+  </section>
 
   <footer>EmbyBond Admin · <span id="ver">—</span> · 配置和日志只保存在路由器本地</footer>
 </div>
 
+<div class="modalOverlay hidden" id="nodeModal" role="dialog" aria-modal="true" aria-labelledby="nodeModalTitle">
+  <div class="modalCard">
+    <div class="modalHead">
+      <h2 id="nodeModalTitle">更改节点</h2>
+      <button class="ghost tiny" id="nodeModalClose" type="button">关闭</button>
+    </div>
+    <div class="field">
+      <label for="nodeModalSelect">选择新的 PassWall 节点</label>
+      <select id="nodeModalSelect"></select>
+    </div>
+    <p class="hint">只会替换当前选中的线路槽位，其他线路和调度配置保持不变。点击“保存并应用”后只重启 EmbyBond 自己的服务。</p>
+    <div class="btns">
+      <button id="nodeModalApply" type="button">保存并应用</button>
+      <div class="hint" id="nodeModalMsg"></div>
+    </div>
+  </div>
+</div>
 <script>
 (function(){
   const $ = id => document.getElementById(id);
@@ -466,6 +591,159 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
   }
   function pct(v){ return v == null || isNaN(v) ? '—' : (Number(v)*100).toFixed(0) + '%'; }
 
+  let dashSelectedIdx = 0;
+  let dashSelectSig = '';
+
+  function nodeById(id){
+    return ((state && state.nodes) || []).find(n => n.id === id) || null;
+  }
+  function currentSessionForDash(){
+    const active = (state && state.active_sessions) || [];
+    if(active.length) return active[0];
+    return (state && state.latest_session) || null;
+  }
+  function configuredExitsForDash(){
+    let ex = ((state && state.exits && state.exits.exits) || []).slice().sort((a,b)=>(a.priority||99)-(b.priority||99));
+    if(ex.length){
+      return ex.map((e,i)=>{
+        const n = nodeById(e.node_id) || e.node || null;
+        return {
+          slot:i,
+          priority:e.priority||i+1,
+          node_id:e.node_id||'',
+          name:e.name || (n && n.name) || e.node_id || '未选择',
+          enabled:e.enabled !== false,
+          socks:e.socks || '',
+          node:n
+        };
+      });
+    }
+    return exitRows.map((r,i)=>{
+      const n = nodeById(r.node_id);
+      return {slot:i, priority:i+1, node_id:r.node_id||'', name:(n&&n.name)||r.node_id||'未选择', enabled:r.enabled !== false, socks:'', node:n};
+    });
+  }
+  function findExitReport(ad, ex){
+    const list = (ad && ad.exits) || [];
+    return list.find(e => (e.id && e.id === ex.node_id) || (e.name && e.name === ex.name) || (ex.node && e.name && e.name === ex.node.name)) || null;
+  }
+  function gateShortLabel(e){
+    const gs = e && (e.gate_state || (e.gate_mbps ? 'limited' : 'unlimited'));
+    if(!e) return '待机';
+    if(gs === 'unlimited') return '不限';
+    if(gs === 'zero') return '0';
+    if(gs === 'draining') return '退出观察';
+    if(gs === 'standby') return '待机';
+    return fmtMbps(e.gate_mbps);
+  }
+  function liveExitState(ad, e){
+    if(!e) return 'standby';
+    if(e.active){
+      if(ad && ad.upgrade_state === 'validating' && e.name === ad.validation_exit) return 'validating';
+      return 'working';
+    }
+    return e.state || 'standby';
+  }
+
+  function renderDashboard(){
+    if(!state) return;
+    const exits = configuredExitsForDash();
+    if(dashSelectedIdx < 0 || dashSelectedIdx >= exits.length) dashSelectedIdx = 0;
+    const sel = $('dashNodeSelect');
+    const sig = exits.map(e=>`${e.slot}:${e.node_id}:${e.enabled}:${e.name}`).join('|');
+    if(sig !== dashSelectSig){
+      sel.innerHTML = exits.length
+        ? exits.map((e,i)=>`<option value="${i}">P${e.priority} · ${esc(e.name)}${e.enabled ? '' : ' · 已停用'}</option>`).join('')
+        : '<option value="">尚未配置线路</option>';
+      dashSelectSig = sig;
+    }
+    if(exits.length) sel.value = String(dashSelectedIdx);
+
+    const s = currentSessionForDash();
+    const ad = s && s.adaptive ? s.adaptive : null;
+    const ex = exits[dashSelectedIdx];
+    const details = $('dashNodeDetails');
+    if(ex){
+      const n = ex.node || nodeById(ex.node_id);
+      const adEx = findExitReport(ad, ex);
+      const st = ex.enabled ? liveExitState(ad, adEx) : 'disabled';
+      const meta = [];
+      if(n && n.family) meta.push(`<span class="badge">${esc(n.family)}</span>`);
+      if(n && n.protocol) meta.push(`<span class="badge">${esc(n.protocol)}</span>`);
+      meta.push(ex.enabled ? '<span class="badge ok">已启用</span>' : '<span class="badge">已停用</span>');
+      meta.push(stateBadge(st));
+      details.innerHTML = `<div class="dashNodeTitle">P${ex.priority} · ${esc(ex.name)}</div>
+        <div class="dashNodeMeta">${meta.join('')}</div>
+        <div class="dashNodeLines">
+          本地入口：${esc(ex.socks || '—')}<br>
+          NodeID：<code>${esc(ex.node_id || '—')}</code>
+          ${adEx ? `<br>当前速率：<b>${fmtMbps(adEx.effective_mbps)}</b> · 配额：<b>${esc(gateShortLabel(adEx))}</b>` : ''}
+        </div>`;
+    } else {
+      details.innerHTML = '<span class="hint">尚未配置线路，请到“节点与线路”中添加。</span>';
+    }
+    const nodes = (state && state.nodes) || [];
+    const canChange = !!(ex && nodes.length);
+    $('changeNodeBtn').disabled = !canChange;
+    $('changeNodeHint').textContent = canChange ? '替换当前槽位的 PassWall 节点' : (ex ? '没有可用的 PassWall 节点' : '请先配置线路');
+
+    // 右侧：当前播放
+    const dot = $('playStateDot');
+    const isActive = !!(s && s.active);
+    const demand = ad && ad.demand_state;
+    const prog = ad && ad.progress_state;
+    const paused = isActive && (demand === 'paused' || prog === 'paused');
+    dot.className = 'dot ' + (isActive ? (paused ? 'warn' : 'ok') : '');
+    $('playStateText').textContent = isActive ? (paused ? '播放已暂停' : '正在播放') : '未播放';
+
+    if(ad && ad.bitrate_mbps){
+      $('dashBitrate').textContent = fmtMbps(ad.bitrate_mbps);
+      $('dashBitrateSub').textContent = bitrateSourceLabel(ad.bitrate_source);
+    } else {
+      $('dashBitrate').textContent = s ? '未知' : '—';
+      $('dashBitrateSub').textContent = s ? '尚未识别到码率' : '等待播放';
+    }
+    if(ad && ad.range_total_bytes){
+      $('dashSize').textContent = fmtBytes(ad.range_total_bytes);
+      $('dashSizeSub').textContent = '媒体总长度';
+    } else {
+      $('dashSize').textContent = s ? '—' : '—';
+      $('dashSizeSub').textContent = s ? '原始大小尚未获取' : '等待播放';
+    }
+    $('dashDelivery').textContent = ad ? fmtMbps(ad.delivered_mbps) : '—';
+
+    // 下方：目标码流
+    if(ad && ad.target_mbps){
+      $('dashTarget').textContent = fmtMbps(ad.target_mbps);
+      const stateText = ad.target_met ? '目标已达成' : (ad.target_mandatory ? '目标未达成，正在补足' : '参考目标（非强制）');
+      $('dashTargetSub').innerHTML = `${esc(targetSourceLabel(ad.target_source))} · ${esc(stateText)}${ad.playback_rate && ad.playback_rate !== 1 ? ' · ' + esc(ad.playback_rate) + 'x' : ''}`;
+    } else {
+      $('dashTarget').textContent = '—';
+      $('dashTargetSub').textContent = '开始播放后显示动态目标码流';
+    }
+
+    // 下方：各节点工作状态
+    const box = $('dashNodeStatus');
+    if(!exits.length){
+      box.innerHTML = '<span class="hint">尚未配置线路。</span>';
+    } else {
+      box.innerHTML = exits.map(e=>{
+        const live = findExitReport(ad, e);
+        const st = e.enabled ? liveExitState(ad, live) : 'disabled';
+        const bytes = live && live.session_bytes != null ? fmtBytes(live.session_bytes) : '—';
+        return `<div class="nodeStatusCard ${st === 'working' ? 'working' : ''}">
+          <div class="nodeStatusHead"><span class="pri">P${e.priority}</span>${stateBadge(st)}</div>
+          <div class="nodeStatusName" title="${esc(e.name)}">${esc(e.name)}</div>
+          <div class="nodeStatusMetrics">
+            <span>速率 <b>${live ? fmtMbps(live.effective_mbps) : '—'}</b></span>
+            <span>配额 <b>${esc(gateShortLabel(live))}</b></span>
+            <span>交付 <b>${bytes}</b></span>
+          </div>
+        </div>`;
+      }).join('');
+    }
+  }
+
   function updateStatus(){
     if(!state) return;
     setText($('embyUrl'), state.proxy && state.proxy.emby_url);
@@ -491,6 +769,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     renderSession();
     renderMediaDiagnostics();
     renderTraffic();
+    renderDashboard();
   }
 
   function exitDeliveredTable(s){
@@ -1083,21 +1362,99 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     }
   });
 
-  $('applyBtn').addEventListener('click', async ()=>{
-    const btn = $('applyBtn');
-    const out = $('applyResult');
-    if(!validateExitsForSubmit(out)) return;
+  function buildApplyPayload(out){
+    if(!validateExitsForSubmit(out)) return null;
     const port = parseInt($('listenPort').value || '0', 10);
-    if(!port){ out.innerHTML = '<div class="alert bad">请填写本地聚合端口。</div>'; return; }
+    if(!port){ out.innerHTML = '<div class="alert bad">请填写本地聚合端口。</div>'; return null; }
     const hosts = $('mediaHosts').value.split(/[\n,，]+/).map(x=>x.trim()).filter(Boolean);
-    if(!hosts.length){ out.innerHTML = '<div class="alert bad">请先点击“测试”自动检测媒体域名，或手动填写媒体域名白名单。</div>'; return; }
-    const payload = Object.assign({
+    if(!hosts.length){ out.innerHTML = '<div class="alert bad">请先点击“测试”自动检测媒体域名，或手动填写媒体域名白名单。</div>'; return null; }
+    return Object.assign({
       listen_port: port,
       exits: collectExits(),
       media_hosts: hosts,
       aggregate: $('aggregate').checked,
       entity_validation: $('entityValidation').value
     }, adaptivePayload(), originPayload());
+  }
+
+  function activateTab(name){
+    document.querySelectorAll('.tabBtn').forEach(b=>b.classList.toggle('active', b.dataset.tab === name));
+    document.querySelectorAll('.tabPanel').forEach(p=>p.classList.toggle('active', p.id === 'tab-' + name));
+  }
+  $('mainTabs').addEventListener('click', e=>{
+    const btn = e.target.closest('.tabBtn');
+    if(btn) activateTab(btn.dataset.tab);
+  });
+  $('dashNodeSelect').addEventListener('change', e=>{
+    dashSelectedIdx = parseInt(e.target.value || '0', 10) || 0;
+    renderDashboard();
+  });
+
+  function openNodeModal(){
+    const exits = configuredExitsForDash();
+    const ex = exits[dashSelectedIdx];
+    if(!ex || !((state && state.nodes) || []).length) return;
+    $('nodeModalTitle').textContent = `更改节点 · P${ex.priority}`;
+    $('nodeModalSelect').innerHTML = nodeOptionsFor(ex.node_id);
+    $('nodeModalSelect').value = ex.node_id || '';
+    $('nodeModalMsg').textContent = '';
+    $('nodeModalMsg').className = 'hint';
+    $('nodeModal').classList.remove('hidden');
+  }
+  function closeNodeModal(){
+    $('nodeModal').classList.add('hidden');
+  }
+  $('changeNodeBtn').addEventListener('click', openNodeModal);
+  $('nodeModalClose').addEventListener('click', closeNodeModal);
+  $('nodeModal').addEventListener('click', e=>{ if(e.target === $('nodeModal')) closeNodeModal(); });
+  document.addEventListener('keydown', e=>{ if(e.key === 'Escape' && !$('nodeModal').classList.contains('hidden')) closeNodeModal(); });
+
+  $('nodeModalApply').addEventListener('click', async ()=>{
+    const btn = $('nodeModalApply');
+    const msg = $('nodeModalMsg');
+    const newId = $('nodeModalSelect').value;
+    const exits = configuredExitsForDash();
+    const ex = exits[dashSelectedIdx];
+    if(!newId){ msg.className = 'hint bad'; msg.textContent = '请选择新的节点'; return; }
+    if(!ex){ msg.className = 'hint bad'; msg.textContent = '当前线路槽位不存在'; return; }
+    const idx = ex.slot;
+    if(!exitRows[idx]){ msg.className = 'hint bad'; msg.textContent = '线路列表尚未初始化'; return; }
+    const backup = exitRows.map(r => Object.assign({}, r));
+    exitRows[idx].node_id = newId;
+    exitRows[idx].enabled = true;
+    renderExitRows();
+    const payload = buildApplyPayload(msg);
+    if(!payload){
+      exitRows = backup; renderExitRows();
+      return;
+    }
+    btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>正在切换…';
+    msg.className = 'hint'; msg.textContent = '正在保存并重启 EmbyBond 服务…';
+    try{
+      const r = await api('/api/apply', {method:'POST', body:JSON.stringify(payload)});
+      if(r.ok){
+        state = r.state || state;
+        populateForm(); updateStatus();
+        const n = nodeById(newId);
+        $('changeNodeHint').textContent = `P${ex.priority} 已切换为 ${n ? n.name : newId}`;
+        closeNodeModal();
+      } else {
+        exitRows = backup; renderExitRows();
+        msg.className = 'hint bad'; msg.textContent = '应用失败：' + (r.error || '未知错误');
+      }
+    }catch(e){
+      exitRows = backup; renderExitRows();
+      msg.className = 'hint bad'; msg.textContent = '应用请求失败：' + e.message;
+    }finally{
+      btn.disabled = false; btn.textContent = '保存并应用';
+    }
+  });
+
+  $('applyBtn').addEventListener('click', async ()=>{
+    const btn = $('applyBtn');
+    const out = $('applyResult');
+    const payload = buildApplyPayload(out);
+    if(!payload) return;
     btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>正在保存并重启服务…';
     out.innerHTML = '<div class="alert">正在写入配置并重启 EmbyBond 与专用线路服务，请稍候…</div>';
     try{
@@ -1107,7 +1464,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
         populateForm(); updateStatus();
         const newUrl = state.proxy && state.proxy.emby_url || '';
         out.innerHTML = `<div class="alert ok"><b>已保存并生效。</b><br>现在把本地 Emby 客户端的服务器地址改成：<b>${esc(newUrl)}</b>，继续使用原来的账号和密码登录。` +
-          `<br><span class="hint">建议播放一个高码率视频，然后查看右侧“当前 / 最近播放会话”和“线路流量统计”确认调度与贡献。</span></div>`;
+          `<br><span class="hint">建议播放一个高码率视频，然后到“播放详情”和“流量统计”确认调度与贡献。</span></div>`;
         $('testPass').value = '';
       } else {
         let html = `<div class="alert bad"><b>应用失败：</b>${esc(r.error || '未知错误')}</div>`;

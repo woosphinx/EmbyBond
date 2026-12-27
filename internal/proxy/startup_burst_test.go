@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"net"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -49,8 +50,9 @@ func TestStartupBurstStartsAllLinesThenDrainsLowestFirst(t *testing.T) {
 		t.Fatalf("startup burst should finish after sustained target delivery: %+v", rep)
 	}
 
-	// After the burst, P1 alone covers the 20 Mbps target (P1 effective 25).
-	// The scheduler must test and release P4, then P3, then P2 in that order.
+	// After the burst, P1+P2 are the mandatory aggregation floor even when P1
+// alone covers the 20 Mbps target. Only excess tiers P4 and P3 are released,
+// in P4 -> P3 order; P2 is never drained to standby.
 	var drainOrder []string
 	lastDrain := ""
 	start := base.Add(8 * 300 * time.Millisecond)
@@ -62,22 +64,20 @@ func TestStartupBurstStartsAllLinesThenDrainsLowestFirst(t *testing.T) {
 		}
 		setOrdered(sess, 25, tt)
 		rep = sc.evaluate(tt)
-		if exitActive(rep, "D") || exitActive(rep, "C") || exitActive(rep, "B") {
-			for _, ex := range rep.Exits {
-				if ex.GateState == "draining" && ex.Name != lastDrain {
-					drainOrder = append(drainOrder, ex.Name)
-					lastDrain = ex.Name
-				}
+		for _, ex := range rep.Exits {
+			if ex.GateState == "draining" && ex.Name != lastDrain {
+				drainOrder = append(drainOrder, ex.Name)
+				lastDrain = ex.Name
 			}
 		}
-		if !exitActive(rep, "B") && !exitActive(rep, "C") && !exitActive(rep, "D") {
+		if !exitActive(rep, "C") && !exitActive(rep, "D") {
 			break
 		}
 	}
-	if exitActive(rep, "B") || exitActive(rep, "C") || exitActive(rep, "D") || !exitActive(rep, "A") {
-		t.Fatalf("excess lines did not drain to P1-only: %+v", rep.Exits)
+	if !exitActive(rep, "A") || !exitActive(rep, "B") || exitActive(rep, "C") || exitActive(rep, "D") {
+		t.Fatalf("drain must stop at P1+P2 baseline, got: %+v", rep.Exits)
 	}
-	want := []string{"D", "C", "B"}
+	want := []string{"D", "C"}
 	if len(drainOrder) != len(want) {
 		t.Fatalf("drain order=%v, want %v", drainOrder, want)
 	}
@@ -90,7 +90,7 @@ func TestStartupBurstStartsAllLinesThenDrainsLowestFirst(t *testing.T) {
 	for _, ev := range sc.s.events.recent() {
 		kinds[ev.Kind]++
 	}
-	if kinds["schedule-burst-start"] != 1 || kinds["schedule-burst-end"] != 1 || kinds["schedule-downgrade"] != 3 {
+	if kinds["schedule-burst-start"] != 1 || kinds["schedule-burst-end"] != 1 || kinds["schedule-downgrade"] != 2 {
 		t.Fatalf("unexpected burst/downgrade events: %+v", kinds)
 	}
 }
@@ -139,9 +139,16 @@ func TestHigherPriorityStandbyRetriesVerificationAboveLowerActiveLines(t *testin
 			}(c)
 		}
 	}()
-	sc, _, sess := newAdaptiveTestScheduler(t, 4, nil)
+	sc, _, sess := newAdaptiveTestScheduler(t, 4, func(c *config.Config) {
+		c.MediaRedirectHosts = []string{"media.example.com"}
+	})
 	now := time.Now()
 	setProfile(sc, &MediaProfile{BitrateBps: 20_000_000, MediaSourceID: "ms1", ItemID: "item1"})
+	mediaURL, _ := url.Parse("https://media.example.com/movie")
+	sc.m.urlMu.Lock()
+	sc.m.curURL = mediaURL
+	sc.m.baseURL = mediaURL
+	sc.m.urlMu.Unlock()
 	sc.mu.Lock()
 	sc.started = now.Add(-2 * time.Second)
 	sc.m.lazyVerify = true

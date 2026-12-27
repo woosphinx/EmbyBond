@@ -147,68 +147,76 @@ func advanceProgress(sc *adaptiveScheduler, srv *Server, posSec float64) {
 }
 
 func TestAdaptiveUnknownBitrateValidationNoBenefitBacksOff(t *testing.T) {
-	sc, srv, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
+	sc, srv, sess := newAdaptiveTestScheduler(t, 4, func(c *config.Config) {
 		c.StartWindowMS = 1000
 		c.UpgradeWaitMS = 1000
 		c.CooldownMS = 8000
 	})
-	// No MediaProfile: unknown bitrate, fallback reference only.
+	// No MediaProfile: unknown bitrate, fallback reference only. P1+P2 are the
+	// baseline pair; C/D are optional tiers that must prove benefit.
 	base := sc.started
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
+	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
 	advanceProgress(sc, srv, 10)
 	sc.evaluate(base)
 	t1 := base.Add(1200 * time.Millisecond)
 	advanceProgress(sc, srv, 11)
 	setEffective(sc, "A", 10, t1)
+	setEffective(sc, "B", 5, t1)
 	setOrdered(sess, 10, t1)
 	rep := advanceHeadWait(sess, sc, t1, 600*time.Millisecond, 1200*time.Millisecond)
 	if rep.TargetMandatory || rep.TargetSource != "adaptive-reference" {
 		t.Fatalf("unknown bitrate should be non-mandatory reference: %+v", rep)
 	}
-	if exitActive(rep, "B") {
-		t.Fatalf("P2 joined before UpgradeWait: %+v", rep.Exits)
+	if exitActive(rep, "C") || exitActive(rep, "D") || !exitActive(rep, "B") {
+		t.Fatalf("optional P3+P4 must not join while P1+P2 baseline is intact: %+v", rep.Exits)
 	}
 	t2 := t1.Add(sc.observationWindowFor(sc.order[0], 10) + adaptiveEvalInterval)
 	advanceProgress(sc, srv, 12)
 	setEffective(sc, "A", 10, t2)
+	setEffective(sc, "B", 5, t2)
 	setOrdered(sess, 10, t2)
 	rep = advanceHeadWait(sess, sc, t2, 750*time.Millisecond, 1500*time.Millisecond)
-	if !exitActive(rep, "B") || rep.UpgradeState != "validating" {
-		t.Fatalf("P2 should enter validation after sustained HOL wait: %+v", rep)
+	if !exitActive(rep, "C") || rep.UpgradeState != "validating" {
+		t.Fatalf("P3 should enter validation after sustained HOL wait: %+v", rep)
 	}
-	// Validation ends after 2s with zero improvement: P2 is rolled back.
+	// Validation ends after 2s with zero improvement: P3 is rolled back.
 	t3 := t2.Add(2200 * time.Millisecond)
 	advanceProgress(sc, srv, 13)
 	setEffective(sc, "A", 10, t3)
-	setEffective(sc, "B", 0.3, t3) // actual trial, no ordered-delivery benefit
+	setEffective(sc, "B", 5, t3)
+	setEffective(sc, "C", 0.3, t3) // actual trial, no ordered-delivery benefit
 	setOrdered(sess, 10, t3)
 	rep = advanceHeadWait(sess, sc, t3, 700*time.Millisecond, 2200*time.Millisecond)
-	if exitActive(rep, "B") {
-		t.Fatalf("P2 must roll back when validation shows no benefit: %+v", rep.Exits)
+	if exitActive(rep, "C") {
+		t.Fatalf("P3 must roll back when validation shows no benefit: %+v", rep.Exits)
 	}
-	// v0.5.2: only P2 is skipped in cooldown; the next healthy priority tier
-	// (P3) is immediately selected for bounded validation instead of waiting out
-	// a global scheduler cooldown.
-	if !exitActive(rep, "C") {
-		t.Fatalf("P3 should be tried after P2 showed no benefit: %+v", rep.Exits)
+	// v0.5.2: only P3 is skipped in cooldown; the next healthy optional tier
+	// (P4) is immediately selected for bounded validation.
+	if !exitActive(rep, "D") {
+		t.Fatalf("P4 should be tried after P3 showed no benefit: %+v", rep.Exits)
 	}
-	p2 := schedExitByName(sc, "B")
-	if p2 == nil || p2.noBenefitCount != 1 || p2.validationResult != "no_benefit" || p2.noBenefitUntil.IsZero() {
-		t.Fatalf("P2 per-exit validation state missing: %+v", p2)
+	p3 := schedExitByName(sc, "C")
+	if p3 == nil || p3.noBenefitCount != 1 || p3.validationResult != "no_benefit" || p3.noBenefitUntil.IsZero() {
+		t.Fatalf("P3 per-exit validation state missing: %+v", p3)
 	}
-	if exitState(rep, "B") != "cooldown" {
-		t.Fatalf("P2 state = %q want cooldown: %+v", exitState(rep, "B"), rep.Exits)
+	if exitState(rep, "C") != "cooldown" {
+		t.Fatalf("P3 state = %q want cooldown: %+v", exitState(rep, "C"), rep.Exits)
 	}
-	// Even if P3 also shows no benefit, the common-bottleneck cooldown keeps
-	// the scheduler from repeatedly adding lines; P2/P3 stay out temporarily.
+	// Even if P4 also shows no benefit, the common-bottleneck cooldown keeps
+	// the scheduler from repeatedly adding lines; P3/P4 stay out temporarily.
 	t4 := t3.Add(2200 * time.Millisecond)
 	advanceProgress(sc, srv, 14)
 	setEffective(sc, "A", 10, t4)
-	setEffective(sc, "C", 0.3, t4) // actual trial, no ordered-delivery benefit
+	setEffective(sc, "B", 5, t4)
+	setEffective(sc, "D", 0.3, t4) // actual trial, no ordered-delivery benefit
 	setOrdered(sess, 10, t4)
 	rep = advanceHeadWait(sess, sc, t4, 500*time.Millisecond, 2200*time.Millisecond)
-	if exitActive(rep, "B") || exitActive(rep, "C") {
-		t.Fatalf("failed candidates must stay out during cooldown: %+v", rep.Exits)
+	if exitActive(rep, "C") || exitActive(rep, "D") {
+		t.Fatalf("failed optional candidates must stay out during cooldown: %+v", rep.Exits)
+	}
+	if !exitActive(rep, "A") || !exitActive(rep, "B") {
+		t.Fatalf("P1+P2 baseline must remain active: %+v", rep.Exits)
 	}
 	kinds := map[string]int{}
 	for _, ev := range sc.s.events.recent() {
@@ -232,41 +240,49 @@ func TestAdaptiveValidationRejectsCandidateWhenDeliveryRegresses(t *testing.T) {
 	})
 	base := sc.started
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
+	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
 	advanceProgress(sc, srv, 10)
 	sc.evaluate(base)
 	t1 := base.Add(1200 * time.Millisecond)
 	advanceProgress(sc, srv, 11)
 	setEffective(sc, "A", 5, t1)
+	setEffective(sc, "B", 5, t1)
 	setOrdered(sess, 5, t1)
 	rep := advanceHeadWait(sess, sc, t1, 900*time.Millisecond, 1200*time.Millisecond)
-	if exitActive(rep, "B") {
-		t.Fatalf("P2 joined before sustained shortage: %+v", rep.Exits)
+	if exitActive(rep, "C") {
+		t.Fatalf("optional P3 joined before sustained shortage: %+v", rep.Exits)
 	}
 	t2 := t1.Add(sc.observationWindowFor(sc.order[0], 5) + adaptiveEvalInterval)
 	advanceProgress(sc, srv, 12)
 	setEffective(sc, "A", 5, t2)
+	setEffective(sc, "B", 5, t2)
 	setOrdered(sess, 5, t2)
 	rep = advanceHeadWait(sess, sc, t2, 750*time.Millisecond, 1500*time.Millisecond)
-	if !exitActive(rep, "B") || rep.UpgradeState != "validating" {
-		t.Fatalf("P2 should enter validation after sustained HOL wait: %+v", rep.Exits)
+	if !exitActive(rep, "C") || rep.UpgradeState != "validating" {
+		t.Fatalf("P3 should enter validation after sustained HOL wait: %+v", rep.Exits)
 	}
-	// Trial window: P1 drops to 2 Mbps, P2 delivers 3 Mbps, but ordered
-	// delivery drops from 5 to 2 Mbps and HOL wait rises further. P2 took
+	// Trial window: P1 drops to 2 Mbps, P2 stays at 5 Mbps, P3 delivers 3 Mbps,
+	// but ordered delivery drops to 2 Mbps and HOL wait rises further. P3 took
 	// real traffic yet made end-to-end delivery worse.
 	t3 := t2.Add(2200 * time.Millisecond)
 	advanceProgress(sc, srv, 13)
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
 	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
+	setSchedInflight(sc, "C", sc.cfg.ExitConcurrency)
 	setEffective(sc, "A", 2, t3)
-	setEffective(sc, "B", 3, t3)
+	setEffective(sc, "B", 5, t3)
+	setEffective(sc, "C", 3, t3)
 	setOrdered(sess, 2, t3)
 	rep = advanceHeadWait(sess, sc, t3, 2000*time.Millisecond, 2200*time.Millisecond)
-	if exitActive(rep, "B") {
-		t.Fatalf("P2 must roll back when ordered delivery regresses: %+v", rep.Exits)
+	if exitActive(rep, "C") {
+		t.Fatalf("P3 must roll back when ordered delivery regresses: %+v", rep.Exits)
 	}
-	p2 := schedExitByName(sc, "B")
-	if p2 == nil || p2.validationResult != "no_benefit" || p2.noBenefitCount != 1 || p2.lastValidationGain >= 0 {
-		t.Fatalf("P2 validation state = %+v, want no_benefit with negative gain", p2)
+	p3 := schedExitByName(sc, "C")
+	if p3 == nil || p3.validationResult != "no_benefit" || p3.noBenefitCount != 1 || p3.lastValidationGain >= 0 {
+		t.Fatalf("P3 validation state = %+v, want no_benefit with negative gain", p3)
+	}
+	if !exitActive(rep, "A") || !exitActive(rep, "B") {
+		t.Fatalf("P1+P2 baseline must remain active: %+v", rep.Exits)
 	}
 }
 
@@ -278,54 +294,45 @@ func TestAdaptiveUnknownReferenceGrowsGateWhenStillShort(t *testing.T) {
 	setProfile(sc, &MediaProfile{}) // explicitly no bitrate/size/duration => adaptive-reference
 	base := sc.started
 	advanceProgress(sc, srv, 10)
-	// Simulate P1+P2 active after validation, both at 30 Mbps, reaching the
-	// 60 Mbps fallback, yet HOL waits continue: the next tier must receive a
-	// non-zero allowance instead of being capped at zero.
-	setEffective(sc, "A", 30, base.Add(2*time.Second))
-	setOrdered(sess, 30, base.Add(2*time.Second))
-	sc.evaluate(base.Add(2 * time.Second))
-	// Manually activate P2/P3 through normal shortage path first.
-	t0 := base.Add(3 * time.Second)
+	// P1+P2 are active together as the baseline at 30+30 Mbps, reaching the
+	// 60 Mbps fallback, yet HOL waits continue: P3 must receive a non-zero
+	// allowance instead of being capped at zero by the fallback target.
+	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
+	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
+	t0 := base.Add(2 * time.Second)
 	advanceProgress(sc, srv, 11)
 	setEffective(sc, "A", 30, t0)
-	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
-	setOrdered(sess, 30, t0)
+	setEffective(sc, "B", 30, t0)
+	setOrdered(sess, 60, t0)
 	advanceHeadWait(sess, sc, t0, 600*time.Millisecond, time.Second)
-	t1 := t0.Add(sc.observationWindowFor(sc.order[0], 30) + adaptiveEvalInterval)
-	advanceProgress(sc, srv, 12)
-	setEffective(sc, "A", 30, t1)
-	setOrdered(sess, 30, t1)
-	rep := advanceHeadWait(sess, sc, t1, 750*time.Millisecond, 1500*time.Millisecond)
-	if !exitActive(rep, "B") {
-		t.Fatalf("P2 should enter validation: %+v", rep.Exits)
+	// Simulate the real 200ms scheduler cadence while the head wait persists.
+	// Three consecutive full-slot starvation ticks (fastStallConfirm) must be
+	// enough to promote the optional tier without waiting several seconds.
+	t1 := t0.Add(2 * fastStallConfirm)
+	var rep AdaptiveReport
+	pos := 12.0
+	for tick := t0.Add(adaptiveEvalInterval); !tick.After(t1); tick = tick.Add(adaptiveEvalInterval) {
+		pos++
+		advanceProgress(sc, srv, pos)
+		setEffective(sc, "A", 30, tick)
+		setEffective(sc, "B", 30, tick)
+		setEffective(sc, "C", 0, tick)
+		setOrdered(sess, 60, tick)
+		rep = advanceHeadWait(sess, sc, tick, adaptiveEvalInterval, adaptiveEvalInterval)
 	}
-	// P2 delivers 30 Mbps and ordered rises to 60 (validation benefit), but
-	// HOL wait continues; P3 must wait a fresh UpgradeWait after validation.
-	t2 := t1.Add(2200 * time.Millisecond)
-	advanceProgress(sc, srv, 13)
+	if !exitActive(rep, "C") {
+		t.Fatalf("P3 should be activated when P1+P2 stall beyond fallback reference: exits=%+v reason=%s demand=%s/%s progress=%s/%v wait=%.2f supply=%s upgrade=%s target=%.1f src=%s gate=%.1f",
+			rep.Exits, rep.Reason, rep.DemandState, rep.DemandDetail, rep.ProgressState, rep.ProgressAdvancing, rep.HeadWaitRatio, rep.SupplyState, rep.UpgradeState, rep.TargetMbps, rep.TargetSource, rep.GateTargetMbps)
+	}
+	if !exitActive(rep, "A") || !exitActive(rep, "B") {
+		t.Fatalf("P1+P2 baseline must remain active: %+v", rep.Exits)
+	}
+	t2 := t1.Add(400 * time.Millisecond)
 	setEffective(sc, "A", 30, t2)
 	setEffective(sc, "B", 30, t2)
-	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
+	setEffective(sc, "C", 0, t2)
 	setOrdered(sess, 60, t2)
-	rep = advanceHeadWait(sess, sc, t2, 550*time.Millisecond, 2200*time.Millisecond)
-	if exitActive(rep, "C") {
-		t.Fatalf("C must wait a new shortage window after B validation: %+v", rep.Exits)
-	}
-	t3 := t2.Add(sc.observationWindowFor(sc.order[1], 30) + adaptiveEvalInterval)
-	advanceProgress(sc, srv, 14)
-	setEffective(sc, "A", 30, t3)
-	setEffective(sc, "B", 30, t3)
-	setOrdered(sess, 60, t3)
-	rep = advanceHeadWait(sess, sc, t3, 750*time.Millisecond, 1500*time.Millisecond)
-	if !exitActive(rep, "C") {
-		t.Fatalf("P3 should be activated when P1+P2 stall beyond fallback reference: %+v", rep.Exits)
-	}
-	t4 := t3.Add(400 * time.Millisecond)
-	setEffective(sc, "A", 30, t4)
-	setEffective(sc, "B", 30, t4)
-	setEffective(sc, "C", 0, t4)
-	setOrdered(sess, 60, t4)
-	rep = advanceHeadWait(sess, sc, t4, 200*time.Millisecond, 400*time.Millisecond)
+	rep = advanceHeadWait(sess, sc, t2, 200*time.Millisecond, 400*time.Millisecond)
 	var c *AdaptiveExitReport
 	for i := range rep.Exits {
 		if rep.Exits[i].Name == "C" {
@@ -338,59 +345,72 @@ func TestAdaptiveUnknownReferenceGrowsGateWhenStillShort(t *testing.T) {
 }
 
 func TestAdaptiveDrainProbeFailureRestoresLowPriority(t *testing.T) {
-	sc, _, sess := newAdaptiveTestScheduler(t, 2, func(c *config.Config) {
+	sc, _, sess := newAdaptiveTestScheduler(t, 3, func(c *config.Config) {
 		c.CooldownMS = 5000
+		c.RecoveryObserveMS = 10000
 	})
 	setProfile(sc, &MediaProfile{BitrateBps: 80_000_000})
 	base := sc.started
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
-	// Bring up P2 as part of validation.
-	setEffective(sc, "A", 40, base.Add(2000*time.Millisecond))
-	setOrdered(sess, 40, base.Add(2000*time.Millisecond))
-	rep := sc.evaluate(base.Add(2000 * time.Millisecond))
-	if exitActive(rep, "B") {
-		t.Fatal("P2 activated too early")
+	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
+	// P1+P2 are baseline; ordered delivery 70 < 80 requires optional P3.
+	rep := sc.evaluate(base)
+	if !exitActive(rep, "A") || !exitActive(rep, "B") || exitActive(rep, "C") {
+		t.Fatalf("baseline must be P1+P2 before optional tier: %+v", rep.Exits)
 	}
-	pt := base.Add(3200 * time.Millisecond)
+	for i := 1; i <= 10 && !exitActive(rep, "C"); i++ {
+		tt := base.Add(700*time.Millisecond + time.Duration(i)*adaptiveEvalInterval)
+		setEffective(sc, "A", 40, tt)
+		setEffective(sc, "B", 30, tt)
+		setOrdered(sess, 70, tt)
+		rep = sc.evaluate(tt)
+	}
+	if !exitActive(rep, "C") {
+		t.Fatalf("P3 should be active after sustained P1+P2 shortage: %+v", rep.Exits)
+	}
+	// Let P3 receive its trial share and pass validation: P1+P2 40+30 plus P3
+	// 20 raises ordered delivery to the 80 Mbps target.
+	setSchedInflight(sc, "C", sc.cfg.ExitConcurrency)
+	for i := 0; i < 8 && rep.UpgradeState == "validating"; i++ {
+		tt := base.Add(1500*time.Millisecond + time.Duration(i)*500*time.Millisecond)
+		setEffective(sc, "A", 40, tt)
+		setEffective(sc, "B", 30, tt)
+		setEffective(sc, "C", 20, tt)
+		setOrdered(sess, 80, tt)
+		rep = sc.evaluate(tt)
+	}
+	if exitState(rep, "C") != "working" {
+		t.Fatalf("precondition: P3 trial validation must settle active: %+v", rep.Exits)
+	}
+	// Wait past the low-priority dwell window while P1+P2 alone cover 80 Mbps.
+	pt := base.Add(8000 * time.Millisecond)
 	setEffective(sc, "A", 40, pt)
-	setOrdered(sess, 40, pt)
-	rep = sc.evaluate(pt)
-	if !exitActive(rep, "B") {
-		t.Fatalf("P2 should be active after shortage: %+v", rep.Exits)
-	}
-	// P1 recovers to 90 with P2 contributing; validation passes at +5.5s, then
-	// drain probe can start once P2 is at least min(cooldown=5s, recovery=10s)
-	// old, i.e. at +8.5s.
-	pt = base.Add(5500 * time.Millisecond)
-	setEffective(sc, "A", 90, pt)
-	setEffective(sc, "B", 20, pt)
-	setOrdered(sess, 80, pt)
-	rep = sc.evaluate(pt)
-	if rep.UpgradeState == "drain_probe" {
-		t.Fatalf("drain probe started before minimum low-priority dwell")
-	}
-	pt = base.Add(8500 * time.Millisecond)
-	setEffective(sc, "A", 90, pt)
-	setEffective(sc, "B", 20, pt)
+	setEffective(sc, "B", 40, pt)
+	setEffective(sc, "C", 0, pt)
 	setOrdered(sess, 80, pt)
 	rep = sc.evaluate(pt)
 	if rep.UpgradeState != "drain_probe" {
-		t.Fatalf("expected drain probe after P1 recovery, got %q: %+v", rep.UpgradeState, rep)
+		t.Fatalf("expected drain probe for P3 after P1+P2 cover target, got %q: %+v", rep.UpgradeState, rep)
 	}
-	// During drain P1 drops to 50 and target is no longer met: probe fails
-	// after ~900ms and P2 is restored instead of being removed.
-	pt = base.Add(9000 * time.Millisecond)
-	setEffective(sc, "A", 50, pt)
-	setEffective(sc, "B", 0, pt)
-	setOrdered(sess, 50, pt)
+	// During drain P1 drops to 30 (with P2 at 30, total 60 < 80): probe fails
+	// and P3 is restored instead of being removed.
+	pt = base.Add(8500 * time.Millisecond)
+	setEffective(sc, "A", 30, pt)
+	setEffective(sc, "B", 30, pt)
+	setEffective(sc, "C", 0, pt)
+	setOrdered(sess, 60, pt)
 	sc.evaluate(pt)
-	pt = base.Add(10000 * time.Millisecond)
-	setEffective(sc, "A", 50, pt)
-	setEffective(sc, "B", 0, pt)
-	setOrdered(sess, 50, pt)
+	pt = base.Add(9500 * time.Millisecond)
+	setEffective(sc, "A", 30, pt)
+	setEffective(sc, "B", 30, pt)
+	setEffective(sc, "C", 0, pt)
+	setOrdered(sess, 60, pt)
 	rep = sc.evaluate(pt)
-	if !exitActive(rep, "B") {
-		t.Fatalf("P2 must be restored after failed drain probe: %+v", rep.Exits)
+	if !exitActive(rep, "C") {
+		t.Fatalf("P3 must be restored after failed drain probe: %+v", rep.Exits)
+	}
+	if !exitActive(rep, "A") || !exitActive(rep, "B") {
+		t.Fatalf("P1+P2 baseline must remain active: %+v", rep.Exits)
 	}
 	if rep.UpgradeState == "drain_probe" {
 		t.Fatalf("drain probe should have failed: %+v", rep)
@@ -411,39 +431,42 @@ func TestAdaptiveNonDemandReleasesLowerPriorityAfterGrace(t *testing.T) {
 	setProfile(sc, &MediaProfile{BitrateBps: 80_000_000})
 	base := sc.started
 	setSchedInflight(sc, "A", sc.cfg.ExitConcurrency)
-	// P1 short -> P2 enters validation.
-	tt := base.Add(2000 * time.Millisecond)
-	setEffective(sc, "A", 40, tt)
-	setOrdered(sess, 40, tt)
-	sc.evaluate(tt)
-	tt = base.Add(3200 * time.Millisecond)
-	setEffective(sc, "A", 40, tt)
-	setOrdered(sess, 40, tt)
-	rep := sc.evaluate(tt)
-	if !exitActive(rep, "B") {
-		t.Fatalf("P2 should be active: %+v", rep.Exits)
+	setSchedInflight(sc, "B", sc.cfg.ExitConcurrency)
+	// P1+P2 short -> optional P3 joins through the normal shortage path.
+	rep := sc.evaluate(base)
+	for i := 1; i <= 10 && !exitActive(rep, "C"); i++ {
+		tt := base.Add(700*time.Millisecond + time.Duration(i)*adaptiveEvalInterval)
+		setEffective(sc, "A", 30, tt)
+		setEffective(sc, "B", 20, tt)
+		setOrdered(sess, 50, tt)
+		rep = sc.evaluate(tt)
 	}
-	// Pause: the lower-priority line must be released while P1 stays. Release
-	// happens after a short grace or immediately on entering non-demand state.
+	if !exitActive(rep, "C") {
+		t.Fatalf("P3 should be active after P1+P2 shortage: %+v", rep.Exits)
+	}
+	// Pause: only optional P3 is released; P1+P2 remain as the baseline pair.
 	paused := true
 	srv.profiles.updateProgress("192.0.2.10", ProgressUpdate{ItemID: "item1", MediaSourceID: "ms1", PlaySessionID: "ps1", Paused: &paused})
-	tt = base.Add(3800 * time.Millisecond)
-	setEffective(sc, "A", 40, tt)
-	setEffective(sc, "B", 0, tt)
+	tt := base.Add(3800 * time.Millisecond)
+	setEffective(sc, "A", 30, tt)
+	setEffective(sc, "B", 20, tt)
+	setEffective(sc, "C", 0, tt)
 	setOrdered(sess, 0, tt)
 	rep = sc.evaluate(tt)
-	if exitActive(rep, "B") {
+	if exitActive(rep, "C") {
 		// Evaluate once more after the 1.5s grace period.
 		tt = base.Add(5600 * time.Millisecond)
-		setEffective(sc, "A", 0, tt)
+		setEffective(sc, "A", 30, tt)
+		setEffective(sc, "B", 20, tt)
+		setEffective(sc, "C", 0, tt)
 		setOrdered(sess, 0, tt)
 		rep = sc.evaluate(tt)
 	}
-	if exitActive(rep, "B") {
-		t.Fatalf("P2 should be released after pause grace: %+v", rep.Exits)
+	if exitActive(rep, "C") {
+		t.Fatalf("P3 should be released after pause grace: %+v", rep.Exits)
 	}
-	if !exitActive(rep, "A") {
-		t.Fatalf("P1 must remain active: %+v", rep.Exits)
+	if !exitActive(rep, "A") || !exitActive(rep, "B") {
+		t.Fatalf("P1+P2 baseline must remain active while paused: %+v", rep.Exits)
 	}
 	if rep.DemandState != "paused" {
 		t.Fatalf("demand state = %q want paused", rep.DemandState)

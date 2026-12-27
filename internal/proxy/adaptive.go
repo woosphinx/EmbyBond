@@ -359,6 +359,7 @@ type adaptiveScheduler struct {
 	gateTargetMbps      float64
 
 	shortageSince     time.Time
+	fastStallSince    time.Time
 	lastUpgradeNeedAt time.Time
 	stableSince       time.Time
 	nonDemandSince    time.Time
@@ -443,26 +444,43 @@ func newSchedulerWithContext(ctx context.Context, s *Server, sess *sessionRun, m
 			se.reason = "legacy static round-robin"
 		}
 	} else if len(sc.order) > 0 {
-		// Always begin with the highest-priority healthy configured exit.
-		first := sc.order[0]
+		// Every adaptive mode starts with the two highest-priority healthy
+		// lines active together. P1+P2 is the permanent aggregation floor;
+		// P3/P4 are only added when their combined capacity cannot keep up.
+		activated := 0
+		var first *schedExit
 		for _, se := range sc.order {
-			if se.e.healthyNow() {
+			if !se.e.healthyNow() {
+				continue
+			}
+			se.active = true
+			se.enabledAt = sc.started
+			if activated == 0 {
+				se.reason = "起播基础聚合线路：P1 立即取流"
+				if se.gate != nil {
+					se.gate.setUnlimited(true, sc.started)
+				}
 				first = se
+			} else {
+				se.reason = "起播基础聚合线路：P2 与 P1 共同取流"
+				if se.gate != nil {
+					se.gate.setUnlimited(true, sc.started)
+				}
+			}
+			activated++
+			if activated >= minimumCoreLines {
 				break
 			}
 		}
-		first.active = true
-		if first.gate != nil {
-			first.gate.setUnlimited(true, sc.started)
+		if first == nil {
+			first = sc.order[0]
 		}
-		first.enabledAt = sc.started
-		first.reason = "initial highest-priority exit"
 		for _, se := range sc.order {
-			if se != first {
-				se.reason = "standby: waiting for measured demand shortage"
+			if !se.active {
+				se.reason = "standby: waiting for P1+P2 measured demand shortage"
 			}
 		}
-		sc.lastReason = fmt.Sprintf("起播从 P%d（%s）开始", first.e.Priority, first.e.Name)
+		sc.lastReason = fmt.Sprintf("起播基础聚合：P1/P2 共 %d 条线路同时取流", activated)
 	}
 	sc.lastTick = sc.started
 	sc.refreshTargetLocked(sc.started)
@@ -480,7 +498,7 @@ func (sc *adaptiveScheduler) startBackground() {
 		return
 	}
 	go func() {
-		t := time.NewTicker(300 * time.Millisecond)
+		t := time.NewTicker(adaptiveEvalInterval)
 		defer t.Stop()
 		for {
 			select {
@@ -515,7 +533,18 @@ func (sc *adaptiveScheduler) setRangeTotal(total int64) {
 const (
 	verificationTTL         = 2 * time.Minute
 	verificationRefreshLead = 30 * time.Second
-	adaptiveEvalInterval    = 300 * time.Millisecond
+	// 200ms scheduling resolution keeps line addition responsive while still
+	// giving capacity/jitter statistics several samples per second.
+	adaptiveEvalInterval = 200 * time.Millisecond
+	// P1+P2 are the mandatory aggregation floor in every adaptive mode and
+	// allocation policy. P3/P4 are optional absorb tiers above this floor.
+	minimumCoreLines = 2
+	// Three consecutive scheduler ticks of genuine head-of-line wait with all
+	// active lines at their concurrency limit is sustained client starvation,
+	// not single-chunk jitter. It is short enough to add capacity before the
+	// player's own rebuffer becomes visible, yet long enough to reject one
+	// stalled chunk.
+	fastStallConfirm = 3 * adaptiveEvalInterval
 )
 
 func (sc *adaptiveScheduler) canUseExitLocked(se *schedExit, now time.Time) bool {
@@ -1293,6 +1322,111 @@ func (sc *adaptiveScheduler) lowestActiveLocked() *schedExit {
 	return low
 }
 
+// coreSetLocked returns the two highest-priority active lines. These are the
+// mandatory P1+P2 aggregation floor and must never be drained to standby or
+// released while paused.
+func (sc *adaptiveScheduler) coreSetLocked() map[*schedExit]bool {
+	core := make(map[*schedExit]bool, minimumCoreLines)
+	var first, second *schedExit
+	for _, se := range sc.order {
+		if !se.active {
+			continue
+		}
+		if first == nil || se.e.Priority < first.e.Priority {
+			second = first
+			first = se
+		} else if second == nil || se.e.Priority < second.e.Priority {
+			second = se
+		}
+	}
+	if first != nil {
+		core[first] = true
+	}
+	if second != nil {
+		core[second] = true
+	}
+	return core
+}
+
+// lowestDrainableActiveLocked returns the lowest-priority active line outside
+// the mandatory core. It returns nil when only the core remains, so controlled
+// drain stops at P1+P2 and cannot remove P2.
+func (sc *adaptiveScheduler) lowestDrainableActiveLocked() *schedExit {
+	core := sc.coreSetLocked()
+	var low *schedExit
+	for _, se := range sc.order {
+		if !se.active || core[se] {
+			continue
+		}
+		if low == nil || se.e.Priority > low.e.Priority {
+			low = se
+		}
+	}
+	return low
+}
+
+// activeLinesAtConcurrencyLimitLocked reports whether every active line has
+// all of its upstream concurrency slots occupied. Fast path upgrades require
+// this so P3/P4 cannot jump ahead while P1 or P2 still has idle slots.
+func (sc *adaptiveScheduler) activeLinesAtConcurrencyLimitLocked() bool {
+	active := 0
+	for _, se := range sc.order {
+		if !se.active {
+			continue
+		}
+		active++
+		if se.inflight < sc.cfg.ExitConcurrency {
+			return false
+		}
+	}
+	return active > 0
+}
+
+// ensureMinimumCoreLocked keeps at least two healthy usable lines active in
+// every adaptive mode. It never activates an unverified line: lazy-verified
+// candidates start verification and are admitted by the normal recovery path
+// once the probe succeeds.
+func (sc *adaptiveScheduler) ensureMinimumCoreLocked(now time.Time) bool {
+	if sc.mode == "legacy" {
+		return false
+	}
+	target := minimumCoreLines
+	if len(sc.order) < target {
+		target = len(sc.order)
+	}
+	if sc.activeCountLocked() >= target {
+		return false
+	}
+	changed := false
+	for sc.activeCountLocked() < target {
+		activated := false
+		for _, se := range sc.order {
+			if se.active || se.e == nil || !se.e.Enabled || se.e.inCooldown() || !se.e.healthyNow() || se.verifyState == "rejected" {
+				continue
+			}
+			if sc.m != nil && sc.m.lazyVerify && !sc.canUseExitLocked(se, now) {
+				if se.verifyState == "" && !now.Before(se.verifyRetryAfter) {
+					sc.startExitVerificationLocked(se, now, se.verified)
+				}
+				continue
+			}
+			se.active = true
+			se.enabledAt = now
+			se.reason = fmt.Sprintf("minimum P1+P2 aggregation floor (P%d)", se.e.Priority)
+			if se.gate != nil {
+				se.gate.setUnlimited(true, now)
+			}
+			changed = true
+			activated = true
+			break
+		}
+		if !activated {
+			break
+		}
+	}
+	return changed
+}
+
 func (sc *adaptiveScheduler) deactivateLocked(se *schedExit, reason string, now time.Time) {
 	if se == nil {
 		return
@@ -1581,24 +1715,20 @@ func (sc *adaptiveScheduler) hasActiveLowerLocked(se *schedExit) bool {
 }
 
 // applySupplementQuotasLocked implements supplement-mode priority allocation.
-// The highest active line is unlimited. Lower active lines are planned against
-// the remaining gap after higher lines' confirmed/estimated capacity, while a
-// capacity learner or quota-constrained line is allowed to use the full
-// remaining gap so an artificial quota cannot hide its capacity. When a lower
-// tier is active and shortage persists, a confirmed higher line gets periodic
-// controlled headroom above its confirmed capacity to re-check whether its
-// real capacity improved (for example a mobile/WAN link recovering).
+// The two highest-priority active lines (P1+P2 core) are unlimited so they
+// always aggregate together toward the dynamic target. Optional lines (P3/P4)
+// are planned against the remaining gap after the core's confirmed/estimated
+// capacity. A capacity learner or quota-constrained optional line gets the full
+// remaining gap so an artificial quota cannot hide its capacity. When an
+// optional tier is active and shortage persists, a confirmed core line gets a
+// periodic controlled re-probe above its confirmed capacity.
 func (sc *adaptiveScheduler) applySupplementQuotasLocked(now time.Time, gateTarget float64, eff map[string]float64, shortage bool) {
-	topActivePriority := 0
-	for _, se := range sc.order {
-		if se.active && (topActivePriority == 0 || se.e.Priority < topActivePriority) {
-			topActivePriority = se.e.Priority
-		}
-	}
+	core := sc.coreSetLocked()
 	remaining := gateTarget
 	if remaining < 0 {
 		remaining = 0
 	}
+	coreIndex := 0
 	for _, se := range sc.order {
 		if !se.active {
 			continue
@@ -1610,7 +1740,7 @@ func (sc *adaptiveScheduler) applySupplementQuotasLocked(now time.Time, gateTarg
 			continue
 		}
 		e := eff[se.e.Name]
-		if se.e.Priority == topActivePriority {
+		if core[se] {
 			if se.gate != nil {
 				se.gate.setUnlimited(true, now)
 			}
@@ -1621,8 +1751,8 @@ func (sc *adaptiveScheduler) applySupplementQuotasLocked(now time.Time, gateTarg
 			if e > capUsed {
 				capUsed = e
 			}
-			if capUsed <= 0 {
-				capUsed = remaining // let the top line reveal its capacity first
+			if capUsed <= 0 && coreIndex == 0 {
+				capUsed = remaining // let the first core line reveal its capacity
 			}
 			if capUsed > remaining {
 				capUsed = remaining
@@ -1631,6 +1761,7 @@ func (sc *adaptiveScheduler) applySupplementQuotasLocked(now time.Time, gateTarg
 			if remaining < 0 {
 				remaining = 0
 			}
+			coreIndex++
 			continue
 		}
 		if se.gate == nil {
@@ -2029,12 +2160,10 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			changed = true
 		}
 	}
-	// Never leave the session with zero usable active lines; verify first
+	// Never leave the session below the P1+P2 aggregation floor; verify first
 	// rather than activating an unchecked standby.
-	if sc.activeCountLocked() == 0 {
-		if sc.ensureActiveOrVerifyLocked(now) {
-			changed = true
-		}
+	if sc.ensureMinimumCoreLocked(now) {
+		changed = true
 	}
 	// Re-admit a recovered higher-priority line above the current lowest active
 	// one in its original priority position.
@@ -2102,21 +2231,25 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			sc.nonDemandSince = now
 		}
 		releaseGrace := 1500 * time.Millisecond
-		if state == "paused" && sc.activeCountLocked() > 1 && now.Sub(sc.nonDemandSince) >= releaseGrace {
-			keep := sc.highestActiveLocked()
+		if state == "paused" && sc.activeCountLocked() > minimumCoreLines && now.Sub(sc.nonDemandSince) >= releaseGrace {
+			keep := sc.coreSetLocked()
 			released := 0
 			for _, se := range sc.order {
-				if se.active && se != keep {
+				if se.active && !keep[se] {
 					sc.deactivateLocked(se, "standby: released during "+state, now)
 					released++
 				}
 			}
 			if released > 0 {
 				changed = true
-				if keep != nil {
-					keep.reason = "kept during " + state
+				var kept []int
+				for _, se := range sc.order {
+					if se.active {
+						se.reason = "kept during " + state
+						kept = append(kept, se.e.Priority)
+					}
 				}
-				sc.lastReason = fmt.Sprintf("暂停/停止期间无下载需求，已释放 %d 条低优先级线路，仅保留 P%d", released, keepPriority(keep))
+				sc.lastReason = fmt.Sprintf("暂停/停止期间无下载需求，已释放 %d 条线路，保留基础聚合线路 P%v", released, kept)
 				sc.emit("schedule-downgrade", sc.lastReason)
 				sc.nonDemandSince = now
 			}
@@ -2320,6 +2453,25 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		progressReady, progressReason = sc.supplementReadyForUpgradeLocked(now, preGate, eff, demandOK, localLimited)
 	}
 	capacitySatisfied := (mandatory || learned) && target.TargetMbps > 0 && totalEff >= target.TargetMbps*0.95
+	// Fast rebuffer path: when the client is genuinely waiting on missing head
+	// chunks while every active line is already using all concurrency slots,
+	// waiting the normal multi-second saturation/UpgradeWait window would make
+	// the player visibly stall before P3/P4 are allowed to help. Three
+	// consecutive 200ms evaluations of head-of-line starvation are required;
+	// single slow chunks or transient gaps reset the timer. P1/P2 themselves
+	// are already unlimited core lines, so this only promotes optional tiers.
+	progressEvidence := sc.progressState != "missing"
+	fastStallActive := shortage && holEvidence && progressEvidence && !sc.drain.active && sc.activeLinesAtConcurrencyLimitLocked()
+	if !fastStallActive {
+		sc.fastStallSince = time.Time{}
+	} else if sc.fastStallSince.IsZero() {
+		sc.fastStallSince = now
+	}
+	fastStall := fastStallActive && now.Sub(sc.fastStallSince) >= fastStallConfirm
+	if fastStall {
+		progressReady = true
+		progressReason = "fast_rebuffer_stall"
+	}
 	upgradeNeed := shortage && progressReady && !capacitySatisfied
 
 	// 1) Finish an upgrade validation started by a previous evaluation.
@@ -2331,7 +2483,25 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		if valWindow > 8*time.Second {
 			valWindow = 8 * time.Second
 		}
-		if now.Sub(sc.validation.started) >= valWindow {
+		if fastStall && now.Sub(sc.validation.started) >= fastStallConfirm && sc.validation.candidate != nil && ordered >= sc.validation.beforeOrdered {
+			// The newly started line already received full concurrency supply
+			// (activeLinesAtConcurrencyLimitLocked) and the player is still
+			// starved on head chunks. That is a constructive need for the tier;
+			// keep it and let the next optional tier be considered after fresh
+			// sustained-stall evidence if the shortage remains.
+			cand := sc.validation.candidate
+			sc.validation = validationState{}
+			cand.lastValidationTime = now
+			cand.validationResult = "passed_fast_stall"
+			cand.verified = true
+			cand.noBenefitUntil = time.Time{}
+			sc.lastReason = fmt.Sprintf("P%d 快速补线验证通过：客户端持续等待关键块，P1-P%d 并发槽位已用满", candPriority(cand), cand.e.Priority)
+			sc.emit("schedule-validate-pass", sc.lastReason)
+			sc.shortageSince = now
+			sc.fastStallSince = now
+			fastStall = false // require another sustained-stall interval before P4
+			changed = true
+		} else if now.Sub(sc.validation.started) >= valWindow {
 			cand := sc.validation.candidate
 			v := sc.validation
 			sc.validation = validationState{}
@@ -2501,8 +2671,8 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 				}
 			}
 		}
-	} else if !sc.validation.active && sc.activeCountLocked() > 1 {
-		lowest := sc.lowestActiveLocked()
+	} else if !sc.validation.active && sc.activeCountLocked() > minimumCoreLines {
+		lowest := sc.lowestDrainableActiveLocked()
 		cool := sc.cfg.Cooldown()
 		if cool < time.Second {
 			cool = time.Second
@@ -2515,7 +2685,7 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			// whether P4 can be reclaimed.
 			dwellOK = true
 		}
-		if lowest != nil && dwellOK && !now.Before(sc.drainRetryAfter) {
+		if lowest != nil && dwellOK && !now.Before(sc.drainRetryAfter) && !fastStall {
 			var higher float64
 			for _, se := range sc.order {
 				if se.active && se != lowest {
@@ -2593,6 +2763,10 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		demandOK := !sc.lastPaused && !bp && !localLimited && !clientLimited &&
 			state != "paused" && state != "backpressure" && state != "local_resource" && state != "cached"
 		progressReady, progressReason = sc.supplementReadyForUpgradeLocked(now, preGate, eff, demandOK, localLimited)
+		if fastStall {
+			progressReady = true
+			progressReason = "fast_rebuffer_stall"
+		}
 		upgradeNeed = shortage && progressReady && !capacitySatisfied
 	}
 	// 3) Upgrade only on sustained genuine capacity shortage, after validating that
@@ -2613,8 +2787,13 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 		}
 		if upgradeNeed || (shortage && !capacitySatisfied) {
 			// Startup/rebuffer upgrades are governed by sustained evidence below
-			// (UpgradeWait), not by a separate blanket ready gate.
-			if progressReady && !capacitySatisfied && now.Sub(sc.shortageSince) >= sc.cfg.UpgradeWait() && !now.Before(sc.noBenefitUntil) {
+			// (UpgradeWait), not by a separate blanket ready gate. The fast stall
+			// path already accumulated three full-slot head-wait ticks.
+			waitReady := now.Sub(sc.shortageSince) >= sc.cfg.UpgradeWait()
+			if fastStall {
+				waitReady = true
+			}
+			if progressReady && !capacitySatisfied && waitReady && !now.Before(sc.noBenefitUntil) {
 				var candidate *schedExit
 				for _, se := range sc.order {
 					// Do not skip an eligible higher-priority line just because its
@@ -2643,6 +2822,7 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 					sc.emitUpgradeDiagnosticLocked(now, candidate, target, ordered, totalEff, preGate, eff, progressReason)
 					candidate.active = true
 					candidate.enabledAt = now
+					sc.fastStallSince = time.Time{} // fast validation evidence must accrue after this tier is actively supplying slots
 					candidate.reason = "validating: fills measured bandwidth gap"
 					if sc.allocationModeLocked() != "balanced" {
 						sc.beginCapacityLearningLocked(candidate, now)

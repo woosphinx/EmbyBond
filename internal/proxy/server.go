@@ -92,6 +92,9 @@ type mapping struct {
 func (m *mapping) currentURL() *url.URL {
 	m.urlMu.Lock()
 	defer m.urlMu.Unlock()
+	if m.curURL == nil {
+		return nil
+	}
 	u := *m.curURL
 	return &u
 }
