@@ -1,8 +1,9 @@
-name: sync-v057
+name: sync-v057-temp
 on:
   push:
-    paths:
-      - '.github/workflows/sync-v057.yml'
+    branches: [main]
+    paths: ['.github/workflows/sync-v057.yml']
+  workflow_dispatch:
 permissions:
   contents: write
 jobs:
@@ -10,22 +11,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - name: Copy source archive
+      - name: Download and apply v0.5.7 source
         run: |
-          set -euo pipefail
-          curl -L --fail -o /tmp/embybond-v057-source.tar.gz 'https://aka.doubaocdn.com/s/golUdEe8tz'
-          tar -xzf /tmp/embybond-v057-source.tar.gz -C .
-      - name: Commit and push
-        run: |
-          set -euo pipefail
-          git config user.name 'woosphinx'
-          git config user.email 'woosphinx@users.noreply.github.com'
+          curl -fL "https://aka.doubaocdn.com/s/golUdEe8tz" -o /tmp/src.tar.gz
+          rm -rf /tmp/src && mkdir -p /tmp/src
+          tar -xzf /tmp/src.tar.gz -C /tmp/src
+          cp -a /tmp/src/. .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add -A
-          if git diff --cached --quiet; then
-            echo 'no changes'
-          else
-            git commit -m 'release: v0.5.7 reliability admission, capacity-aware scheduling and changelog'
-            git push origin HEAD:main
-          fi
+          if git diff --cached --quiet; then echo "no changes"; else git commit -m "release: EmbyBond v0.5.7 reliability and capacity scheduling"; git push; fi
