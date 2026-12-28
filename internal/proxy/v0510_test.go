@@ -359,8 +359,27 @@ func TestV0510B_P3OnlyAfterP2SaturatedAndObserved(t *testing.T) {
 	started := time.Now()
 	p3Early := false
 	var settled AdaptiveReport
+	foundBurstStart, foundBurstEnd := false, false
+	scanEvents := func() {
+		for _, ev := range env.server.events.recent() {
+			if ev.Kind == "schedule-burst-start" {
+				foundBurstStart = true
+			}
+			if ev.Kind == "schedule-burst-end" {
+				foundBurstEnd = true
+			}
+			if ev.Kind == "schedule-burst-start" || ev.Kind == "schedule-burst-end" {
+				if strings.Contains(ev.Msg, "127.0.0.1") || strings.Contains(ev.Msg, "tok-abc") ||
+					strings.Contains(ev.Msg, "/media/") || strings.Contains(ev.Msg, "expires") ||
+					strings.Contains(ev.Msg, "（B）") || strings.Contains(ev.Msg, "（C）") {
+					t.Fatalf("startup burst event leaked sensitive detail: %s", ev.Msg)
+				}
+			}
+		}
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
+		scanEvents()
 		select {
 		case err := <-done:
 			t.Fatalf("stream ended before observation completed: %v", err)
@@ -413,23 +432,9 @@ func TestV0510B_P3OnlyAfterP2SaturatedAndObserved(t *testing.T) {
 	if p2.SessionBytes <= 512*1024 || p3.SessionBytes <= 512*1024 {
 		t.Fatalf("P2/P3 must have delivered real media bytes: P2=%d P3=%d", p2.SessionBytes, p3.SessionBytes)
 	}
-	// Burst events must stay sanitized (no exit names, URLs, tokens or paths).
-	foundBurstStart, foundBurstEnd := false, false
-	for _, ev := range env.server.events.recent() {
-		if ev.Kind == "schedule-burst-start" {
-			foundBurstStart = true
-		}
-		if ev.Kind == "schedule-burst-end" {
-			foundBurstEnd = true
-		}
-		if ev.Kind == "schedule-burst-start" || ev.Kind == "schedule-burst-end" {
-			if strings.Contains(ev.Msg, "127.0.0.1") || strings.Contains(ev.Msg, "tok-abc") ||
-				strings.Contains(ev.Msg, "/media/") || strings.Contains(ev.Msg, "expires") ||
-				strings.Contains(ev.Msg, "（B）") || strings.Contains(ev.Msg, "（C）") {
-				t.Fatalf("startup burst event leaked sensitive detail: %s", ev.Msg)
-			}
-		}
-	}
+	// Check the bounded recent-event ring while the burst is in flight (above)
+	// and once more after settling, so early burst-start events cannot age out.
+	scanEvents()
 	if !foundBurstStart || !foundBurstEnd {
 		t.Fatalf("missing startup burst events: start=%v end=%v", foundBurstStart, foundBurstEnd)
 	}
