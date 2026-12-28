@@ -460,9 +460,18 @@ func TestV0510C_BriefP2JitterDoesNotStartP3(t *testing.T) {
 		t.Fatalf("P3 unexpectedly active before jitter: %+v", rep.Exits)
 	}
 
+	// Keep this hiccup below fastStallConfirm (600ms) so it exercises a genuinely
+	// brief P2 jitter. Sustained rebuffer rescue is covered separately by
+	// TestV055FullWindowHeadWaitDoesNotActivateLowerPriority. Release the stall
+	// from a timer so scheduler/test goroutine lag under -race cannot stretch it
+	// into a sustained-stall rescue window.
 	env.socks[1].stall.Store(true)
-	time.Sleep(900 * time.Millisecond)
-	env.socks[1].stall.Store(false)
+	released := make(chan struct{})
+	time.AfterFunc(400*time.Millisecond, func() {
+		env.socks[1].stall.Store(false)
+		close(released)
+	})
+	<-released
 
 	// Observe during jitter and for 2.5s after recovery. P3 must never start.
 	p3Active := false
