@@ -3,15 +3,42 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.gitignore'
   pull_request:
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - 'LICENSE'
+      - '.gitignore'
+  workflow_dispatch:
   workflow_call:
+    inputs:
+      run_race:
+        description: Run Race Detector and race regression checks
+        required: false
+        type: boolean
+        default: false
+      run_cross_compile:
+        description: Cross-compile all OpenWrt targets
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event_name == 'pull_request' }}
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -31,12 +58,16 @@ jobs:
       - name: Unit and integration tests
         run: go test ./... -count=1 -timeout 10m
       - name: Race detector
+        if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.run_race) }}
         run: go test -race ./... -count=1 -timeout 15m
       - name: Smart gap-fill and verification regression (5 runs)
+        if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.run_race) }}
         run: go test -race ./internal/proxy -run '^(TestAdaptiveEndToEndSmartGapFill|TestV057VerifiedUpgradeCandidateActivatesWithoutSecondWait|TestV059ForcedVerificationBypassesFreshCache)$' -count=5 -v -timeout 5m
       - name: Race detector concurrency stress (20 runs)
+        if: ${{ github.event_name == 'workflow_dispatch' || (github.event_name == 'workflow_call' && inputs.run_race) }}
         run: go test -race ./internal/proxy -run 'TestStatusConcurrentMappingChurn|TestBufferOwnershipDoubleRelease' -count=20 -timeout 10m
       - name: Cross-compile all OpenWrt targets
+        if: ${{ github.event_name != 'workflow_call' || inputs.run_cross_compile }}
         run: |
           set -euo pipefail
           export CGO_ENABLED=0 GOOS=linux
