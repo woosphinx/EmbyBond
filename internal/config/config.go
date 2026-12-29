@@ -93,6 +93,14 @@ type Config struct {
 	// StatsFile optionally enables low-frequency atomic persistence of per-node
 	// traffic totals. Empty disables disk persistence.
 	StatsFile string `json:"stats_file,omitempty"`
+	// PlaybackHistoryFile optionally enables the bounded (20 records, <=2 MiB)
+	// sanitized playback diagnostic summary file. Empty disables persistence.
+	PlaybackHistoryFile string `json:"playback_history_file,omitempty"`
+	// CacheFeedbackURL points to EBCache's lightweight loopback feedback endpoint
+	// (/__ebcache/feedback). Empty disables cache-aware dynamic target (for
+	// example aggregate-only mode, which never depends on EBCache).
+	CacheFeedbackURL        string `json:"cache_feedback_url,omitempty"`
+	CacheFeedbackIntervalMS int    `json:"cache_feedback_interval_ms,omitempty"`
 
 	// TLSInsecureSkipVerify is for local automated tests only. Never enable in production.
 	TLSInsecureSkipVerify bool `json:"tls_insecure_skip_verify,omitempty"`
@@ -336,6 +344,22 @@ func (c *Config) Finalize() error {
 	if int64(c.WindowMB)*1024*1024 < int64(c.ExitConcurrency)*2*c.ChunkSize() {
 		return fmt.Errorf("window_mb is too small for exit_concurrency and chunk_size_kb")
 	}
+	if strings.TrimSpace(c.CacheFeedbackURL) != "" {
+		fu, ferr := url.Parse(strings.TrimSpace(c.CacheFeedbackURL))
+		host := ""
+		if ferr == nil {
+			host = strings.ToLower(fu.Hostname())
+		}
+		if ferr != nil || fu.Scheme != "http" || (host != "127.0.0.1" && host != "localhost" && host != "::1") {
+			return fmt.Errorf("cache_feedback_url must be a loopback http URL")
+		}
+	}
+	if c.CacheFeedbackIntervalMS == 0 {
+		c.CacheFeedbackIntervalMS = 1000
+	}
+	if c.CacheFeedbackIntervalMS < 200 || c.CacheFeedbackIntervalMS > 10000 {
+		return fmt.Errorf("cache_feedback_interval_ms must be between 200 and 10000")
+	}
 	if int64(c.GlobalBufferMB)*1024*1024 < int64(c.ChunkSizeKB)*1024*2 {
 		return fmt.Errorf("global_buffer_mb must hold at least two chunks")
 	}
@@ -372,24 +396,32 @@ func (c *Config) EnabledExits() []ExitConfig {
 }
 
 // IsMediaHost reports whether host is explicitly allowed as an external media origin.
+// A whitelist entry also covers its subdomains: entering example.com allows
+// strm.example.com (common for Emby redirect/CDN hosts) while still rejecting
+// unrelated or lookalike domains.
 func (c *Config) IsMediaHost(host string) bool {
-	host = strings.ToLower(host)
-	for _, h := range c.MediaHosts {
-		if h == host {
-			return true
-		}
-	}
-	return false
+	return hostMatchesAny(host, c.MediaHosts)
 }
 
 // IsMediaRedirectHost reports whether host may be the target of a redirect from an allowed media host.
 func (c *Config) IsMediaRedirectHost(host string) bool {
-	host = strings.ToLower(host)
 	if c.IsMediaHost(host) {
 		return true
 	}
-	for _, h := range c.MediaRedirectHosts {
-		if strings.ToLower(strings.TrimSpace(h)) == host {
+	return hostMatchesAny(host, c.MediaRedirectHosts)
+}
+
+func hostMatchesAny(host string, patterns []string) bool {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "" {
+		return false
+	}
+	for _, raw := range patterns {
+		h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(raw)), ".")
+		if h == "" {
+			continue
+		}
+		if host == h || strings.HasSuffix(host, "."+h) {
 			return true
 		}
 	}

@@ -143,3 +143,36 @@ func TestEntityValidationMode(t *testing.T) {
 		t.Fatalf("invalid entity_validation accepted")
 	}
 }
+
+func TestMediaHostMatchesSubdomains(t *testing.T) {
+	c := validCfg()
+	c.MediaHosts = []string{"cdn.example.org", "media.example.com", ".", ""}
+	cases := []struct {
+		host string
+		want bool
+	}{
+		{"cdn.example.org", true},
+		{"strm.cdn.example.org", true},
+		{"a.b.cdn.example.org", true},
+		{"STRM.CDN.EXAMPLE.ORG.", true},
+		{"notcdn.example.org", false},
+		{"cdn.example.org.evil.com", false},
+		{"login.example.org", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := c.IsMediaHost(tc.host); got != tc.want {
+			t.Errorf("IsMediaHost(%q) = %v, want %v", tc.host, got, tc.want)
+		}
+	}
+	c.MediaRedirectHosts = []string{"cdn.example.net"}
+	if !c.IsMediaRedirectHost("edge.cdn.example.net") {
+		t.Errorf("IsMediaRedirectHost should cover subdomains of redirect hosts")
+	}
+	if !c.IsMediaRedirectHost("strm.cdn.example.org") {
+		t.Errorf("IsMediaRedirectHost should include media hosts and their subdomains")
+	}
+	if c.IsMediaRedirectHost("evilcdn.example.net") {
+		t.Errorf("IsMediaRedirectHost accepted lookalike host")
+	}
+}

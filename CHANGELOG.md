@@ -2,6 +2,11 @@
 
 本项目所有重要版本变化统一记录在此文件；发布流程会按版本号提取对应小节生成 GitHub Release Notes。
 
+## v0.5.20 — 2026-12-29 (Go core source)
+
+- 同步动态缓存水位调度、媒体实体一致性验证、回环控制和可选播放历史摘要。
+- Sync adaptive cache feedback, verification reuse and optional playback history. No router deployment.
+
 ## v0.5.15 — 关键切片紧急救援与容量配额整改
 
 ### 调度与聚合整改

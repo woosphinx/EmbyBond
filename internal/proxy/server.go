@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"embybond/internal/config"
@@ -61,6 +62,8 @@ type mediaMeta struct {
 	// later standby candidates lazily before they join aggregation.
 	baseSamples  [][32]byte
 	sampleFailed bool
+	// baseSamplesAt records when baseSamples was computed by lazy verification.
+	baseSamplesAt time.Time
 }
 
 type mapping struct {
@@ -73,9 +76,10 @@ type mapping struct {
 	baseURL *url.URL
 	curURL  *url.URL
 
-	probeMu sync.Mutex
-	meta    *mediaMeta
-	active  []*Exit
+	probeMu      sync.Mutex
+	meta         *mediaMeta
+	active       []*Exit
+	baseSampleMu sync.Mutex
 	// Lazy standby verification state (smart/fixed): only the base exit is
 	// validated at start; candidates are checked on demand and deduplicated.
 	lazyVerify     bool
@@ -84,6 +88,7 @@ type mapping struct {
 	verifiedExits  map[string]time.Time
 	verifyFlights  map[string]chan struct{}
 	verifyResults  map[string]verifyOutcome
+	verifyFeatures map[string]string
 	clientHdr      http.Header
 
 	hint MediaHint
@@ -164,6 +169,18 @@ type Server struct {
 	traffic    *trafficStore
 	statsStop  chan struct{}
 	closeOnce  sync.Once
+
+	// v0.5.19: EBCache feedback, verification cache and Clash pause guard.
+	cacheFB     *cacheFeedbackStore
+	verifyCache *verifyResultCache
+	control     *controlState
+
+	// v0.5.20: line-binding verification generation. Incremented whenever node
+	// bindings change (Clash recovery/apply) so stale verification tasks and
+	// old scheduler sessions cannot reuse invalidated results.
+	currentVerificationGeneration atomic.Uint64
+	// v0.5.20: bounded, sanitized playback diagnostic history.
+	history *playbackHistoryStore
 }
 
 // BufferStats is exposed in the status response so operators can see how much
@@ -193,9 +210,15 @@ func NewServer(cfg *config.Config) (*Server, error) {
 		authCache:  map[string]embyClientAuth{},
 		durLookups: map[string]durationLookupEntry{},
 		lookupSem:  make(chan struct{}, maxConcurrentDurationLookups),
-		traffic:    newTrafficStore(cfg.StatsFile),
-		statsStop:  make(chan struct{}),
+		traffic:     newTrafficStore(cfg.StatsFile),
+		statsStop:   make(chan struct{}),
+		cacheFB:     &cacheFeedbackStore{},
+		verifyCache: newVerifyResultCache(),
+		control:     &controlState{},
+		history:     newPlaybackHistoryStore(cfg.PlaybackHistoryFile),
 	}
+	s.currentVerificationGeneration.Store(1)
+	s.control.reason.Store("")
 	chunkSize := cfg.ChunkSize()
 	s.bufPool.New = func() any {
 		b := make([]byte, chunkSize)
@@ -243,6 +266,7 @@ func NewServer(cfg *config.Config) (*Server, error) {
 		},
 	}
 	s.rp = s.buildAPIProxy()
+	s.startCacheFeedbackPoller()
 	return s, nil
 }
 
@@ -630,6 +654,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
+	case r.URL.Path == "/__embybond/control":
+		s.handleControl(w, r)
 	case strings.HasPrefix(r.URL.Path, "/__embybond/media/"):
 		s.handleMedia(w, r)
 	default:
@@ -732,6 +758,16 @@ func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// A paused Clash binding must not let NEW aggregation sessions route through
+	// a missing/wrong P1 exit. Existing active sessions continue undisturbed.
+	if blocked, reason := s.clashPauseBlocked(); blocked && s.activeSessionCount() == 0 {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Retry-After", "3")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": reason, "code": "clash_paused"})
+		s.events.add(Event{Kind: "media-guard", Method: r.Method, Status: http.StatusServiceUnavailable, Error: "new session blocked while Clash P1 unavailable"})
+		return
+	}
 	s.serveMappedMedia(w, r, m)
 }
 
@@ -750,6 +786,9 @@ func (s *Server) finishSession(sess *sessionRun) {
 		s.recent = s.recent[len(s.recent)-20:]
 	}
 	s.sessMu.Unlock()
+	if s.history != nil {
+		s.history.record(s, sum)
+	}
 }
 
 type StatusResponse struct {

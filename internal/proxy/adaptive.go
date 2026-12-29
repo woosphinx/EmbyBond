@@ -93,7 +93,27 @@ type AdaptiveReport struct {
 	ValidationExit       string               `json:"validation_exit,omitempty"`
 	Backpressure         bool                 `json:"backpressure"`
 	LocalResourceLimited bool                 `json:"local_resource_limited"`
-	Reason               string               `json:"reason"`
+	// v0.5.19 cache-watermark-aware dynamic target diagnostics.
+	TargetReason       string  `json:"target_reason,omitempty"`
+	CacheFeedbackValid bool    `json:"cache_feedback_valid"`
+	CacheFeedbackNote  string  `json:"cache_feedback_note,omitempty"`
+	CacheProtectionSec float64 `json:"cache_protection_sec,omitempty"`
+	CacheMultiplier    float64 `json:"cache_multiplier,omitempty"`
+	CacheFull          bool    `json:"cache_full,omitempty"`
+	// v0.5.20: consumption/target basis and bounded session diagnostics.
+	ConsumptionMbps                 float64 `json:"consumption_mbps,omitempty"`
+	CacheFeedbackSamples            int     `json:"cache_feedback_samples,omitempty"`
+	CacheFeedbackValidSamples       int     `json:"cache_feedback_valid_samples,omitempty"`
+	CacheProtectionAvgSec           float64 `json:"cache_protection_avg_sec,omitempty"`
+	CacheProtectionMinSec           float64 `json:"cache_protection_min_sec,omitempty"`
+	CacheFeedbackValidRatio         float64 `json:"cache_feedback_valid_ratio,omitempty"`
+	CacheMultiplierChanges          int     `json:"cache_multiplier_changes,omitempty"`
+	CacheStarvationCount            int64   `json:"cache_starvation_count,omitempty"`
+	CacheReconnectCount             int64   `json:"cache_reconnect_count,omitempty"`
+	CacheForwardHighWatermarkBytes  int64   `json:"cache_forward_high_watermark_bytes,omitempty"`
+	CacheForwardLowWatermarkBytes   int64   `json:"cache_forward_low_watermark_bytes,omitempty"`
+	CacheSessionID                  string  `json:"cache_session_id,omitempty"`
+	Reason                          string  `json:"reason"`
 	Exits                []AdaptiveExitReport `json:"exits"`
 }
 
@@ -291,6 +311,10 @@ type schedExit struct {
 	verifiedAt         time.Time
 	verifiedTotal      int64
 	verifiedETag       string
+	// verifiedGeneration binds a successful verification to the current line
+	// binding generation. Old results become unusable immediately after
+	// Clash binding changes invalidate verification state.
+	verifiedGeneration uint64
 	verifyState        string // "" | verifying | rejected
 	verifyActive       bool   // verification is refreshing an already-active exit
 	verifyRetryAfter   time.Time
@@ -388,6 +412,29 @@ type adaptiveScheduler struct {
 	stableSince       time.Time
 	nonDemandSince    time.Time
 	lastTick          time.Time
+	// v0.5.19 EBCache watermark feedback -> dynamic target multiplier state.
+	dynTier           int
+	dynPendingTier    int
+	dynPendingSince   time.Time
+	dynProtectionSec  float64
+	dynFeedbackValid  bool
+	dynFeedbackReason string
+	dynTargetReason   string
+	dynMultiplier     float64
+	dynCacheFull      bool
+	// v0.5.20 per-session cache-watermark diagnostics.
+	dynSamples        int
+	dynValidSamples   int
+	dynProtSum        float64
+	dynProtMin        float64
+	dynMultChanges    int
+	dynLastMult       float64
+	dynStarveCount    int64
+	dynReconnectCount int64
+	dynCacheSessionID string
+	dynHighBytes      int64
+	dynLowBytes       int64
+	dynConsumptionMbps float64
 	prevBusyNanos     int64
 	prevEval          time.Time
 	hwHistory         []headWaitSample
@@ -441,7 +488,7 @@ func newSchedulerWithContext(ctx context.Context, s *Server, sess *sessionRun, m
 		s: s, ctx: ctx, mode: mode, cfg: s.cfg, sess: sess, m: m,
 		clientIP: clientIP, psid: hint.PlaySessionID, msid: hint.MediaSourceID,
 		notify: make(chan struct{}), started: time.Now(),
-		stopCh: make(chan struct{}),
+		stopCh: make(chan struct{}), dynTier: -1,
 	}
 	sc.estimator = newConsumptionEstimator(sess, sc.started)
 	if hint.PlaySessionID == "" && hint.Profile != nil {
@@ -576,7 +623,10 @@ const (
 	// chunk completion time but never allowed to grow without bound.
 	initialRescueDelay = 1500 * time.Millisecond
 	minRescueDelay     = 300 * time.Millisecond
-	maxRescueDelay     = 1500 * time.Millisecond
+	// 高延迟线路（如跨境代理单块 1.5–2.5 秒）下，1.5 秒上限会让正常慢块也
+	// 触发对冲、平白复制流量；把上限放宽到 4 秒，延迟按近期中位耗时的
+	// 1.5 倍计算，只在某条线路明显卡死时由备用线路接管。
+	maxRescueDelay = 4000 * time.Millisecond
 )
 
 func (sc *adaptiveScheduler) canUseExitLocked(se *schedExit, now time.Time) bool {
@@ -594,9 +644,11 @@ func (sc *adaptiveScheduler) canUseExitLocked(se *schedExit, now time.Time) bool
 	if se.verifyState == "verifying" && !se.verifyActive {
 		return false
 	}
-	if sc.m != nil && sc.m.lazyVerify {
+	if sc.m != nil && sc.m.lazyVerify && sc.s != nil {
+		curGen := sc.s.currentVerificationGeneration.Load()
+		genOK := se.verifiedGeneration == curGen || (se.verifiedGeneration == 0 && curGen <= 1)
 		metaOK := sc.m.meta == nil || (se.verifiedTotal == sc.m.meta.total && se.verifiedETag == sc.m.meta.etag)
-		if !metaOK {
+		if !metaOK || !genOK {
 			return false
 		}
 		freshSelf := se.verified && !se.verifiedAt.IsZero() && now.Sub(se.verifiedAt) <= verificationTTL
@@ -612,7 +664,9 @@ func (sc *adaptiveScheduler) canUseExitLocked(se *schedExit, now time.Time) bool
 			// Previously verified active line: allow a bounded grace window
 			// while its background refresh is running instead of dropping the
 			// line (and possibly never re-admitting it) merely due to TTL age.
-			if se.active && se.verified && se.verifyActive && !se.verifiedAt.IsZero() && now.Sub(se.verifiedAt) <= 2*verificationTTL {
+			// The grace window is only valid for the current line binding
+			// generation: invalidated verification evidence must not be used.
+			if se.active && se.verified && genOK && se.verifyActive && !se.verifiedAt.IsZero() && now.Sub(se.verifiedAt) <= 2*verificationTTL {
 				return true
 			}
 			return false
@@ -635,6 +689,12 @@ func (sc *adaptiveScheduler) needsActiveVerificationRefreshLocked(se *schedExit,
 	}
 	if !se.verified || se.verifiedAt.IsZero() {
 		return true
+	}
+	if sc.s != nil {
+		curGen := sc.s.currentVerificationGeneration.Load()
+		if se.verifiedGeneration != curGen && !(se.verifiedGeneration == 0 && curGen <= 1) {
+			return true
+		}
 	}
 	if now.Sub(se.verifiedAt) >= verificationTTL-verificationRefreshLead {
 		return true
@@ -1732,6 +1792,24 @@ func (sc *adaptiveScheduler) refreshTargetLocked(now time.Time) {
 		rate = normalizeRate(progress.PlaybackRate)
 	}
 	sc.lastPaused = paused
+	// EBCache feedback is optional and strictly read-only. Missing/stale or
+	// session-mismatched feedback falls back to the independent static target.
+	var fb CacheFeedback
+	fbOK := false
+	fbReason := "cache_feedback_not_configured"
+	mediaID := ""
+	if sc.m != nil {
+		mediaID = sc.m.id
+	}
+	if strings.TrimSpace(sc.cfg.CacheFeedbackURL) != "" && sc.s.cacheFB != nil {
+		fb, fbOK, fbReason = sc.s.cacheFB.snapshotFor(mediaID, now)
+	}
+	if fbOK && !fb.PlaybackActive {
+		// EBCache reports the main playback reader is no longer active (pause or
+		// idle). Do not interpret falling throughput as a bandwidth shortage.
+		paused = true
+	}
+	sc.lastPaused = paused
 	switch {
 	case paused:
 		sc.progressState = "paused"
@@ -1763,7 +1841,227 @@ func (sc *adaptiveScheduler) refreshTargetLocked(now time.Time) {
 	} else {
 		sc.learning = learningEstimate{Reason: "非智能模式"}
 	}
+	sc.applyCacheWatermarkTargetLocked(now, &base, rate, fb, fbOK, fbReason)
 	sc.target = base
+}
+
+// applyCacheWatermarkTargetLocked converts EBCache contiguous forward cache
+// bytes + trusted media bitrate into a protection duration and selects a
+// dynamic bandwidth multiplier. EBCache never starts/stops lines; this only
+// adjusts the target consumed by the existing adaptive scheduler.
+//
+// Balanced preset (SafetyFactor=3.0) initial table:
+//
+//	protection < 10s   -> 3.0x (升档立即生效)
+//	10s..30s            -> 2.0x
+//	30s..60s            -> 1.5x
+//	> 60s               -> 1.2x (降档需滞回与延迟)
+//
+// Thresholds scale down when the configured cache capacity cannot hold 60s of
+// the current bitrate, so high-bitrate media can still reach lower multipliers.
+func (sc *adaptiveScheduler) applyCacheWatermarkTargetLocked(now time.Time, target *TargetInfo, rate float64, fb CacheFeedback, fbOK bool, fbReason string) {
+	if target == nil {
+		return
+	}
+	sc.dynSamples++
+	sc.dynFeedbackValid = false
+	sc.dynCacheFull = false
+	if !fbOK {
+		sc.dynTier = -1
+		sc.dynPendingTier = 0
+		sc.dynPendingSince = time.Time{}
+		sc.dynProtectionSec = 0
+		sc.dynMultiplier = 0
+		sc.dynLastMult = 0
+		sc.dynConsumptionMbps = 0
+		sc.dynFeedbackReason = fbReason
+		sc.dynTargetReason = "缓存水位反馈不可用（" + fbReason + "），按固定倍率独立调度"
+		return
+	}
+	bitrate := 0.0
+	bitrateSrc := ""
+	if target.BitrateMbps > 0 && target.BitrateSource != BitrateSourceUnknown &&
+		target.BitrateSource != "adaptive-reference" && target.BitrateConfidence >= 0.60 {
+		bitrate = target.BitrateMbps
+		bitrateSrc = target.BitrateSource
+	} else if fb.EstimatedBitrateMbps != nil && *fb.EstimatedBitrateMbps > 0 {
+		bitrate = *fb.EstimatedBitrateMbps
+		bitrateSrc = "cache-feedback"
+	}
+	if bitrate <= 0 {
+		sc.dynTier = -1
+		sc.dynPendingTier = 0
+		sc.dynProtectionSec = 0
+		sc.dynMultiplier = 0
+		sc.dynLastMult = 0
+		sc.dynConsumptionMbps = 0
+		sc.dynFeedbackReason = "bitrate_untrusted"
+		sc.dynTargetReason = "缓存水位反馈缺少可信码率，按固定倍率独立调度"
+		return
+	}
+	if rate <= 0 {
+		rate = 1.0
+	}
+	if fb.ContiguousForwardBytes < 0 {
+		fb.ContiguousForwardBytes = 0
+	}
+	// Use the actual effective forward high-watermark boundary for protection
+	// and tier scaling (fallback to capacity only for legacy feedback payloads).
+	highBytes := fb.ForwardHighWatermarkBytes
+	if highBytes <= 0 {
+		highBytes = fb.CacheCapacityBytes
+	}
+	if highBytes <= 0 {
+		sc.dynTier = -1
+		sc.dynPendingTier = 0
+		sc.dynProtectionSec = 0
+		sc.dynMultiplier = 0
+		sc.dynLastMult = 0
+		sc.dynConsumptionMbps = 0
+		sc.dynFeedbackReason = "high_watermark_missing"
+		sc.dynTargetReason = "缓存反馈缺少前向高水位，按固定倍率独立调度"
+		return
+	}
+	// Single basis for protection time, target bandwidth and multiplier:
+	// consumption = media bitrate * playback rate. Never multiply twice.
+	consumptionMbps := bitrate * rate
+	protSec := float64(fb.ContiguousForwardBytes) * 8 / (consumptionMbps * 1e6)
+	maxProtectionSec := float64(highBytes) * 8 / (consumptionMbps * 1e6)
+	// Scale the 10/30/60s tier boundaries from the real forward high watermark.
+	// Keep the top boundary at most ~78% of the high watermark (the 15% drain
+	// hysteresis margin), so high-bitrate media can always reach tier 3.
+	scale := maxProtectionSec * 0.90 / (60.0 * 1.15)
+	if scale > 1.0 {
+		scale = 1.0
+	}
+	if scale <= 0 {
+		scale = 0.001
+	}
+	t10, t30, t60 := 10*scale, 30*scale, 60*scale
+	// Defensive cap: the highest boundary must never exceed the real forward
+	// high-watermark protection duration.
+	if t60 > maxProtectionSec {
+		t60 = maxProtectionSec
+		if t30 > t60 {
+			t30 = t60
+		}
+		if t10 > t30 {
+			t10 = t30
+		}
+	}
+	tier := 0
+	switch {
+	case protSec < t10:
+		tier = 0
+	case protSec < t30:
+		tier = 1
+	case protSec < t60:
+		tier = 2
+	default:
+		tier = 3
+	}
+	if sc.dynTier < 0 {
+		sc.dynTier = tier
+		sc.dynPendingTier = 0
+		sc.dynPendingSince = time.Time{}
+	} else if tier < sc.dynTier {
+		// Raise target immediately when cache protection is insufficient.
+		sc.dynTier = tier
+		sc.dynPendingTier = 0
+		sc.dynPendingSince = time.Time{}
+	} else if tier > sc.dynTier {
+		// Lower target only after a sustained margin across the boundary.
+		upperBoundary := t60
+		switch sc.dynTier {
+		case 0:
+			upperBoundary = t10
+		case 1:
+			upperBoundary = t30
+		case 2:
+			upperBoundary = t60
+		}
+		if protSec >= upperBoundary*1.15 {
+			if sc.dynPendingTier != tier {
+				sc.dynPendingTier = tier
+				sc.dynPendingSince = now
+			} else if now.Sub(sc.dynPendingSince) >= 15*time.Second {
+				sc.dynTier = tier
+				sc.dynPendingTier = 0
+				sc.dynPendingSince = time.Time{}
+			}
+		} else {
+			sc.dynPendingTier = 0
+			sc.dynPendingSince = time.Time{}
+		}
+	} else {
+		sc.dynPendingTier = 0
+		sc.dynPendingSince = time.Time{}
+	}
+	if sc.dynTier < 0 {
+		sc.dynTier = 0
+	}
+	if sc.dynTier > 3 {
+		sc.dynTier = 3
+	}
+	// Preset anchor is SafetyFactor (3.0 for balanced); fractions reproduce
+	// balanced 3.0/2.0/1.5/1.2 and scale proportionally for other presets.
+	fractions := [4]float64{1.0, 2.0 / 3.0, 0.5, 0.4}
+	mult := sc.cfg.SafetyFactor * fractions[sc.dynTier]
+	if mult < 1.1 {
+		mult = 1.1
+	}
+	targetMbps := consumptionMbps * mult
+	if sc.cfg.MaxTargetMbps > 0 && targetMbps > sc.cfg.MaxTargetMbps {
+		targetMbps = sc.cfg.MaxTargetMbps
+	}
+	if sc.dynLastMult > 0 && math.Abs(mult-sc.dynLastMult) > 0.05 {
+		sc.dynMultChanges++
+	}
+	sc.dynLastMult = mult
+	target.BitrateMbps = bitrate
+	if bitrateSrc != "" {
+		target.BitrateSource = bitrateSrc
+	}
+	target.PlaybackRate = rate
+	target.TargetMbps = targetMbps
+	target.TargetSource = "cache-feedback"
+	target.Mandatory = true
+	sc.dynFeedbackValid = true
+	sc.dynProtectionSec = protSec
+	sc.dynMultiplier = mult
+	sc.dynConsumptionMbps = consumptionMbps
+	sc.dynHighBytes = highBytes
+	sc.dynLowBytes = fb.ForwardLowWatermarkBytes
+	sc.dynCacheSessionID = fb.SessionID
+	if fb.StarvationCount > sc.dynStarveCount {
+		sc.dynStarveCount = fb.StarvationCount
+	}
+	if fb.ReconnectCount > sc.dynReconnectCount {
+		sc.dynReconnectCount = fb.ReconnectCount
+	}
+	sc.dynValidSamples++
+	sc.dynProtSum += protSec
+	if sc.dynValidSamples == 1 || protSec < sc.dynProtMin {
+		sc.dynProtMin = protSec
+	}
+	sc.dynFeedbackReason = ""
+	// Cache-full is judged against the real forward high-watermark boundary,
+	// never the raw cache capacity. A small 5% tolerance covers EBCache's
+	// block-aligned stop just below/at its configured high watermark.
+	if fb.ContiguousForwardBytes*100 >= highBytes*95 || (fb.ForwardHighWatermarkBytes > 0 && fb.ContiguousForwardBytes >= fb.ForwardHighWatermarkBytes) {
+		sc.dynCacheFull = true
+	}
+	cappedNote := ""
+	if sc.cfg.MaxTargetMbps > 0 && consumptionMbps*mult > sc.cfg.MaxTargetMbps+0.001 {
+		cappedNote = fmt.Sprintf("；受最大目标 %.2f Mbps 限制", sc.cfg.MaxTargetMbps)
+	}
+	sc.dynTargetReason = fmt.Sprintf("保护 %.1fs（消费 %.2f Mbps=码率 %.2f×%.2fx；水位上限 %.1fs→分界 %.1f/%.1f/%.1fs；倍率 %.2f×/%.2f×/%.2f×/%.2f×）→ 目标 %.2f Mbps（%.2f×消费）%s",
+		protSec, consumptionMbps, bitrate, rate, maxProtectionSec, t10, t30, t60,
+		math.Max(1.1, sc.cfg.SafetyFactor*1.0), math.Max(1.1, sc.cfg.SafetyFactor*2.0/3.0),
+		math.Max(1.1, sc.cfg.SafetyFactor*0.5), math.Max(1.1, sc.cfg.SafetyFactor*0.4), targetMbps, mult, cappedNote)
+	if sc.dynCacheFull {
+		sc.dynTargetReason += "；缓存已达前向高水位，不因下游背压触发升档"
+	}
 }
 
 // trackProgressLocked records whether the client's media position is actually
@@ -2265,6 +2563,9 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 	if state == "demand" && !ready {
 		state = "startup"
 	}
+	if sc.dynCacheFull && (state == "demand" || state == "startup") {
+		state = "cached"
+	}
 	sc.lastDemandState = state
 	sc.demandDetail = classifyDemandDetail(state, sc.progressState, sc.progressAdvancing, !sc.lastSeekAt.IsZero() && now.Sub(sc.lastSeekAt) <= 5*time.Second)
 
@@ -2497,7 +2798,7 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			shortage = holEvidence && ordered > 0.05 && totalEff > 0.05 && upstreamGap
 		}
 	}
-	shortage = shortage && !clientLimited && !sc.lastPaused && !localLimited &&
+	shortage = shortage && !clientLimited && !sc.lastPaused && !localLimited && !sc.dynCacheFull &&
 		state != "paused" && state != "backpressure" && state != "local_resource" && state != "cached"
 
 	// Startup burst: during the first moments of playback all healthy lines
@@ -2683,6 +2984,9 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 			cand.lastValidationTime = now
 			cand.validationResult = "passed_fast_stall"
 			cand.verified = true
+			if sc.s != nil {
+				cand.verifiedGeneration = sc.s.currentVerificationGeneration.Load()
+			}
 			cand.noBenefitUntil = time.Time{}
 			sc.lastReason = fmt.Sprintf("P%d 快速补线验证通过：客户端持续等待关键块，P1-P%d 并发槽位已用满", candPriority(cand), cand.e.Priority)
 			sc.emit("schedule-validate-pass", sc.lastReason)
@@ -2761,6 +3065,9 @@ func (sc *adaptiveScheduler) evaluate(now time.Time) AdaptiveReport {
 						cand.validationResult = "passed"
 						cand.noBenefitUntil = time.Time{}
 						cand.verified = true
+						if sc.s != nil {
+							cand.verifiedGeneration = sc.s.currentVerificationGeneration.Load()
+						}
 					} else {
 						cand.validationResult = "no_benefit"
 						cand.noBenefitCount++
@@ -3212,6 +3519,9 @@ func (sc *adaptiveScheduler) activateStartupBurst(base *Exit) {
 			if se.e == base {
 				se.verified = true
 				se.verifiedAt = now
+				if sc.s != nil {
+					se.verifiedGeneration = sc.s.currentVerificationGeneration.Load()
+				}
 			}
 		}
 		return
@@ -3234,6 +3544,9 @@ func (sc *adaptiveScheduler) activateStartupBurst(base *Exit) {
 			se.active = true
 			se.verified = true
 			se.verifiedAt = now
+			if sc.s != nil {
+				se.verifiedGeneration = sc.s.currentVerificationGeneration.Load()
+			}
 			if sc.m != nil && sc.m.meta != nil {
 				se.verifiedTotal = sc.m.meta.total
 				se.verifiedETag = sc.m.meta.etag
@@ -3266,6 +3579,9 @@ func (sc *adaptiveScheduler) activateStartupBurst(base *Exit) {
 		if sc.m == nil || !sc.m.lazyVerify {
 			se.verified = true
 			se.verifiedAt = now
+			if sc.s != nil {
+				se.verifiedGeneration = sc.s.currentVerificationGeneration.Load()
+			}
 			if sc.m != nil && sc.m.meta != nil {
 				se.verifiedTotal = sc.m.meta.total
 				se.verifiedETag = sc.m.meta.etag
@@ -3442,7 +3758,29 @@ func (sc *adaptiveScheduler) updateReportLocked(now time.Time, demand string, or
 		DeliveredMbps: round1(ordered), DeliveredWindowSec: 3,
 		HeadWaitRatio: round3(waitRatio), BackpressureRatio: round3(busyRatio),
 		BufferedBytes: sc.sess.bufferedBytes(), Reason: sc.lastReason,
+		TargetReason:       sc.dynTargetReason,
+		CacheFeedbackValid: sc.dynFeedbackValid,
+		CacheFeedbackNote:  sc.dynFeedbackReason,
+		CacheProtectionSec: round1(sc.dynProtectionSec),
+		CacheMultiplier:    round2(sc.dynMultiplier),
+		CacheFull:          sc.dynCacheFull,
+		ConsumptionMbps:    round2(sc.dynConsumptionMbps),
+		CacheFeedbackSamples:      sc.dynSamples,
+		CacheFeedbackValidSamples: sc.dynValidSamples,
+		CacheMultiplierChanges:    sc.dynMultChanges,
+		CacheStarvationCount:      sc.dynStarveCount,
+		CacheReconnectCount:       sc.dynReconnectCount,
+		CacheForwardHighWatermarkBytes: sc.dynHighBytes,
+		CacheForwardLowWatermarkBytes:  sc.dynLowBytes,
+		CacheSessionID:                  sc.dynCacheSessionID,
 		Exits: make([]AdaptiveExitReport, 0, len(sc.order)),
+	}
+	if sc.dynValidSamples > 0 {
+		rep.CacheProtectionAvgSec = round1(sc.dynProtSum / float64(sc.dynValidSamples))
+		rep.CacheProtectionMinSec = round1(sc.dynProtMin)
+	}
+	if sc.dynSamples > 0 {
+		rep.CacheFeedbackValidRatio = round3(float64(sc.dynValidSamples) / float64(sc.dynSamples))
 	}
 	if sc.mode == "smart" && sc.target.TargetSource != "adaptive-reference" {
 		if sc.target.BitrateSource == BitrateSourceObserved {
@@ -3858,6 +4196,7 @@ func (sc *adaptiveScheduler) tryAcquireRescue(owner *Exit, expected int) (*Exit,
 		}
 		se.inflight++
 		sc.hedgeInflight++
+		sc.sess.rescueCount.Add(1)
 		return se.e, true
 	}
 	return nil, false

@@ -409,31 +409,59 @@ func sampleWindows(total int64) [][2]int64 {
 
 func (s *Server) sampleHashes(ctx context.Context, e *Exit, m *mapping, meta *mediaMeta, clientHdr http.Header) ([][32]byte, error) {
 	wins := sampleWindows(meta.total)
-	out := make([][32]byte, 0, len(wins))
-	for _, w := range wins {
-		hdr := externalHeaders(clientHdr, fmt.Sprintf("bytes=%d-%d", w[0], w[1]))
-		hdr.Del("If-Range")
-		resp, err := s.mediaRoundTrip(ctx, e, m, http.MethodGet, hdr)
+	if len(wins) == 0 {
+		return nil, errors.New("no sample windows")
+	}
+	// Fetch prefix/middle/suffix windows concurrently: sequential requests over
+	// a high-latency proxy could take 3 RTTs and starve first-byte delivery.
+	wctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	out := make([][32]byte, len(wins))
+	errs := make([]error, len(wins))
+	var wg sync.WaitGroup
+	for i, w := range wins {
+		wg.Add(1)
+		go func(i int, w [2]int64) {
+			defer wg.Done()
+			hdr := externalHeaders(clientHdr, fmt.Sprintf("bytes=%d-%d", w[0], w[1]))
+			hdr.Del("If-Range")
+			resp, err := s.mediaRoundTrip(wctx, e, m, http.MethodGet, hdr)
+			if err != nil {
+				errs[i] = err
+				cancel()
+				return
+			}
+			ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
+			crs, cre, tot, okCR := ParseContentRange(resp.Header.Get("Content-Range"))
+			expected := int(w[1] - w[0] + 1)
+			if resp.StatusCode != http.StatusPartialContent || !okCR || crs != w[0] || cre != w[1] || tot != meta.total ||
+				(ce != "" && ce != "identity") || resp.Header.Get("ETag") != meta.etag {
+				resp.Body.Close()
+				errs[i] = fmt.Errorf("sample verification failed status=%d", resp.StatusCode)
+				cancel()
+				return
+			}
+			buf := make([]byte, expected)
+			n, rerr := io.ReadFull(resp.Body, buf)
+			resp.Body.Close()
+			if rerr != nil || n != expected {
+				errs[i] = errors.New("sample short read")
+				cancel()
+				return
+			}
+			e.recordProbe(int64(n))
+			s.noteProbeTraffic(ctx, e, int64(n))
+			out[i] = sha256.Sum256(buf)
+		}(i, w)
+	}
+	wg.Wait()
+	for _, err := range errs {
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return nil, err
 		}
-		ce := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Encoding")))
-		crs, cre, tot, okCR := ParseContentRange(resp.Header.Get("Content-Range"))
-		expected := int(w[1] - w[0] + 1)
-		if resp.StatusCode != http.StatusPartialContent || !okCR || crs != w[0] || cre != w[1] || tot != meta.total ||
-			(ce != "" && ce != "identity") || resp.Header.Get("ETag") != meta.etag {
-			resp.Body.Close()
-			return nil, fmt.Errorf("sample verification failed status=%d", resp.StatusCode)
-		}
-		buf := make([]byte, expected)
-		n, rerr := io.ReadFull(resp.Body, buf)
-		resp.Body.Close()
-		if rerr != nil || n != expected {
-			return nil, errors.New("sample short read")
-		}
-		e.recordProbe(int64(n))
-		s.noteProbeTraffic(ctx, e, int64(n))
-		out = append(out, sha256.Sum256(buf))
 	}
 	return out, nil
 }
@@ -671,19 +699,12 @@ func (s *Server) probeMetadataLazy(ctx context.Context, m *mapping, clientHdr ht
 		return nil, nil, errProbeUnavailable
 	}
 	meta := *base.meta
-	enforceStrong := isStrongETag(meta.etag) || s.cfg.EntityValidation == "sampled"
-	if isStrongETag(meta.etag) || s.cfg.EntityValidation == "sampled" {
-		if !isStrongETag(meta.etag) {
-			meta.sampled = true
-		}
-		baseSamples, sampleErr := s.sampleHashes(pctx, base.exit, m, &meta, clientHdr)
-		if sampleErr != nil {
-			meta.sampleFailed = true
-			s.events.add(Event{Kind: "probe", Exit: base.exit.Name, Status: base.status, Error: "base content sample failed; aggregation disabled"})
-		} else {
-			meta.baseSamples = baseSamples
-		}
-	} else if !enforceStrong {
+	// Never run sampled content windows on the first-byte path: a high-latency
+	// CDN can take several seconds per range, causing the player to cancel
+	// before playback starts. Base samples are fetched lazily on the first
+	// standby verification instead. Without a strong ETag the base exit still
+	// delivers single-line; standby exits are rejected until verified.
+	if !isStrongETag(meta.etag) {
 		meta.sampled = true
 	}
 	m.meta = &meta
@@ -713,7 +734,12 @@ type verifyOutcome struct {
 	mismatch   bool
 	canceled   bool
 	inProgress bool
+	cached     bool
 	at         time.Time
+	// v0.5.20: entity feature and line-binding generation that produced this
+	// outcome. Results from an older generation must never be reused.
+	featureKey string
+	generation uint64
 }
 
 func (o verifyOutcome) terminal() bool { return o.ok || o.mismatch }
@@ -741,6 +767,40 @@ func (s *Server) verifyExitForMappingRefresh(ctx context.Context, m *mapping, e 
 	meta := *m.meta
 	clientHdr := m.clientHdr
 	m.probeMu.Unlock()
+	gen := s.currentVerificationGeneration.Load()
+	entityCore := verifyEntityCore(m, meta.total)
+	featureKey := verifyFeatureKey(&meta, entityCore)
+	// Fast path: metadata already carries reliable entity features (strong
+	// validator or sampled hashes cached on this mapping). Reuse a recent
+	// verification only when entity features and binding generation still match.
+	if !refresh && s.verifyCache != nil && featureKey != "" && s.currentVerificationGeneration.Load() == gen {
+		if ck := s.verifyCacheKeyFor(m, &meta, e); ck != "" {
+			if res, ok := s.verifyCache.get(ck, time.Now()); ok && (res.generation == 0 || res.generation == gen) {
+				if s.currentVerificationGeneration.Load() != gen {
+					return verifyOutcome{canceled: true, reason: "verification invalidated by line binding change", at: time.Now(), generation: gen, featureKey: featureKey}
+				}
+				res.cached = true
+				res.generation = gen
+				res.featureKey = featureKey
+				if res.ok {
+					s.markExitVerifiedGen(m, e, res.at, "standby exit verification reused from short-term cache", gen, featureKey)
+				}
+				m.verifyMu.Lock()
+				if m.verifyResults == nil {
+					m.verifyResults = map[string]verifyOutcome{}
+				}
+				if m.verifyFeatures == nil {
+					m.verifyFeatures = map[string]string{}
+				}
+				m.verifyResults[e.Name] = res
+				if res.ok {
+					m.verifyFeatures[e.Name] = featureKey
+				}
+				m.verifyMu.Unlock()
+				return res
+			}
+		}
+	}
 
 	m.verifyMu.Lock()
 	if m.verifyFlights == nil {
@@ -749,17 +809,22 @@ func (s *Server) verifyExitForMappingRefresh(ctx context.Context, m *mapping, e 
 	if m.verifyResults == nil {
 		m.verifyResults = map[string]verifyOutcome{}
 	}
-	if t, ok := m.verifiedExits[e.Name]; ok && !refresh && time.Since(t) < verificationTTL {
+	if m.verifyFeatures == nil {
+		m.verifyFeatures = map[string]string{}
+	}
+	if t, ok := m.verifiedExits[e.Name]; ok && !refresh && featureKey != "" && m.verifyFeatures[e.Name] == featureKey && time.Since(t) < verificationTTL {
 		m.verifyMu.Unlock()
-		return verifyOutcome{ok: true, at: t}
+		return verifyOutcome{ok: true, at: t, featureKey: featureKey, generation: gen}
 	}
 	if res, ok := m.verifyResults[e.Name]; ok {
 		age := time.Since(res.at)
+		featureOK := featureKey != "" && res.featureKey == featureKey
+		genOK := res.generation == 0 || res.generation == gen
 		// A canceled verification says nothing about entity consistency. Never
 		// reuse it as a cached answer; a new call must be allowed to retry
 		// immediately instead of leaving a healthy higher-priority line stuck
 		// on standby while lower-priority lines carry the stream.
-		if !res.canceled && ((res.mismatch && age < 5*time.Minute) || (res.ok && !refresh && age < verificationTTL) || (!res.mismatch && !res.ok && age < 3*time.Second)) {
+		if featureOK && genOK && !res.canceled && ((res.mismatch && age < 5*time.Minute) || (res.ok && !refresh && age < verificationTTL) || (!res.mismatch && !res.ok && age < 3*time.Second)) {
 			m.verifyMu.Unlock()
 			return res
 		}
@@ -768,15 +833,18 @@ func (s *Server) verifyExitForMappingRefresh(ctx context.Context, m *mapping, e 
 		m.verifyMu.Unlock()
 		select {
 		case <-ch:
+			if s.currentVerificationGeneration.Load() != gen {
+				return verifyOutcome{canceled: true, reason: "verification invalidated by line binding change", at: time.Now(), generation: gen, featureKey: featureKey}
+			}
 			m.verifyMu.Lock()
 			res, ok := m.verifyResults[e.Name]
 			m.verifyMu.Unlock()
-			if ok {
+			if ok && (res.generation == 0 || res.generation == gen) {
 				return res
 			}
-			return verifyOutcome{inProgress: true, reason: "verification already in progress", at: time.Now()}
+			return verifyOutcome{inProgress: true, reason: "verification already in progress", at: time.Now(), generation: gen, featureKey: featureKey}
 		case <-ctx.Done():
-			return verifyOutcome{canceled: true, reason: "verification canceled", at: time.Now()}
+			return verifyOutcome{canceled: true, reason: "verification canceled", at: time.Now(), generation: gen, featureKey: featureKey}
 		}
 	}
 	ch := make(chan struct{})
@@ -790,15 +858,54 @@ func (s *Server) verifyExitForMappingRefresh(ctx context.Context, m *mapping, e 
 	m.verifyingExits[e.Name] = true
 	m.verifyMu.Unlock()
 
+	var sharedKey string
+	var sharedWait *verifyWait
 	finish := func(out verifyOutcome) verifyOutcome {
 		out.at = time.Now()
+		out.generation = gen
+		if out.featureKey == "" {
+			out.featureKey = featureKey
+		}
+		if s.currentVerificationGeneration.Load() != gen {
+			// The line binding changed while this probe was in flight. Never
+			// publish its result into the new verification generation.
+			out = verifyOutcome{
+				canceled: true, reason: "verification invalidated by line binding change",
+				at: time.Now(), generation: gen, featureKey: featureKey,
+			}
+			if sharedWait != nil && s.verifyCache != nil && sharedKey != "" {
+				s.verifyCache.finish(sharedKey, sharedWait)
+				sharedWait = nil
+			}
+			m.verifyMu.Lock()
+			delete(m.verifyingExits, e.Name)
+			delete(m.verifyFlights, e.Name)
+			close(ch)
+			m.verifyMu.Unlock()
+			return out
+		}
+		if sharedKey != "" && s.verifyCache != nil {
+			// Cache only conclusive results (success or proven mismatch).
+			s.verifyCache.put(sharedKey, out, out.at)
+		}
+		if sharedWait != nil && s.verifyCache != nil && sharedKey != "" {
+			s.verifyCache.finish(sharedKey, sharedWait)
+			sharedWait = nil
+		}
 		m.verifyMu.Lock()
 		delete(m.verifyingExits, e.Name)
 		delete(m.verifyFlights, e.Name)
 		if out.ok {
 			m.verifiedExits[e.Name] = out.at
+			if m.verifyFeatures == nil {
+				m.verifyFeatures = map[string]string{}
+			}
+			if featureKey != "" {
+				m.verifyFeatures[e.Name] = featureKey
+			}
 		} else if out.mismatch {
 			delete(m.verifiedExits, e.Name)
+			delete(m.verifyFeatures, e.Name)
 		}
 		m.verifyResults[e.Name] = out
 		close(ch)
@@ -812,12 +919,120 @@ func (s *Server) verifyExitForMappingRefresh(ctx context.Context, m *mapping, e 
 	if !isStrongETag(meta.etag) && s.cfg.EntityValidation == "strict" {
 		return finish(verifyOutcome{reason: "no strong ETag in strict mode; exit excluded", mismatch: true})
 	}
-	if meta.sampleFailed || len(meta.baseSamples) == 0 {
-		return finish(verifyOutcome{reason: "base content evidence unavailable; aggregation disabled", mismatch: true})
-	}
 	pctx, cancel := context.WithTimeout(ctx, s.cfg.ProbeTimeout())
 	defer cancel()
 	pctx = context.WithValue(pctx, ctxReqVerify, true)
+	// Lazy base content samples: computed once on the first standby verification
+	// (never on the first-byte path), then shared by all later candidates.
+	if meta.sampleFailed {
+		return finish(verifyOutcome{reason: "base content evidence unavailable; aggregation disabled", mismatch: true})
+	}
+	if len(meta.baseSamples) == 0 {
+		m.baseSampleMu.Lock()
+		m.probeMu.Lock()
+		cur := *m.meta
+		var baseExit *Exit
+		if len(m.active) > 0 {
+			baseExit = m.active[0]
+		}
+		m.probeMu.Unlock()
+		if cur.sampleFailed {
+			m.baseSampleMu.Unlock()
+			return finish(verifyOutcome{reason: "base content evidence unavailable; aggregation disabled", mismatch: true})
+		}
+		if len(cur.baseSamples) == 0 {
+			// Reuse content samples across mappings ONLY when the origin has a
+			// strong ETag (reliable entity continuity evidence); weak ETags or
+			// Last-Modified alone cannot authorize cross-mapping reuse.
+			samplesKey := verifySamplesKeyFor(m, &cur)
+			var cachedSamples [][32]byte
+			if samplesKey != "" && s.verifyCache != nil {
+				cachedSamples, _ = s.verifyCache.getSamples(samplesKey, time.Now())
+			}
+			if len(cachedSamples) > 0 {
+				cur.baseSamples = cachedSamples
+				cur.baseSamplesAt = time.Now()
+				m.probeMu.Lock()
+				if m.meta != nil {
+					m.meta.baseSamples = cachedSamples
+					m.meta.baseSamplesAt = cur.baseSamplesAt
+				}
+				m.probeMu.Unlock()
+			} else {
+				if baseExit == nil {
+					m.baseSampleMu.Unlock()
+					return finish(verifyOutcome{reason: "base exit unavailable"})
+				}
+				bs, berr := s.sampleHashes(pctx, baseExit, m, &cur, clientHdr)
+				if berr != nil {
+					m.baseSampleMu.Unlock()
+					if ctx.Err() != nil || pctx.Err() != nil {
+						return finish(verifyOutcome{canceled: true, reason: "base content sample canceled: " + sanitizeErr(berr)})
+					}
+					return finish(verifyOutcome{reason: "base content sample failed: " + sanitizeErr(berr)})
+				}
+				cur.baseSamples = bs
+				cur.baseSamplesAt = time.Now()
+				if samplesKey != "" && s.verifyCache != nil {
+					s.verifyCache.putSamples(samplesKey, bs, cur.baseSamplesAt)
+				}
+				m.probeMu.Lock()
+				if m.meta != nil {
+					m.meta.baseSamples = bs
+					m.meta.baseSamplesAt = cur.baseSamplesAt
+				}
+				m.probeMu.Unlock()
+			}
+		}
+		meta = cur
+		featureKey = verifyFeatureKey(&meta, entityCore)
+		m.baseSampleMu.Unlock()
+	}
+	// Shared short-term verification cache: key contains entity identity,
+	// reliable entity features (validator or sampled hash) and exit binding.
+	// Identical in-flight verifications across mappings are merged.
+	if !refresh && s.verifyCache != nil && featureKey != "" && s.currentVerificationGeneration.Load() == gen {
+		if ck := s.verifyCacheKeyFor(m, &meta, e); ck != "" {
+			if res, ok := s.verifyCache.get(ck, time.Now()); ok && (res.generation == 0 || res.generation == gen) {
+				if s.currentVerificationGeneration.Load() != gen {
+					return finish(verifyOutcome{canceled: true, reason: "verification invalidated by line binding change"})
+				}
+				res.cached = true
+				res.generation = gen
+				res.featureKey = featureKey
+				if res.ok {
+					s.markExitVerifiedGen(m, e, res.at, "standby exit verification reused from short-term cache", gen, featureKey)
+				}
+				return finish(res)
+			}
+			leader, wait := s.verifyCache.begin(ck)
+			if !leader && wait != nil {
+				select {
+				case <-wait.done:
+				case <-ctx.Done():
+					return finish(verifyOutcome{canceled: true, reason: "verification canceled"})
+				}
+				if s.currentVerificationGeneration.Load() != gen {
+					return finish(verifyOutcome{canceled: true, reason: "verification invalidated by line binding change"})
+				}
+				if res, ok := s.verifyCache.get(ck, time.Now()); ok && (res.generation == 0 || res.generation == gen) {
+					res.cached = true
+					res.generation = gen
+					res.featureKey = featureKey
+					if res.ok {
+						s.markExitVerifiedGen(m, e, res.at, "standby exit verification merged with in-flight task", gen, featureKey)
+					}
+					return finish(res)
+				}
+				// Leader ended without a conclusive result; retry locally.
+				leader, wait = s.verifyCache.begin(ck)
+			}
+			if leader {
+				sharedKey = ck
+				sharedWait = wait
+			}
+		}
+	}
 	hdr := externalHeaders(clientHdr, "bytes=0-0")
 	hdr.Del("If-Range")
 	o := s.probeOne(pctx, e, m, hdr)
@@ -843,22 +1058,7 @@ func (s *Server) verifyExitForMappingRefresh(ctx context.Context, m *mapping, e 
 	if !hashesEqual(meta.baseSamples, candSamples) {
 		return finish(verifyOutcome{reason: "same length/validator but sampled bytes differ", mismatch: true})
 	}
-	m.verifyMu.Lock()
-	m.verifiedExits[e.Name] = time.Now()
-	m.verifyMu.Unlock()
-	m.probeMu.Lock()
-	found := false
-	for _, a := range m.active {
-		if a == e {
-			found = true
-			break
-		}
-	}
-	if !found {
-		m.active = append(m.active, e)
-	}
-	m.probeMu.Unlock()
-	s.events.add(Event{Kind: "probe", Exit: e.Name, Status: http.StatusPartialContent, Msg: "standby exit verified on demand; aggregation allowed", Bytes: 1})
+	s.markExitVerifiedGen(m, e, time.Now(), "standby exit verified on demand; aggregation allowed", gen, featureKey)
 	return finish(verifyOutcome{ok: true})
 }
 
@@ -919,6 +1119,12 @@ func (sc *adaptiveScheduler) finishExitVerification(e *Exit, out verifyOutcome) 
 		sc.mu.Unlock()
 		return
 	}
+	if out.ok && sc.s != nil {
+		curGen := sc.s.currentVerificationGeneration.Load()
+		if out.generation != 0 && out.generation != curGen {
+			out = verifyOutcome{canceled: true, reason: "verification invalidated by line binding change", at: now, generation: out.generation}
+		}
+	}
 	wasActive := se.active
 	se.verifyState = ""
 	se.verifyActive = false
@@ -927,6 +1133,12 @@ func (sc *adaptiveScheduler) finishExitVerification(e *Exit, out verifyOutcome) 
 		se.verifiedAt = out.at
 		if se.verifiedAt.IsZero() {
 			se.verifiedAt = now
+		}
+		if sc.s != nil {
+			se.verifiedGeneration = sc.s.currentVerificationGeneration.Load()
+			if out.generation != 0 {
+				se.verifiedGeneration = out.generation
+			}
 		}
 		if sc.m != nil && sc.m.meta != nil {
 			se.verifiedTotal = sc.m.meta.total
@@ -1019,6 +1231,9 @@ func (sc *adaptiveScheduler) setInitialActive(e *Exit) {
 func (s *Server) serveMappedMedia(w http.ResponseWriter, r *http.Request, m *mapping) {
 	started := time.Now()
 	sid := newSessionID()
+	// Correlation header consumed by EBCache's lightweight feedback endpoint.
+	// It contains only the opaque random mapping id, never a URL/token.
+	w.Header().Set("X-EmbyBond-Media-Id", m.id)
 	rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
 	spec := ParseRangeHeader(rangeHdr)
 
@@ -1749,6 +1964,9 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 
 	clientHdr := externalHeaders(r.Header, "")
 	sess := newSessionRun(sid, "aggregate", compactRange(rangeHdr), started, exitNames(active), chunkSize, true)
+	sess.mediaSessionID = m.id
+	sess.itemID = hint.ItemID
+	sess.mediaKey = playbackMediaKey(m, meta.total)
 	sess.setMeta(meta.total, totalLen)
 	sess.setTotalChunks(int(totalChunks))
 	sess.setBufferCap(s.cfg.WindowBytes())
@@ -2058,6 +2276,9 @@ func (s *Server) passThrough(w http.ResponseWriter, r *http.Request, m *mapping,
 		} else if resp.ContentLength >= 0 {
 			sess.setMeta(resp.ContentLength, resp.ContentLength)
 		}
+		sess.mediaSessionID = m.id
+		sess.itemID = m.hint.ItemID
+		sess.mediaKey = playbackMediaKey(m, sess.total)
 		s.registerSession(sess)
 		copyMediaHeaders(w.Header(), resp.Header)
 		w.WriteHeader(resp.StatusCode)

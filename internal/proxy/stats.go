@@ -98,6 +98,9 @@ type exitTrace struct {
 // SessionSummary is the public, sanitized snapshot of one media request.
 type SessionSummary struct {
 	ID             string `json:"id"`
+	MediaSessionID string `json:"media_session_id,omitempty"`
+	ItemID         string `json:"item_id,omitempty"`
+	MediaKey       string `json:"-"`
 	StartedAt      string `json:"started_at"`
 	DurationMS     int64  `json:"duration_ms"`
 	Active         bool   `json:"active,omitempty"`
@@ -133,6 +136,7 @@ type SessionSummary struct {
 	OverlapRatio        float64               `json:"overlap_ratio,omitempty"`
 	ChunkSizeKB         int                   `json:"chunk_size_kb,omitempty"`
 	PeakBufferedBytes   int64                 `json:"peak_buffered_bytes,omitempty"`
+	RescueCount         int64                 `json:"rescue_count,omitempty"`
 	ChunkLog            []ChunkRecord         `json:"chunk_log,omitempty"`
 	Adaptive            *AdaptiveReport       `json:"adaptive,omitempty"`
 }
@@ -154,6 +158,9 @@ type sessionRun struct {
 	mu sync.Mutex
 
 	id               string
+	mediaSessionID   string
+	itemID           string
+	mediaKey         string
 	started          time.Time
 	adaptiveCtx      context.Context
 	status           string
@@ -194,6 +201,8 @@ type sessionRun struct {
 	headWaitNanos atomic.Int64
 	// headWaitStart is the UnixNano timestamp of an in-progress ordered wait.
 	headWaitStart atomic.Int64
+	// rescueCount counts successful key-chunk rescue starts.
+	rescueCount atomic.Int64
 }
 
 type deliveredSample struct {
@@ -331,12 +340,14 @@ func (s *sessionRun) snapshotLocked() SessionSummary {
 		dur = 0
 	}
 	ss := SessionSummary{
-		ID: s.id, StartedAt: s.started.UTC().Format(time.RFC3339Nano), DurationMS: dur.Milliseconds(),
+		ID: s.id, MediaSessionID: s.mediaSessionID, ItemID: s.itemID, MediaKey: s.mediaKey,
+		StartedAt: s.started.UTC().Format(time.RFC3339Nano), DurationMS: dur.Milliseconds(),
 		Active: s.status == "running", Status: s.status, Mode: s.mode, Range: s.rangeHdr,
 		DeliveredRange: s.deliveredRange, Total: s.total, RequestedBytes: s.requested,
 		DeliveredBytes: s.delivered, TTFBMS: s.ttfb.Milliseconds(), ExitNames: append([]string(nil), s.exitNames...),
 		ChunksTotal: s.chunksTotal, ChunksOK: s.chunksOK, ChunksFailed: s.chunksFailed, Retries: s.retries,
 		ChunkSizeKB: int(s.chunkSize / 1024), PeakBufferedBytes: s.peakBuffered,
+		RescueCount: s.rescueCount.Load(),
 		ErrorBytes:          s.errorBytes,
 		ConfiguredAggregate: s.mode == "aggregate" && len(s.exitNames) >= 2,
 	}
