@@ -76,23 +76,23 @@ type AdaptiveReport struct {
 	// EffectiveMbps is the sum of measured per-exit upstream throughput samples.
 	EffectiveMbps float64 `json:"effective_mbps"`
 	// DeliveredMbps is ordered delivery to the client over the recent 3s window.
-	DeliveredMbps        float64              `json:"delivered_mbps"`
-	DeliveredWindowSec   float64              `json:"delivered_window_sec"`
-	DeliveredAverageMbps float64              `json:"delivered_average_mbps,omitempty"`
-	HeadWaitRatio        float64              `json:"head_wait_ratio,omitempty"`
-	BackpressureRatio    float64              `json:"backpressure_ratio,omitempty"`
-	BufferedBytes        int64                `json:"buffered_bytes,omitempty"`
-	DemandState          string               `json:"demand_state"`            // startup|demand|backpressure|paused|cached|local_resource
-	SupplyState          string               `json:"supply_state"`            // sufficient|shortage|observing|no_demand|local_limited
-	ProgressState        string               `json:"progress_state"`          // ok|paused|missing
-	DemandDetail         string               `json:"demand_detail,omitempty"` // startup_buffer|normal_playback|seek_buffer|probable_stall|paused|backpressure|no_progress|network_fault|cached|local_resource
-	DynamicHeadroomMbps  float64              `json:"dynamic_headroom_mbps,omitempty"`
-	GateTargetMbps       float64              `json:"gate_target_mbps,omitempty"`
-	UpgradeState         string               `json:"upgrade_state,omitempty"` // idle|waiting|validating|drain_probe|cooldown|startup_burst
-	StartupBurst         bool                 `json:"startup_burst,omitempty"`
-	ValidationExit       string               `json:"validation_exit,omitempty"`
-	Backpressure         bool                 `json:"backpressure"`
-	LocalResourceLimited bool                 `json:"local_resource_limited"`
+	DeliveredMbps        float64 `json:"delivered_mbps"`
+	DeliveredWindowSec   float64 `json:"delivered_window_sec"`
+	DeliveredAverageMbps float64 `json:"delivered_average_mbps,omitempty"`
+	HeadWaitRatio        float64 `json:"head_wait_ratio,omitempty"`
+	BackpressureRatio    float64 `json:"backpressure_ratio,omitempty"`
+	BufferedBytes        int64   `json:"buffered_bytes,omitempty"`
+	DemandState          string  `json:"demand_state"`            // startup|demand|backpressure|paused|cached|local_resource
+	SupplyState          string  `json:"supply_state"`            // sufficient|shortage|observing|no_demand|local_limited
+	ProgressState        string  `json:"progress_state"`          // ok|paused|missing
+	DemandDetail         string  `json:"demand_detail,omitempty"` // startup_buffer|normal_playback|seek_buffer|probable_stall|paused|backpressure|no_progress|network_fault|cached|local_resource
+	DynamicHeadroomMbps  float64 `json:"dynamic_headroom_mbps,omitempty"`
+	GateTargetMbps       float64 `json:"gate_target_mbps,omitempty"`
+	UpgradeState         string  `json:"upgrade_state,omitempty"` // idle|waiting|validating|drain_probe|cooldown|startup_burst
+	StartupBurst         bool    `json:"startup_burst,omitempty"`
+	ValidationExit       string  `json:"validation_exit,omitempty"`
+	Backpressure         bool    `json:"backpressure"`
+	LocalResourceLimited bool    `json:"local_resource_limited"`
 	// v0.5.19 cache-watermark-aware dynamic target diagnostics.
 	TargetReason       string  `json:"target_reason,omitempty"`
 	CacheFeedbackValid bool    `json:"cache_feedback_valid"`
@@ -101,20 +101,24 @@ type AdaptiveReport struct {
 	CacheMultiplier    float64 `json:"cache_multiplier,omitempty"`
 	CacheFull          bool    `json:"cache_full,omitempty"`
 	// v0.5.20: consumption/target basis and bounded session diagnostics.
-	ConsumptionMbps                 float64 `json:"consumption_mbps,omitempty"`
-	CacheFeedbackSamples            int     `json:"cache_feedback_samples,omitempty"`
-	CacheFeedbackValidSamples       int     `json:"cache_feedback_valid_samples,omitempty"`
-	CacheProtectionAvgSec           float64 `json:"cache_protection_avg_sec,omitempty"`
-	CacheProtectionMinSec           float64 `json:"cache_protection_min_sec,omitempty"`
-	CacheFeedbackValidRatio         float64 `json:"cache_feedback_valid_ratio,omitempty"`
-	CacheMultiplierChanges          int     `json:"cache_multiplier_changes,omitempty"`
-	CacheStarvationCount            int64   `json:"cache_starvation_count,omitempty"`
-	CacheReconnectCount             int64   `json:"cache_reconnect_count,omitempty"`
-	CacheForwardHighWatermarkBytes  int64   `json:"cache_forward_high_watermark_bytes,omitempty"`
-	CacheForwardLowWatermarkBytes   int64   `json:"cache_forward_low_watermark_bytes,omitempty"`
-	CacheSessionID                  string  `json:"cache_session_id,omitempty"`
-	Reason                          string  `json:"reason"`
-	Exits                []AdaptiveExitReport `json:"exits"`
+	ConsumptionMbps                float64              `json:"consumption_mbps,omitempty"`
+	CacheFeedbackSamples           int                  `json:"cache_feedback_samples,omitempty"`
+	CacheFeedbackValidSamples      int                  `json:"cache_feedback_valid_samples,omitempty"`
+	CacheProtectionAvgSec          float64              `json:"cache_protection_avg_sec,omitempty"`
+	CacheProtectionMinSec          float64              `json:"cache_protection_min_sec,omitempty"`
+	CacheFeedbackValidRatio        float64              `json:"cache_feedback_valid_ratio,omitempty"`
+	CacheMultiplierChanges         int                  `json:"cache_multiplier_changes,omitempty"`
+	CacheStarvationCount           int64                `json:"cache_starvation_count,omitempty"`
+	CacheReconnectCount            int64                `json:"cache_reconnect_count,omitempty"`
+	CacheForwardHighWatermarkBytes int64                `json:"cache_forward_high_watermark_bytes,omitempty"`
+	CacheForwardLowWatermarkBytes  int64                `json:"cache_forward_low_watermark_bytes,omitempty"`
+	CacheSessionID                 string               `json:"cache_session_id,omitempty"`
+	CacheFeedbackSource            string               `json:"cache_feedback_source,omitempty"`
+	CacheTier                      int                  `json:"cache_tier,omitempty"`
+	CacheShiftKind                 string               `json:"cache_shift_kind,omitempty"`
+	CacheShiftReason               string               `json:"cache_shift_reason,omitempty"`
+	Reason                         string               `json:"reason"`
+	Exits                          []AdaptiveExitReport `json:"exits"`
 }
 
 type rateGate struct {
@@ -423,25 +427,28 @@ type adaptiveScheduler struct {
 	dynMultiplier     float64
 	dynCacheFull      bool
 	// v0.5.20 per-session cache-watermark diagnostics.
-	dynSamples        int
-	dynValidSamples   int
-	dynProtSum        float64
-	dynProtMin        float64
-	dynMultChanges    int
-	dynLastMult       float64
-	dynStarveCount    int64
-	dynReconnectCount int64
-	dynCacheSessionID string
-	dynHighBytes      int64
-	dynLowBytes       int64
+	dynSamples         int
+	dynValidSamples    int
+	dynProtSum         float64
+	dynProtMin         float64
+	dynMultChanges     int
+	dynLastMult        float64
+	dynStarveCount     int64
+	dynReconnectCount  int64
+	dynCacheSessionID  string
+	dynHighBytes       int64
+	dynLowBytes        int64
 	dynConsumptionMbps float64
-	prevBusyNanos     int64
-	prevEval          time.Time
-	hwHistory         []headWaitSample
-	lastReason        string
-	report            AdaptiveReport
-	closed            bool
-	stopCh            chan struct{}
+	dynFeedbackSource  string
+	dynLastShiftKind   string
+	dynLastShiftReason string
+	prevBusyNanos      int64
+	prevEval           time.Time
+	hwHistory          []headWaitSample
+	lastReason         string
+	report             AdaptiveReport
+	closed             bool
+	stopCh             chan struct{}
 
 	validation      validationState
 	drain           drainState
@@ -1792,22 +1799,54 @@ func (sc *adaptiveScheduler) refreshTargetLocked(now time.Time) {
 		rate = normalizeRate(progress.PlaybackRate)
 	}
 	sc.lastPaused = paused
-	// EBCache feedback is optional and strictly read-only. Missing/stale or
-	// session-mismatched feedback falls back to the independent static target.
+	// EBCache feedback is optional and strictly read-only. Cross-device v1
+	// feedback is preferred when enabled and valid; otherwise the legacy local
+	// loopback poller remains supported. Missing/stale or session-mismatched
+	// feedback falls back to the independent static target.
 	var fb CacheFeedback
 	fbOK := false
 	fbReason := "cache_feedback_not_configured"
+	fbSource := ""
 	mediaID := ""
+	sessID := ""
 	if sc.m != nil {
 		mediaID = sc.m.id
 	}
-	if strings.TrimSpace(sc.cfg.CacheFeedbackURL) != "" && sc.s.cacheFB != nil {
-		fb, fbOK, fbReason = sc.s.cacheFB.snapshotFor(mediaID, now)
+	if sc.sess != nil {
+		sessID = sc.sess.id
 	}
-	if fbOK && !fb.PlaybackActive {
-		// EBCache reports the main playback reader is no longer active (pause or
-		// idle). Do not interpret falling throughput as a bandwidth shortage.
-		paused = true
+	crossConfigured := sc.cfg.CacheFeedbackServerEnabled && sc.s != nil && sc.s.crossFeedback != nil
+	localConfigured := strings.TrimSpace(sc.cfg.CacheFeedbackURL) != "" && sc.s != nil && sc.s.cacheFB != nil
+	if crossConfigured {
+		fb, fbOK, fbReason = sc.s.crossFeedback.snapshotForSession(mediaID, sessID, now)
+		if fbOK {
+			fbSource = "cross_device"
+		}
+	}
+	if !fbOK && localConfigured {
+		lfb, lok, lreason := sc.s.cacheFB.snapshotFor(mediaID, now)
+		if lok {
+			fb, fbOK, fbReason, fbSource = lfb, true, "", "local_poll"
+		} else if !crossConfigured {
+			fbReason = lreason
+		} else {
+			fbReason = fbReason + ";local:" + lreason
+		}
+	}
+	if !crossConfigured && !localConfigured {
+		fbReason = "cache_feedback_not_configured"
+	}
+	if fbOK {
+		// Feedback playback_rate is optional; apply it once and reuse the same
+		// effective rate for protection time and target computation.
+		if fb.PlaybackRate != nil && *fb.PlaybackRate > 0 {
+			rate = normalizeRate(*fb.PlaybackRate)
+		}
+		if !fb.PlaybackActive || (fb.Paused != nil && *fb.Paused) {
+			// EBCache reports the main playback reader is paused or no longer
+			// active. Do not interpret falling throughput as bandwidth shortage.
+			paused = true
+		}
 	}
 	sc.lastPaused = paused
 	switch {
@@ -1842,15 +1881,22 @@ func (sc *adaptiveScheduler) refreshTargetLocked(now time.Time) {
 		sc.learning = learningEstimate{Reason: "非智能模式"}
 	}
 	sc.applyCacheWatermarkTargetLocked(now, &base, rate, fb, fbOK, fbReason)
+	if fbOK {
+		sc.dynFeedbackSource = fbSource
+	}
 	sc.target = base
 }
+
+// Desktop-aligned cache watermark multipliers for v0.6.0:
+// extremely low 3.0x, low 2.0x, normal 1.5x, sufficient 1.2x.
+var cacheWatermarkMultipliers = [4]float64{3.0, 2.0, 1.5, 1.2}
 
 // applyCacheWatermarkTargetLocked converts EBCache contiguous forward cache
 // bytes + trusted media bitrate into a protection duration and selects a
 // dynamic bandwidth multiplier. EBCache never starts/stops lines; this only
 // adjusts the target consumed by the existing adaptive scheduler.
 //
-// Balanced preset (SafetyFactor=3.0) initial table:
+// Watermark multiplier table (v0.6.0):
 //
 //	protection < 10s   -> 3.0x (升档立即生效)
 //	10s..30s            -> 2.0x
@@ -1864,9 +1910,15 @@ func (sc *adaptiveScheduler) applyCacheWatermarkTargetLocked(now time.Time, targ
 		return
 	}
 	sc.dynSamples++
+	wasValid := sc.dynFeedbackValid || sc.dynMultiplier > 0
+	sc.dynFeedbackSource = ""
 	sc.dynFeedbackValid = false
 	sc.dynCacheFull = false
 	if !fbOK {
+		if wasValid {
+			sc.dynLastShiftKind = "fallback"
+			sc.dynLastShiftReason = "缓存反馈不可用（" + fbReason + "），恢复独立调度，不中断播放"
+		}
 		sc.dynTier = -1
 		sc.dynPendingTier = 0
 		sc.dynPendingSince = time.Time{}
@@ -1889,6 +1941,10 @@ func (sc *adaptiveScheduler) applyCacheWatermarkTargetLocked(now time.Time, targ
 		bitrateSrc = "cache-feedback"
 	}
 	if bitrate <= 0 {
+		if wasValid {
+			sc.dynLastShiftKind = "fallback"
+			sc.dynLastShiftReason = "缓存反馈缺少可信码率，恢复独立调度，不中断播放"
+		}
 		sc.dynTier = -1
 		sc.dynPendingTier = 0
 		sc.dynProtectionSec = 0
@@ -1912,6 +1968,10 @@ func (sc *adaptiveScheduler) applyCacheWatermarkTargetLocked(now time.Time, targ
 		highBytes = fb.CacheCapacityBytes
 	}
 	if highBytes <= 0 {
+		if wasValid {
+			sc.dynLastShiftKind = "fallback"
+			sc.dynLastShiftReason = "缓存反馈缺少前向高水位，恢复独立调度，不中断播放"
+		}
 		sc.dynTier = -1
 		sc.dynPendingTier = 0
 		sc.dynProtectionSec = 0
@@ -1960,6 +2020,7 @@ func (sc *adaptiveScheduler) applyCacheWatermarkTargetLocked(now time.Time, targ
 	default:
 		tier = 3
 	}
+	prevTier := sc.dynTier
 	if sc.dynTier < 0 {
 		sc.dynTier = tier
 		sc.dynPendingTier = 0
@@ -2003,12 +2064,16 @@ func (sc *adaptiveScheduler) applyCacheWatermarkTargetLocked(now time.Time, targ
 	if sc.dynTier > 3 {
 		sc.dynTier = 3
 	}
-	// Preset anchor is SafetyFactor (3.0 for balanced); fractions reproduce
-	// balanced 3.0/2.0/1.5/1.2 and scale proportionally for other presets.
-	fractions := [4]float64{1.0, 2.0 / 3.0, 0.5, 0.4}
-	mult := sc.cfg.SafetyFactor * fractions[sc.dynTier]
-	if mult < 1.1 {
-		mult = 1.1
+	mult := cacheWatermarkMultipliers[sc.dynTier]
+	if prevTier >= 0 && prevTier != sc.dynTier {
+		oldMult := cacheWatermarkMultipliers[prevTier]
+		if sc.dynTier < prevTier {
+			sc.dynLastShiftKind = "upgrade"
+			sc.dynLastShiftReason = fmt.Sprintf("缓存保护 %.1fs 低于分界，提升目标倍率 %.2f×→%.2f×（升档）", protSec, oldMult, mult)
+		} else {
+			sc.dynLastShiftKind = "downgrade"
+			sc.dynLastShiftReason = fmt.Sprintf("缓存保护 %.1fs 持续高于分界 15%% 且满 15s，降低目标倍率 %.2f×→%.2f×（降档）", protSec, oldMult, mult)
+		}
 	}
 	targetMbps := consumptionMbps * mult
 	if sc.cfg.MaxTargetMbps > 0 && targetMbps > sc.cfg.MaxTargetMbps {
@@ -2057,8 +2122,8 @@ func (sc *adaptiveScheduler) applyCacheWatermarkTargetLocked(now time.Time, targ
 	}
 	sc.dynTargetReason = fmt.Sprintf("保护 %.1fs（消费 %.2f Mbps=码率 %.2f×%.2fx；水位上限 %.1fs→分界 %.1f/%.1f/%.1fs；倍率 %.2f×/%.2f×/%.2f×/%.2f×）→ 目标 %.2f Mbps（%.2f×消费）%s",
 		protSec, consumptionMbps, bitrate, rate, maxProtectionSec, t10, t30, t60,
-		math.Max(1.1, sc.cfg.SafetyFactor*1.0), math.Max(1.1, sc.cfg.SafetyFactor*2.0/3.0),
-		math.Max(1.1, sc.cfg.SafetyFactor*0.5), math.Max(1.1, sc.cfg.SafetyFactor*0.4), targetMbps, mult, cappedNote)
+		cacheWatermarkMultipliers[0], cacheWatermarkMultipliers[1],
+		cacheWatermarkMultipliers[2], cacheWatermarkMultipliers[3], targetMbps, mult, cappedNote)
 	if sc.dynCacheFull {
 		sc.dynTargetReason += "；缓存已达前向高水位，不因下游背压触发升档"
 	}
@@ -3758,22 +3823,28 @@ func (sc *adaptiveScheduler) updateReportLocked(now time.Time, demand string, or
 		DeliveredMbps: round1(ordered), DeliveredWindowSec: 3,
 		HeadWaitRatio: round3(waitRatio), BackpressureRatio: round3(busyRatio),
 		BufferedBytes: sc.sess.bufferedBytes(), Reason: sc.lastReason,
-		TargetReason:       sc.dynTargetReason,
-		CacheFeedbackValid: sc.dynFeedbackValid,
-		CacheFeedbackNote:  sc.dynFeedbackReason,
-		CacheProtectionSec: round1(sc.dynProtectionSec),
-		CacheMultiplier:    round2(sc.dynMultiplier),
-		CacheFull:          sc.dynCacheFull,
-		ConsumptionMbps:    round2(sc.dynConsumptionMbps),
-		CacheFeedbackSamples:      sc.dynSamples,
-		CacheFeedbackValidSamples: sc.dynValidSamples,
-		CacheMultiplierChanges:    sc.dynMultChanges,
-		CacheStarvationCount:      sc.dynStarveCount,
-		CacheReconnectCount:       sc.dynReconnectCount,
+		TargetReason:                   sc.dynTargetReason,
+		CacheFeedbackValid:             sc.dynFeedbackValid,
+		CacheFeedbackNote:              sc.dynFeedbackReason,
+		CacheProtectionSec:             round1(sc.dynProtectionSec),
+		CacheMultiplier:                round2(sc.dynMultiplier),
+		CacheFull:                      sc.dynCacheFull,
+		ConsumptionMbps:                round2(sc.dynConsumptionMbps),
+		CacheFeedbackSamples:           sc.dynSamples,
+		CacheFeedbackValidSamples:      sc.dynValidSamples,
+		CacheMultiplierChanges:         sc.dynMultChanges,
+		CacheStarvationCount:           sc.dynStarveCount,
+		CacheReconnectCount:            sc.dynReconnectCount,
 		CacheForwardHighWatermarkBytes: sc.dynHighBytes,
 		CacheForwardLowWatermarkBytes:  sc.dynLowBytes,
-		CacheSessionID:                  sc.dynCacheSessionID,
-		Exits: make([]AdaptiveExitReport, 0, len(sc.order)),
+		CacheSessionID:                 sc.dynCacheSessionID,
+		CacheFeedbackSource:            sc.dynFeedbackSource,
+		CacheShiftKind:                 sc.dynLastShiftKind,
+		CacheShiftReason:               sc.dynLastShiftReason,
+		Exits:                          make([]AdaptiveExitReport, 0, len(sc.order)),
+	}
+	if sc.dynTier >= 0 {
+		rep.CacheTier = sc.dynTier
 	}
 	if sc.dynValidSamples > 0 {
 		rep.CacheProtectionAvgSec = round1(sc.dynProtSum / float64(sc.dynValidSamples))

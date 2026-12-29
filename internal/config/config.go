@@ -3,6 +3,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strings"
@@ -101,6 +102,20 @@ type Config struct {
 	// example aggregate-only mode, which never depends on EBCache).
 	CacheFeedbackURL        string `json:"cache_feedback_url,omitempty"`
 	CacheFeedbackIntervalMS int    `json:"cache_feedback_interval_ms,omitempty"`
+
+	// Cross-device Cache Feedback Protocol v1 (v0.6.0). Disabled by default.
+	// This server is independent of the loopback feedback poller above and is
+	// intended for an Android TV EBCache instance sending authenticated HTTPS
+	// feedback. Never expose the local control/status endpoints through it.
+	CacheFeedbackServerEnabled     bool     `json:"cache_feedback_server_enabled,omitempty"`
+	CacheFeedbackListen            string   `json:"cache_feedback_listen,omitempty"`
+	CacheFeedbackPairingKey        string   `json:"cache_feedback_pairing_key,omitempty"`
+	CacheFeedbackTLSCertFile       string   `json:"cache_feedback_tls_cert_file,omitempty"`
+	CacheFeedbackTLSKeyFile        string   `json:"cache_feedback_tls_key_file,omitempty"`
+	CacheFeedbackAllowedCIDRs      []string `json:"cache_feedback_allowed_cidrs,omitempty"`
+	CacheFeedbackMaxBodyBytes      int64    `json:"cache_feedback_max_body_bytes,omitempty"`
+	CacheFeedbackRateLimitPerSec   int      `json:"cache_feedback_rate_limit_per_sec,omitempty"`
+	CacheFeedbackMaxActiveSessions int      `json:"cache_feedback_max_active_sessions,omitempty"`
 
 	// TLSInsecureSkipVerify is for local automated tests only. Never enable in production.
 	TLSInsecureSkipVerify bool `json:"tls_insecure_skip_verify,omitempty"`
@@ -359,6 +374,64 @@ func (c *Config) Finalize() error {
 	}
 	if c.CacheFeedbackIntervalMS < 200 || c.CacheFeedbackIntervalMS > 10000 {
 		return fmt.Errorf("cache_feedback_interval_ms must be between 200 and 10000")
+	}
+	// Cross-device protocol v1 server defaults and validation. All resource
+	// limits are bounded so a misconfigured LAN endpoint cannot exhaust router
+	// memory or block media transport.
+	c.CacheFeedbackListen = strings.TrimSpace(c.CacheFeedbackListen)
+	c.CacheFeedbackPairingKey = strings.TrimSpace(c.CacheFeedbackPairingKey)
+	c.CacheFeedbackTLSCertFile = strings.TrimSpace(c.CacheFeedbackTLSCertFile)
+	c.CacheFeedbackTLSKeyFile = strings.TrimSpace(c.CacheFeedbackTLSKeyFile)
+	if c.CacheFeedbackMaxBodyBytes == 0 {
+		c.CacheFeedbackMaxBodyBytes = 16 << 10
+	}
+	if c.CacheFeedbackRateLimitPerSec == 0 {
+		c.CacheFeedbackRateLimitPerSec = 10
+	}
+	if c.CacheFeedbackMaxActiveSessions == 0 {
+		c.CacheFeedbackMaxActiveSessions = 8
+	}
+	if c.CacheFeedbackMaxBodyBytes < 1024 || c.CacheFeedbackMaxBodyBytes > 128<<10 {
+		return fmt.Errorf("cache_feedback_max_body_bytes must be between 1024 and 131072")
+	}
+	if c.CacheFeedbackRateLimitPerSec < 1 || c.CacheFeedbackRateLimitPerSec > 100 {
+		return fmt.Errorf("cache_feedback_rate_limit_per_sec must be between 1 and 100")
+	}
+	if c.CacheFeedbackMaxActiveSessions < 1 || c.CacheFeedbackMaxActiveSessions > 64 {
+		return fmt.Errorf("cache_feedback_max_active_sessions must be between 1 and 64")
+	}
+	cleanCIDRs := make([]string, 0, len(c.CacheFeedbackAllowedCIDRs))
+	for _, raw := range c.CacheFeedbackAllowedCIDRs {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, _, err := net.ParseCIDR(s); err != nil {
+			return fmt.Errorf("cache_feedback_allowed_cidrs contains invalid CIDR %q", s)
+		}
+		cleanCIDRs = append(cleanCIDRs, s)
+	}
+	c.CacheFeedbackAllowedCIDRs = cleanCIDRs
+	if c.CacheFeedbackServerEnabled {
+		if c.CacheFeedbackListen == "" {
+			c.CacheFeedbackListen = "0.0.0.0:8443"
+		}
+		_, port, err := net.SplitHostPort(c.CacheFeedbackListen)
+		if err != nil || port == "" {
+			return fmt.Errorf("cache_feedback_listen must be a host:port address")
+		}
+		if p, perr := net.LookupPort("tcp", port); perr != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("cache_feedback_listen has invalid port")
+		}
+		if c.CacheFeedbackListen == strings.TrimSpace(c.Listen) {
+			return fmt.Errorf("cache_feedback_listen must be separate from the main listen address")
+		}
+		if len(c.CacheFeedbackPairingKey) < 32 {
+			return fmt.Errorf("cache_feedback_server_enabled requires cache_feedback_pairing_key with at least 32 characters")
+		}
+		if (c.CacheFeedbackTLSCertFile == "") != (c.CacheFeedbackTLSKeyFile == "") {
+			return fmt.Errorf("cache_feedback_tls_cert_file and cache_feedback_tls_key_file must be configured together")
+		}
 	}
 	if int64(c.GlobalBufferMB)*1024*1024 < int64(c.ChunkSizeKB)*1024*2 {
 		return fmt.Errorf("global_buffer_mb must hold at least two chunks")

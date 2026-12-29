@@ -175,6 +175,15 @@ type Server struct {
 	verifyCache *verifyResultCache
 	control     *controlState
 
+	// v0.6.0: optional cross-device Cache Feedback Protocol v1 server.
+	crossFeedback       *cacheFeedbackV1Store
+	feedbackMu          sync.Mutex
+	feedbackSrv         *http.Server
+	feedbackLn          net.Listener
+	feedbackListen      string
+	feedbackFingerprint string
+	feedbackTLS         bool
+
 	// v0.5.20: line-binding verification generation. Incremented whenever node
 	// bindings change (Clash recovery/apply) so stale verification tasks and
 	// old scheduler sessions cannot reuse invalidated results.
@@ -198,24 +207,25 @@ func NewServer(cfg *config.Config) (*Server, error) {
 		return nil, err
 	}
 	s := &Server{
-		cfg:        cfg,
-		started:    time.Now(),
-		mappings:   map[string]*mapping{},
-		active:     map[string]*sessionRun{},
-		events:     newEventRing(200, true),
-		bufLimit:   cfg.GlobalBufferBytes(),
-		bufWake:    make(chan struct{}),
-		sessSem:    make(chan struct{}, cfg.MaxActiveSessions),
-		profiles:   newMediaProfileStore(),
-		authCache:  map[string]embyClientAuth{},
-		durLookups: map[string]durationLookupEntry{},
-		lookupSem:  make(chan struct{}, maxConcurrentDurationLookups),
-		traffic:     newTrafficStore(cfg.StatsFile),
-		statsStop:   make(chan struct{}),
-		cacheFB:     &cacheFeedbackStore{},
-		verifyCache: newVerifyResultCache(),
-		control:     &controlState{},
-		history:     newPlaybackHistoryStore(cfg.PlaybackHistoryFile),
+		cfg:           cfg,
+		started:       time.Now(),
+		mappings:      map[string]*mapping{},
+		active:        map[string]*sessionRun{},
+		events:        newEventRing(200, true),
+		bufLimit:      cfg.GlobalBufferBytes(),
+		bufWake:       make(chan struct{}),
+		sessSem:       make(chan struct{}, cfg.MaxActiveSessions),
+		profiles:      newMediaProfileStore(),
+		authCache:     map[string]embyClientAuth{},
+		durLookups:    map[string]durationLookupEntry{},
+		lookupSem:     make(chan struct{}, maxConcurrentDurationLookups),
+		traffic:       newTrafficStore(cfg.StatsFile),
+		statsStop:     make(chan struct{}),
+		cacheFB:       &cacheFeedbackStore{},
+		crossFeedback: newCacheFeedbackV1Store(cfg),
+		verifyCache:   newVerifyResultCache(),
+		control:       &controlState{},
+		history:       newPlaybackHistoryStore(cfg.PlaybackHistoryFile),
 	}
 	s.currentVerificationGeneration.Store(1)
 	s.control.reason.Store("")
@@ -271,6 +281,7 @@ func NewServer(cfg *config.Config) (*Server, error) {
 }
 
 func (s *Server) Close() {
+	s.closeCacheFeedbackListener()
 	s.closeOnce.Do(func() {
 		close(s.statsStop)
 		if s.traffic != nil {
@@ -656,6 +667,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("ok\n"))
 	case r.URL.Path == "/__embybond/control":
 		s.handleControl(w, r)
+	case r.URL.Path == CacheFeedbackPath:
+		s.handleCacheFeedbackV1(w, r)
 	case strings.HasPrefix(r.URL.Path, "/__embybond/media/"):
 		s.handleMedia(w, r)
 	default:
@@ -792,29 +805,34 @@ func (s *Server) finishSession(sess *sessionRun) {
 }
 
 type StatusResponse struct {
-	Service           string           `json:"service"`
-	Version           string           `json:"version"`
-	Time              string           `json:"time"`
-	Mode              string           `json:"mode"`
-	SchedulerMode     string           `json:"scheduler_mode"`
-	Aggregate         bool             `json:"aggregate"`
-	Listen            string           `json:"listen"`
-	OriginHost        string           `json:"origin_host"`
-	ChunkSizeKB       int              `json:"chunk_size_kb"`
-	WindowMB          int              `json:"window_mb"`
-	GlobalBufferMB    int              `json:"global_buffer_mb"`
-	MaxActiveSessions int              `json:"max_active_sessions"`
-	ExitConcurrency   int              `json:"exit_concurrency"`
-	Buffer            BufferStats      `json:"buffer"`
-	Mappings          int              `json:"mappings"`
-	Exits             []ExitSnapshot   `json:"exits"`
-	Traffic           TrafficSnapshot  `json:"traffic"`
-	ActiveSessions    []SessionSummary `json:"active_sessions"`
-	RecentSessions    []SessionSummary `json:"recent_sessions"`
-	RecentEvents      []Event          `json:"recent_events"`
-	Runtime           RuntimeStats     `json:"runtime"`
-	MediaDiagnostics  MediaDiagnostics `json:"media_diagnostics"`
-	Errors            []string         `json:"errors,omitempty"`
+	Service                  string              `json:"service"`
+	Version                  string              `json:"version"`
+	CoreVersion              string              `json:"core_version"`
+	GitCommit                string              `json:"git_commit"`
+	CacheFeedbackProtocolMin int                 `json:"cache_feedback_protocol_min"`
+	CacheFeedbackProtocolMax int                 `json:"cache_feedback_protocol_max"`
+	CacheFeedback            CacheFeedbackStatus `json:"cache_feedback"`
+	Time                     string              `json:"time"`
+	Mode                     string              `json:"mode"`
+	SchedulerMode            string              `json:"scheduler_mode"`
+	Aggregate                bool                `json:"aggregate"`
+	Listen                   string              `json:"listen"`
+	OriginHost               string              `json:"origin_host"`
+	ChunkSizeKB              int                 `json:"chunk_size_kb"`
+	WindowMB                 int                 `json:"window_mb"`
+	GlobalBufferMB           int                 `json:"global_buffer_mb"`
+	MaxActiveSessions        int                 `json:"max_active_sessions"`
+	ExitConcurrency          int                 `json:"exit_concurrency"`
+	Buffer                   BufferStats         `json:"buffer"`
+	Mappings                 int                 `json:"mappings"`
+	Exits                    []ExitSnapshot      `json:"exits"`
+	Traffic                  TrafficSnapshot     `json:"traffic"`
+	ActiveSessions           []SessionSummary    `json:"active_sessions"`
+	RecentSessions           []SessionSummary    `json:"recent_sessions"`
+	RecentEvents             []Event             `json:"recent_events"`
+	Runtime                  RuntimeStats        `json:"runtime"`
+	MediaDiagnostics         MediaDiagnostics    `json:"media_diagnostics"`
+	Errors                   []string            `json:"errors,omitempty"`
 }
 
 func (s *Server) mappingCount() int {
@@ -853,7 +871,10 @@ func (s *Server) Status() StatusResponse {
 	}
 	st := StatusResponse{
 		Service: "embybond", Version: Version, Time: time.Now().UTC().Format(time.RFC3339Nano),
-		Mode: mode, SchedulerMode: schedMode, Aggregate: s.cfg.Aggregate, Listen: s.cfg.Listen,
+		CoreVersion: Version, GitCommit: version.Commit,
+		CacheFeedbackProtocolMin: CacheFeedbackProtocolMin, CacheFeedbackProtocolMax: CacheFeedbackProtocolMax,
+		CacheFeedback: s.cacheFeedbackStatus(),
+		Mode:          mode, SchedulerMode: schedMode, Aggregate: s.cfg.Aggregate, Listen: s.cfg.Listen,
 		OriginHost: s.cfg.OriginURL.Hostname(), ChunkSizeKB: s.cfg.ChunkSizeKB,
 		WindowMB: s.cfg.WindowMB, GlobalBufferMB: s.cfg.GlobalBufferMB,
 		MaxActiveSessions: s.cfg.MaxActiveSessions,

@@ -159,6 +159,7 @@ type sessionRun struct {
 
 	id               string
 	mediaSessionID   string
+	clientIP         string
 	itemID           string
 	mediaKey         string
 	started          time.Time
@@ -347,7 +348,7 @@ func (s *sessionRun) snapshotLocked() SessionSummary {
 		DeliveredBytes: s.delivered, TTFBMS: s.ttfb.Milliseconds(), ExitNames: append([]string(nil), s.exitNames...),
 		ChunksTotal: s.chunksTotal, ChunksOK: s.chunksOK, ChunksFailed: s.chunksFailed, Retries: s.retries,
 		ChunkSizeKB: int(s.chunkSize / 1024), PeakBufferedBytes: s.peakBuffered,
-		RescueCount: s.rescueCount.Load(),
+		RescueCount:         s.rescueCount.Load(),
 		ErrorBytes:          s.errorBytes,
 		ConfiguredAggregate: s.mode == "aggregate" && len(s.exitNames) >= 2,
 	}

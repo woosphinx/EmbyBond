@@ -1965,6 +1965,8 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	clientHdr := externalHeaders(r.Header, "")
 	sess := newSessionRun(sid, "aggregate", compactRange(rangeHdr), started, exitNames(active), chunkSize, true)
 	sess.mediaSessionID = m.id
+	clientIP := remoteIP(r.RemoteAddr)
+	sess.clientIP = clientIP
 	sess.itemID = hint.ItemID
 	sess.mediaKey = playbackMediaKey(m, meta.total)
 	sess.setMeta(meta.total, totalLen)
@@ -1972,7 +1974,6 @@ func (s *Server) aggregate(w http.ResponseWriter, r *http.Request, m *mapping, m
 	sess.setBufferCap(s.cfg.WindowBytes())
 	sess.onDelivered = s.noteTraffic
 	s.registerSession(sess)
-	clientIP := remoteIP(r.RemoteAddr)
 	sess.adaptiveCtx = ctx
 	pool := active
 	if m.lazyVerify {

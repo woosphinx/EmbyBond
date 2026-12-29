@@ -156,6 +156,13 @@ func main() {
 		log.Fatalf("embybond: %v", err)
 	}
 	defer srv.Close()
+	if cfg.CacheFeedbackServerEnabled {
+		if err := srv.StartCacheFeedbackListener(); err != nil {
+			log.Fatalf("embybond: cache feedback v1: %v", err)
+		}
+		log.Printf("cache feedback v1 HTTPS listening on https://%s%s cert_sha256=%s",
+			srv.FeedbackListenAddress(), proxy.CacheFeedbackPath, srv.FeedbackCertificateFingerprint())
+	}
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,

@@ -343,23 +343,46 @@ type AdminAdaptive struct {
 	// EffectiveMbps is the sum of measured per-exit upstream chunk throughput.
 	EffectiveMbps float64 `json:"effective_mbps"`
 	// DeliveredMbps is ordered delivery to the client over the recent 3s window.
-	DeliveredMbps        float64             `json:"delivered_mbps"`
-	DeliveredWindowSec   float64             `json:"delivered_window_sec,omitempty"`
-	DeliveredAverageMbps float64             `json:"delivered_average_mbps,omitempty"`
-	HeadWaitRatio        float64             `json:"head_wait_ratio,omitempty"`
-	BackpressureRatio    float64             `json:"backpressure_ratio,omitempty"`
-	BufferedBytes        int64               `json:"buffered_bytes,omitempty"`
-	DemandState          string              `json:"demand_state"`
-	SupplyState          string              `json:"supply_state,omitempty"`
-	ProgressState        string              `json:"progress_state,omitempty"`
-	UpgradeState         string              `json:"upgrade_state,omitempty"`
-	StartupBurst         bool                `json:"startup_burst,omitempty"`
-	ValidationExit       string              `json:"validation_exit,omitempty"`
-	TargetMet            bool                `json:"target_met"`
-	Backpressure         bool                `json:"backpressure"`
-	LocalResourceLimited bool                `json:"local_resource_limited"`
-	Reason               string              `json:"reason"`
-	Exits                []AdminAdaptiveExit `json:"exits"`
+	DeliveredMbps        float64 `json:"delivered_mbps"`
+	DeliveredWindowSec   float64 `json:"delivered_window_sec,omitempty"`
+	DeliveredAverageMbps float64 `json:"delivered_average_mbps,omitempty"`
+	HeadWaitRatio        float64 `json:"head_wait_ratio,omitempty"`
+	BackpressureRatio    float64 `json:"backpressure_ratio,omitempty"`
+	BufferedBytes        int64   `json:"buffered_bytes,omitempty"`
+	DemandState          string  `json:"demand_state"`
+	SupplyState          string  `json:"supply_state,omitempty"`
+	ProgressState        string  `json:"progress_state,omitempty"`
+	UpgradeState         string  `json:"upgrade_state,omitempty"`
+	StartupBurst         bool    `json:"startup_burst,omitempty"`
+	ValidationExit       string  `json:"validation_exit,omitempty"`
+	TargetMet            bool    `json:"target_met"`
+	Backpressure         bool    `json:"backpressure"`
+	LocalResourceLimited bool    `json:"local_resource_limited"`
+	Reason               string  `json:"reason"`
+	// Cache feedback v1 / desktop-aligned watermark diagnostics.
+	TargetReason                   string              `json:"target_reason,omitempty"`
+	CacheFeedbackValid             bool                `json:"cache_feedback_valid,omitempty"`
+	CacheFeedbackNote              string              `json:"cache_feedback_note,omitempty"`
+	CacheProtectionSec             float64             `json:"cache_protection_sec,omitempty"`
+	CacheMultiplier                float64             `json:"cache_multiplier,omitempty"`
+	CacheFull                      bool                `json:"cache_full,omitempty"`
+	ConsumptionMbps                float64             `json:"consumption_mbps,omitempty"`
+	CacheFeedbackSamples           int                 `json:"cache_feedback_samples,omitempty"`
+	CacheFeedbackValidSamples      int                 `json:"cache_feedback_valid_samples,omitempty"`
+	CacheProtectionAvgSec          float64             `json:"cache_protection_avg_sec,omitempty"`
+	CacheProtectionMinSec          float64             `json:"cache_protection_min_sec,omitempty"`
+	CacheFeedbackValidRatio        float64             `json:"cache_feedback_valid_ratio,omitempty"`
+	CacheMultiplierChanges         int                 `json:"cache_multiplier_changes,omitempty"`
+	CacheStarvationCount           int64               `json:"cache_starvation_count,omitempty"`
+	CacheReconnectCount            int64               `json:"cache_reconnect_count,omitempty"`
+	CacheForwardHighWatermarkBytes int64               `json:"cache_forward_high_watermark_bytes,omitempty"`
+	CacheForwardLowWatermarkBytes  int64               `json:"cache_forward_low_watermark_bytes,omitempty"`
+	CacheSessionID                 string              `json:"cache_session_id,omitempty"`
+	CacheFeedbackSource            string              `json:"cache_feedback_source,omitempty"`
+	CacheTier                      int                 `json:"cache_tier,omitempty"`
+	CacheShiftKind                 string              `json:"cache_shift_kind,omitempty"`
+	CacheShiftReason               string              `json:"cache_shift_reason,omitempty"`
+	Exits                          []AdminAdaptiveExit `json:"exits"`
 }
 
 // AdminMediaCapture and AdminMediaDiagnostics mirror the credential-free

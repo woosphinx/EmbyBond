@@ -22,16 +22,25 @@ import (
 // reports measured state; all bandwidth target and line scheduling decisions
 // remain in EmbyBond's adaptive scheduler.
 type CacheFeedback struct {
-	SessionID                 string   `json:"session_id"`
-	MediaSessionID            string   `json:"media_session_id"`
+	// ProtocolVersion/DeviceID/Seq are populated by the cross-device v1
+	// endpoint. The loopback EBCache poller leaves them at zero/empty.
+	ProtocolVersion int    `json:"protocol_version,omitempty"`
+	DeviceID        string `json:"device_id,omitempty"`
+	SessionID       string `json:"session_id"`
+	MediaSessionID  string `json:"media_session_id"`
+	Seq             int64  `json:"seq,omitempty"`
+
 	ContiguousForwardBytes    int64    `json:"contiguous_forward_bytes"`
 	CacheCapacityBytes        int64    `json:"cache_capacity_bytes"`
 	ForwardHighWatermarkBytes int64    `json:"forward_high_watermark_bytes"`
 	ForwardLowWatermarkBytes  int64    `json:"forward_low_watermark_bytes"`
 	StarvationCount           int64    `json:"starvation_count"`
+	StarvationDurationMS      *int64   `json:"starvation_duration_ms,omitempty"`
 	ReconnectCount            int64    `json:"reconnect_count"`
 	EstimatedBitrateMbps      *float64 `json:"estimated_bitrate_mbps"`
 	PlaybackActive            bool     `json:"playback_active"`
+	Paused                    *bool    `json:"paused,omitempty"`
+	PlaybackRate              *float64 `json:"playback_rate,omitempty"`
 	CacheState                string   `json:"cache_state,omitempty"`
 	UpdatedAt                 int64    `json:"updated_at"`
 }
@@ -75,13 +84,9 @@ func (c *cacheFeedbackStore) snapshotFor(mediaID string, now time.Time) (CacheFe
 		return CacheFeedback{}, false, "cache_feedback_missing"
 	}
 	if now.Sub(c.received) > 3*time.Second {
+		// Expiry is based on the router's local monotonic receive timestamp.
+		// UpdatedAt is diagnostic metadata only; TV/router wall clocks may differ.
 		return CacheFeedback{}, false, "cache_feedback_stale"
-	}
-	if c.last.UpdatedAt > 0 {
-		upd := time.UnixMilli(c.last.UpdatedAt)
-		if now.Sub(upd) > 5*time.Second || upd.Sub(now) > 5*time.Second {
-			return CacheFeedback{}, false, "cache_feedback_expired"
-		}
 	}
 	if mediaID == "" || c.last.MediaSessionID == "" || c.last.MediaSessionID != mediaID {
 		return CacheFeedback{}, false, "cache_feedback_session_mismatch"
@@ -527,9 +532,9 @@ func (s *Server) handleControl(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		ClashPaused           *bool  `json:"clash_paused"`
-		Reason                string `json:"reason"`
-		InvalidateVerification bool  `json:"invalidate_verification"`
+		ClashPaused            *bool  `json:"clash_paused"`
+		Reason                 string `json:"reason"`
+		InvalidateVerification bool   `json:"invalidate_verification"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&req); err != nil {
 		http.Error(w, "invalid JSON", http.StatusBadRequest)

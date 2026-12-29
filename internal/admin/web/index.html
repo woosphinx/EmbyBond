@@ -254,6 +254,7 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
         <h2><span class="num">◎</span> 目标码流</h2>
         <div class="targetBig" id="dashTarget">—</div>
         <div class="targetSub" id="dashTargetSub">开始播放后显示动态目标码流</div>
+        <div class="targetSub" id="dashCache">电视缓存反馈：未启用或无数据</div>
       </div>
       <div class="card">
         <h2><span class="num">▦</span> 节点工作状态</h2>
@@ -721,6 +722,15 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
       $('dashTarget').textContent = '—';
       $('dashTargetSub').textContent = '开始播放后显示动态目标码流';
     }
+    if(ad && ad.cache_feedback_valid){
+      const src = ad.cache_feedback_source === 'cross_device' ? '跨设备 v1' : (ad.cache_feedback_source === 'local_poll' ? '本机轮询' : '缓存反馈');
+      const shift = ad.cache_shift_reason ? ` · ${esc(ad.cache_shift_reason)}` : '';
+      $('dashCache').innerHTML = `电视缓存保护 <b>${esc(ad.cache_protection_sec != null ? ad.cache_protection_sec + 's' : '—')}</b> · 倍率 <b>${esc(ad.cache_multiplier != null ? ad.cache_multiplier + '×' : '—')}</b> · ${esc(src)}${ad.cache_full ? ' · 接近高水位' : ''}${shift}`;
+    } else if(ad && ad.cache_feedback_note){
+      $('dashCache').textContent = `缓存反馈：${ad.cache_feedback_note}（已回退独立调度）`;
+    } else {
+      $('dashCache').textContent = '电视缓存反馈：未启用或无数据';
+    }
 
     // 下方：各节点工作状态
     const box = $('dashNodeStatus');
@@ -834,6 +844,24 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
         <tr><th>媒体时长 / 来源</th><td>${ad.duration_seconds ? esc(fmtDuration(ad.duration_seconds)) + ' <span class="hint">来源：' + esc(durationSourceLabel(ad.duration_source)) + '</span>' : '<span class="hint">尚未获取</span>'}</td><th>媒体总长度</th><td>${ad.range_total_bytes ? fmtBytes(ad.range_total_bytes) : '—'}</td></tr>
         <tr><th>本地资源受限</th><td>${ad.local_resource_limited ? '<span class="warn">是</span>' : '否'}</td><th>模式</th><td>${esc(modeLabel(ad.mode))}</td></tr>
       </table>`;
+      const fbSrc = ad.cache_feedback_source === 'cross_device' ? '跨设备主动反馈（Cache Feedback Protocol v1）' : (ad.cache_feedback_source === 'local_poll' ? '本机回环轮询' : '—');
+      const fbState = ad.cache_feedback_valid
+        ? `<span class="ok">有效</span> · ${esc(fbSrc)}${ad.cache_full ? ' · 缓存接近高水位' : ''}`
+        : `<span class="warn">无效</span>${ad.cache_feedback_note ? ' · ' + esc(ad.cache_feedback_note) : ''} · 独立调度`;
+      adaptiveHtml += `<table class="sessions">
+        <tr><th>电视缓存保护时长</th><td>${ad.cache_feedback_valid ? esc(ad.cache_protection_sec) + ' 秒' : '—'} <span class="hint">仅真实连续前向缓存</span></td><th>当前目标倍率</th><td>${ad.cache_feedback_valid ? esc(ad.cache_multiplier) + '×' : '—'}</td></tr>
+        <tr><th>当前缓存反馈状态</th><td>${fbState}</td><th>最近一次升降档</th><td>${ad.cache_shift_reason ? esc(ad.cache_shift_reason) : '<span class="hint">尚未发生倍率切换</span>'}</td></tr>
+        <tr><th>目标带宽计算说明</th><td colspan="3">${ad.target_reason ? esc(ad.target_reason) : '<span class="hint">无缓存反馈，使用固定倍率独立调度</span>'}</td></tr>
+      </table>
+      <details style="margin-top:8px"><summary>缓存反馈调试字段</summary>
+        <table class="sessions" style="margin-top:6px">
+          <tr><th>有效样本</th><td>${ad.cache_feedback_valid_samples || 0} / ${ad.cache_feedback_samples || 0}${ad.cache_feedback_valid_ratio ? ' (' + Math.round(ad.cache_feedback_valid_ratio * 100) + '%)' : ''}</td><th>平均 / 最低保护</th><td>${ad.cache_protection_avg_sec != null ? esc(ad.cache_protection_avg_sec) + 's' : '—'} / ${ad.cache_protection_min_sec != null ? esc(ad.cache_protection_min_sec) + 's' : '—'}</td></tr>
+          <tr><th>消费码率</th><td>${ad.consumption_mbps ? fmtMbps(ad.consumption_mbps) : '—'}</td><th>倍率变化次数</th><td>${ad.cache_multiplier_changes || 0}</td></tr>
+          <tr><th>缓存饥饿 / 重连</th><td>${ad.cache_starvation_count || 0} 次 / ${ad.cache_reconnect_count || 0} 次</td><th>高 / 低水位</th><td>${ad.cache_forward_high_watermark_bytes ? fmtBytes(ad.cache_forward_high_watermark_bytes) : '—'} / ${ad.cache_forward_low_watermark_bytes ? fmtBytes(ad.cache_forward_low_watermark_bytes) : '—'}</td></tr>
+          <tr><th>反馈来源 / 会话</th><td>${esc(fbSrc)}</td><th>缓存会话标识</th><td><code>${esc(ad.cache_session_id || '—')}</code></td></tr>
+          <tr><th>档位 / 最近变化类型</th><td>${ad.cache_tier != null && ad.cache_feedback_valid ? 'T' + esc(ad.cache_tier) : '—'} / ${esc(ad.cache_shift_kind || '—')}</td><th>反馈说明</th><td>${esc(ad.cache_feedback_note || '—')}</td></tr>
+        </table>
+      </details>`;
     }
     return top + adaptiveHtml + exitDeliveredTable(s);
   }
