@@ -6,7 +6,7 @@
 
 EmbyBond is a lightweight streaming proxy designed for OpenWrt routers. It combines up to four existing network paths to deliver a single Emby video stream, helping you make better use of available bandwidth and recover from temporary slowdowns.
 
-Designed especially for users who rely on Clash Verge Rev or similar proxy software to access their Emby server and want to use multiple proxy nodes together instead of relying on a single path. The OpenWrt edition uses nodes configured in PassWall on the router, rather than connecting directly to the Windows Clash Verge Rev application. For direct Clash Verge Rev integration on Windows, use [EmbyBond Desktop](https://github.com/woosphinx/EmbyBond-Desktop).
+Designed specifically for users who access their Emby server through PassWall on an OpenWrt router and want to combine multiple existing proxy nodes instead of relying on a single path. This edition requires PassWall (not PassWall2) and the appropriate Xray or sing-box engine.
 
 Keep the Emby player you already use. Change its server address to your router's EmbyBond endpoint and sign in with your existing Emby credentials. No player modifications are required.
 
