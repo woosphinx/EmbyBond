@@ -431,7 +431,7 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 	if req.CacheFeedbackAllowedCIDRs != nil {
 		newCfg.CacheFeedbackAllowedCIDRs = append([]string{}, req.CacheFeedbackAllowedCIDRs...)
 	}
-	if newCfg.CacheFeedbackServerEnabled && len(newCfg.CacheFeedbackPairingKey) < 32 {
+	if newCfg.CacheFeedbackServerEnabled && len(newCfg.CacheFeedbackPairingKey) < 8 {
 		key, gerr := generateCachePairingKey()
 		if gerr != nil {
 			return fail(fmt.Errorf("生成 EBCache 配对码失败：%v", gerr))

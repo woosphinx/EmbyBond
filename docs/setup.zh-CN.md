@@ -282,7 +282,7 @@ http://<你的路由器局域网IP>:8098
 | `cache_feedback_server_enabled` | 是否开启跨设备 Cache Feedback Protocol v1 HTTPS 监听器；**默认 `false`** |
 | `cache_feedback_lan_http_compat` | 是否允许 EBCache Android TV v0.4.x 通过 EmbyBond 主 HTTP 端口进行局域网明文配对与反馈；默认 `false`，需同时开启 `cache_feedback_server_enabled`，仅限可信家庭局域网使用 |
 | `cache_feedback_listen` | 跨设备反馈专用 HTTPS 监听地址，开启且留空时默认 `0.0.0.0:8443`；不能与主 `listen` 相同 |
-| `cache_feedback_pairing_key` | 独立配对密钥（同时作为电视端配对码与反馈 Bearer token），开启时至少 32 字符；管理面板可生成/复制，不写入日志或公开状态接口 |
+| `cache_feedback_pairing_key` | 独立配对密钥（同时作为电视端配对码与反馈 Bearer token），开启时至少 8 字符（建议 32 字符随机值）；管理面板可生成/复制，不写入日志或公开状态接口 |
 | `cache_feedback_tls_cert_file` / `cache_feedback_tls_key_file` | 可选 PEM 证书/私钥路径，必须成对配置；留空时启动临时生成自签名证书并在日志输出 SHA-256 证书指纹 |
 | `cache_feedback_allowed_cidrs` | 允许的来源 CIDR 数组；为空时仅允许回环、私有网段和 IPv6 链路本地地址 |
 | `cache_feedback_max_body_bytes` | 反馈请求体上限，默认 16384 字节（1024–131072） |

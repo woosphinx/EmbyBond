@@ -430,8 +430,8 @@ func (c *Config) Finalize() error {
 		if c.CacheFeedbackListen == strings.TrimSpace(c.Listen) {
 			return fmt.Errorf("cache_feedback_listen must be separate from the main listen address")
 		}
-		if len(c.CacheFeedbackPairingKey) < 32 {
-			return fmt.Errorf("cache_feedback_server_enabled requires cache_feedback_pairing_key with at least 32 characters")
+		if len(c.CacheFeedbackPairingKey) < 8 {
+			return fmt.Errorf("cache_feedback_server_enabled requires cache_feedback_pairing_key with at least 8 characters")
 		}
 		if (c.CacheFeedbackTLSCertFile == "") != (c.CacheFeedbackTLSKeyFile == "") {
 			return fmt.Errorf("cache_feedback_tls_cert_file and cache_feedback_tls_key_file must be configured together")

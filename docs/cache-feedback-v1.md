@@ -59,7 +59,7 @@ cache feedback v1 HTTPS listening on https://0.0.0.0:8443/__embybond/cache-feedb
 
 ### 3.3 配对密钥
 
-- 配置项：`cache_feedback_pairing_key`（开启时必须至少 32 个字符）。
+- 配置项：`cache_feedback_pairing_key`（开启时必须至少 8 个字符；建议使用至少 32 字符的高熵随机值）。
 - 建议用操作系统随机源生成至少 32 字节的高熵字符串，例如在路由器上：
 
 ```sh
@@ -391,7 +391,7 @@ targetMbps = min(consumptionMbps × dynamicMultiplier, MaxTargetMbps)
 - [ ] 跨设备反馈默认关闭，开启前未暴露专用监听端口。
 - [ ] 专用 HTTPS 监听器只服务 `/__embybond/cache-feedback/v1` 与 `/__embybond/cache-pair/v1`；`/status`、`/control`、管理端仅限路由器本机/管理端访问。
 - [ ] 仅当电视端 EBCache 版本确实需要主端口明文配对时才开启 `cache_feedback_lan_http_compat`，并确认端口不会暴露到 WAN。
-- [ ] 配对密钥 ≥ 32 字符，来自随机源，不在日志/状态/配置示例/提交中泄露。
+- [ ] 配对密钥 ≥ 8 字符（生产建议 32 字符以上），来自随机源，不在日志/状态/配置示例/提交中泄露。
 - [ ] 客户端固定证书 SHA-256 指纹（或使用受信任证书），最低 TLS 1.2。
 - [ ] `cache_feedback_allowed_cidrs` 仅包含电视所在私有网段；路由器 WAN 不映射 8443。
 - [ ] 请求体大小、频率、活跃会话均有上限；过期记录不会无限积累。
