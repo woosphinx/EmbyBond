@@ -1033,6 +1033,12 @@ func (s *Server) verifyExitForMappingRefresh(ctx context.Context, m *mapping, e 
 			}
 		}
 	}
+	if sharedKey == "" && s.verifyCache != nil && featureKey != "" && s.currentVerificationGeneration.Load() == gen {
+		// A forced refresh bypasses the cache read, but its conclusive result
+		// must still replace any older cached approval or mismatch so a later
+		// ordinary verification cannot reuse stale evidence.
+		sharedKey = s.verifyCacheKeyFor(m, &meta, e)
+	}
 	hdr := externalHeaders(clientHdr, "bytes=0-0")
 	hdr.Del("If-Range")
 	o := s.probeOne(pctx, e, m, hdr)

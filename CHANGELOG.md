@@ -13,6 +13,10 @@
 - 状态接口新增 `cache_feedback.lan_http_compat`；管理员状态接口 `/api/state` 返回 `cache_feedback` 配置（含仅管理员可见的配对码与配对地址），公开状态与日志仍不输出密钥。
 - 文档 [`docs/cache-feedback-v1.md`](docs/cache-feedback-v1.md) 补充配对协议、HTTP 兼容模式与控制面板使用说明。
 
+### 修复
+
+- **强制实体一致性刷新后残留旧批准**：`verifyExitForMappingRefresh(..., refresh=true)` 绕过缓存读取并完成刷新后，现在会把成功或 mismatch 结论写回短期验证缓存，替换旧批准；避免后续普通验证命中旧缓存而重新放行已变化的实体（修复 `TestV059ForcedVerificationBypassesFreshCache` 失败）。
+
 ### 测试
 
 - 新增定向测试：配对接口成功/错误配对码/不支持协议/非法设备/来源限制/限流与禁用状态、专用 HTTPS 监听器路由边界、局域网 HTTP 兼容下配对与反馈、默认兼容关闭时 426、配置校验及管理端配对地址/随机配对码生成。
