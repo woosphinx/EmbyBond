@@ -6,6 +6,8 @@
 
 EmbyBond 是一款专为 OpenWrt 路由器设计的轻量级流媒体代理。它将最多四条现有网络线路用于同一个 Emby 视频流，充分利用可用带宽，并缓解短时网络降速造成的播放问题。
 
+尤其适合依赖 Clash Verge Rev 或同类代理软件访问 Emby 服务器，并希望将多个代理节点的带宽叠加使用、不再依赖单条线路的用户。OpenWrt 版使用路由器 PassWall 中配置的节点，而非直接连接 Windows 上的 Clash Verge Rev。如需在 Windows 上直接联动 Clash Verge Rev，请使用 [EmbyBond Desktop](https://github.com/woosphinx/EmbyBond-Desktop)。
+
 继续使用你喜欢的 Emby 播放器，只需将服务器地址改为路由器上的 EmbyBond 地址，再使用原 Emby 账号登录，无需修改播放器。
 
 ## 核心功能
