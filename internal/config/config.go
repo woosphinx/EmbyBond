@@ -108,6 +108,7 @@ type Config struct {
 	// intended for an Android TV EBCache instance sending authenticated HTTPS
 	// feedback. Never expose the local control/status endpoints through it.
 	CacheFeedbackServerEnabled     bool     `json:"cache_feedback_server_enabled,omitempty"`
+	CacheFeedbackLanHTTPCompat     bool     `json:"cache_feedback_lan_http_compat,omitempty"`
 	CacheFeedbackListen            string   `json:"cache_feedback_listen,omitempty"`
 	CacheFeedbackPairingKey        string   `json:"cache_feedback_pairing_key,omitempty"`
 	CacheFeedbackTLSCertFile       string   `json:"cache_feedback_tls_cert_file,omitempty"`
@@ -412,6 +413,9 @@ func (c *Config) Finalize() error {
 		cleanCIDRs = append(cleanCIDRs, s)
 	}
 	c.CacheFeedbackAllowedCIDRs = cleanCIDRs
+	if c.CacheFeedbackLanHTTPCompat && !c.CacheFeedbackServerEnabled {
+		return fmt.Errorf("cache_feedback_lan_http_compat requires cache_feedback_server_enabled")
+	}
 	if c.CacheFeedbackServerEnabled {
 		if c.CacheFeedbackListen == "" {
 			c.CacheFeedbackListen = "0.0.0.0:8443"

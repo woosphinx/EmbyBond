@@ -302,6 +302,19 @@ type ServiceState struct {
 	Admin bool `json:"admin"`
 }
 
+// CacheFeedbackState is the admin-authenticated EBCache co-scheduling
+// configuration exposed to the management panel. PairingKey is intentionally
+// present only in this authenticated admin API so the operator can copy it to
+// the TV; it is never exposed by /__embybond/status or logs.
+type CacheFeedbackState struct {
+	Enabled        bool     `json:"enabled"`
+	LanHTTPCompat  bool     `json:"lan_http_compat"`
+	PairingKey     string   `json:"pairing_key,omitempty"`
+	Listen         string   `json:"listen,omitempty"`
+	PairingAddress string   `json:"pairing_address"`
+	AllowedCIDRs   []string `json:"allowed_cidrs,omitempty"`
+}
+
 type AdminAdaptiveExit struct {
 	Name               string  `json:"name"`
 	ID                 string  `json:"id,omitempty"`
@@ -496,6 +509,7 @@ type State struct {
 	Unsupported      int                    `json:"unsupported_nodes"`
 	SuggestedPort    int                    `json:"suggested_port"`
 	Services         ServiceState           `json:"services"`
+	CacheFeedback    CacheFeedbackState     `json:"cache_feedback"`
 	LatestSession    *LatestSession         `json:"latest_session,omitempty"`
 	ActiveSessions   []LatestSession        `json:"active_sessions,omitempty"`
 	MediaDiagnostics *AdminMediaDiagnostics `json:"media_diagnostics,omitempty"`
@@ -553,6 +567,14 @@ func (a *Admin) State() State {
 			UpgradeWaitMS:       cfg.UpgradeWaitMS,
 			RecoveryObserveMS:   cfg.RecoveryObserveMS,
 			CooldownMS:          cfg.CooldownMS,
+		}
+		st.CacheFeedback = CacheFeedbackState{
+			Enabled:        cfg.CacheFeedbackServerEnabled,
+			LanHTTPCompat:  cfg.CacheFeedbackLanHTTPCompat,
+			PairingKey:     cfg.CacheFeedbackPairingKey,
+			Listen:         cfg.CacheFeedbackListen,
+			PairingAddress: fmt.Sprintf("http://%s:%d", a.d.LANIP, port),
+			AllowedCIDRs:   append([]string{}, cfg.CacheFeedbackAllowedCIDRs...),
 		}
 	}
 	meta := a.readMeta()

@@ -2,6 +2,21 @@
 
 本项目所有重要版本变化统一记录在此文件；发布流程会按版本号提取对应小节生成 GitHub Release Notes。
 
+## v0.6.1 — 2026-12-30
+
+### EBCache 协同调度补齐与管理面板交互
+
+- **新增配对接口** `POST /__embybond/cache-pair/v1`（专用 HTTPS 监听器与主监听器在允许条件下均可访问）：接收 `protocol_version`、`device_id`、`device_name`、`pairing_code`，校验通过后返回 `token` 与反馈端点；沿用 `cache_feedback_pairing_key` 作为配对码与 Bearer token，常量时间比较，按 IP 限制配对频率并限制请求体，不记录配对码或完整设备信息。
+- **EBCache v0.4.x 主端口兼容**：新增 `cache_feedback_lan_http_compat` 配置（默认关闭，需同时开启 `cache_feedback_server_enabled`）。开启后允许允许 CIDR 内的局域网客户端通过 EmbyBond 主 HTTP 端口（如 `http://192.168.3.1:8098`）配对与发送缓存反馈；未开启时局域网明文请求仍返回 `426 tls_required`。该模式会在家庭局域网明文传输配对码与 token，只适用于可信局域网，禁止映射公网。
+- **管理面板“调度策略”新增 EBCache 协同调度卡片**：可开启/关闭协同调度、查看并复制配对地址、生成/复制配对码、选择局域网 HTTP 兼容模式，并可配置来源 CIDR 与专用监听地址；保存并应用后自动生成缺失的随机配对码，面板展示当前生效的配对地址与配对码。
+- **管理面板“节点与线路”新增“确认线路并应用”按钮**：选择/排序/启用线路后点击确认即可保存并重启服务生效，操作范围仅限 EmbyBond 自身服务，不改动 PassWall 节点或规则。
+- 状态接口新增 `cache_feedback.lan_http_compat`；管理员状态接口 `/api/state` 返回 `cache_feedback` 配置（含仅管理员可见的配对码与配对地址），公开状态与日志仍不输出密钥。
+- 文档 [`docs/cache-feedback-v1.md`](docs/cache-feedback-v1.md) 补充配对协议、HTTP 兼容模式与控制面板使用说明。
+
+### 测试
+
+- 新增定向测试：配对接口成功/错误配对码/不支持协议/非法设备/来源限制/限流与禁用状态、专用 HTTPS 监听器路由边界、局域网 HTTP 兼容下配对与反馈、默认兼容关闭时 426、配置校验及管理端配对地址/随机配对码生成。
+
 ## v0.6.0 — 2026-12-29
 
 ### Cache Feedback Protocol v1 与跨设备反馈

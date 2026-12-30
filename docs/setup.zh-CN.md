@@ -280,8 +280,9 @@ http://<你的路由器局域网IP>:8098
 | `cache_feedback_url` | 可选本机轮询地址（保留的旧模式）；空字符串关闭本机轮询 |
 | `cache_feedback_interval_ms` | 本机轮询间隔，范围 200–10000 ms，默认 1000 ms |
 | `cache_feedback_server_enabled` | 是否开启跨设备 Cache Feedback Protocol v1 HTTPS 监听器；**默认 `false`** |
+| `cache_feedback_lan_http_compat` | 是否允许 EBCache Android TV v0.4.x 通过 EmbyBond 主 HTTP 端口进行局域网明文配对与反馈；默认 `false`，需同时开启 `cache_feedback_server_enabled`，仅限可信家庭局域网使用 |
 | `cache_feedback_listen` | 跨设备反馈专用 HTTPS 监听地址，开启且留空时默认 `0.0.0.0:8443`；不能与主 `listen` 相同 |
-| `cache_feedback_pairing_key` | 独立配对密钥，开启时至少 32 字符；只通过 `Authorization: Bearer` 发送，不写入日志或状态接口 |
+| `cache_feedback_pairing_key` | 独立配对密钥（同时作为电视端配对码与反馈 Bearer token），开启时至少 32 字符；管理面板可生成/复制，不写入日志或公开状态接口 |
 | `cache_feedback_tls_cert_file` / `cache_feedback_tls_key_file` | 可选 PEM 证书/私钥路径，必须成对配置；留空时启动临时生成自签名证书并在日志输出 SHA-256 证书指纹 |
 | `cache_feedback_allowed_cidrs` | 允许的来源 CIDR 数组；为空时仅允许回环、私有网段和 IPv6 链路本地地址 |
 | `cache_feedback_max_body_bytes` | 反馈请求体上限，默认 16384 字节（1024–131072） |
@@ -334,7 +335,7 @@ embybond --reset-admin-password [--admin-auth-file 路径]
 - 严重吞吐下降与队头等待使用约 600 ms 短窗口快速识别；紧急救援不要求客户端必须上报播放进度，不绕过媒体一致性验证。只对阻塞有序交付的关键块执行受控救援。
 - 旧配置缺少 mode 时维持 legacy 行为；legacy 聚合需看到多路有效字节及并行重叠。smart/fixed 中查看真实有效贡献、目标来源、验证与退线状态；上游读取总速率不是客户端有序交付速率。
 - 暂停、反压、缓存充足或本地资源不足不应被当作真实带宽缺口。未知码率的智能模式参考目标并非强制带宽目标。
-- 反馈有效时检查保护时长、目标倍率、会话绑定、反馈来源及失效回退原因；详见 [协同协议](cache-feedback-v1.md)。跨设备发送端须另行实现，当前独立 EmbyCache 和 Android APK 不支持发送。
+- 反馈有效时检查保护时长、目标倍率、会话绑定、反馈来源及失效回退原因；详见 [协同协议](cache-feedback-v1.md)。当前 EmbyCache Android TV v0.4.x 可通过主端口配对客户端发送反馈；在管理面板“调度策略 → EBCache 协同调度”启用并生成/复制配对码，在电视端填写配对地址与配对码完成配对，并重启 EBCache 服务使协同生效。
 - 探测、校验、失败重试、救援冗余字节单独统计，不计入有效交付。无可比基线不承诺加速倍数。
 - 历史算法变化及测试记录统一见 [CHANGELOG.md](../CHANGELOG.md)，不要以旧版验收规则替代当前策略。
 
@@ -378,7 +379,7 @@ sh /tmp/embybond/embybond-openwrt-arm64/uninstall.sh
 - 媒体域名白名单按域名匹配并自动包含其子域名（不接受通配符），不会自动信任无关域名；管理面板“测试”发现的媒体域名需要你在应用时确认后才会写入 `media_hosts`，不会静默永久信任。
 - 配置应用采用事务式备份/回滚；任何写入、线路重启、代理重启或健康检查（`/__embybond/healthz` 返回 200 `ok`）失败都会恢复旧文件并重启旧服务；回滚中任一步失败会明确提示失败原因与手动恢复命令，不会伪称回滚成功。
 - 详细状态接口仅限路由器本机访问；`/__embybond/healthz` 仅返回存活状态。
-- v0.6.0 跨设备缓存反馈默认关闭；开启后专用 HTTPS 监听器只提供 `POST /__embybond/cache-feedback/v1`，不挂载 status/control/管理端，局域网非回环明文请求返回 426；强制配对密钥、来源白名单、请求体/频率/活跃会话上限，3 秒本地单调有效期，任何失效或会话不匹配都会回退独立调度且不中断播放。状态接口与日志不会输出配对密钥、Cookie、Token 或完整媒体 URL。
+- v0.6.1 跨设备缓存反馈默认关闭；开启后专用 HTTPS 监听器只提供 `POST /__embybond/cache-feedback/v1` 与 `POST /__embybond/cache-pair/v1`，不挂载 status/control/管理端，局域网非回环明文请求默认返回 426；仅当显式开启 `cache_feedback_lan_http_compat` 时才允许可信局域网内 EBCache v0.4.x 通过主 HTTP 端口配对与反馈。强制配对密钥、来源白名单、请求体/频率/活跃会话上限，3 秒本地单调有效期，任何失效或会话不匹配都会回退独立调度且不中断播放。状态接口与日志不会输出配对密钥、Cookie、Token 或完整媒体 URL。
 - 请勿把 8098 / 8099 / 8443 端口直接暴露到公网；管理面板当前为局域网 HTTP，如需外网管理请通过 HTTPS 反向代理或 VPN/SSH 隧道。
 - 请勿将真实账号、密码、token、节点密钥、私有服务器及媒体域名或个人配置提交到公开仓库。
 

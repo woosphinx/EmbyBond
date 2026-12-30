@@ -160,8 +160,12 @@ func main() {
 		if err := srv.StartCacheFeedbackListener(); err != nil {
 			log.Fatalf("embybond: cache feedback v1: %v", err)
 		}
-		log.Printf("cache feedback v1 HTTPS listening on https://%s%s cert_sha256=%s",
-			srv.FeedbackListenAddress(), proxy.CacheFeedbackPath, srv.FeedbackCertificateFingerprint())
+		log.Printf("cache feedback v1 HTTPS listening on https://%s%s cert_sha256=%s (pair=%s)",
+			srv.FeedbackListenAddress(), proxy.CacheFeedbackPath, srv.FeedbackCertificateFingerprint(), proxy.CachePairPath)
+		if cfg.CacheFeedbackLanHTTPCompat {
+			log.Printf("cache feedback v1 EBCache LAN HTTP compatibility enabled on main listener %s (pair=%s feedback=%s)",
+				cfg.Listen, proxy.CachePairPath, proxy.CacheFeedbackPath)
+		}
 	}
 
 	httpSrv := &http.Server{

@@ -29,6 +29,7 @@ import (
 type CacheFeedbackStatus struct {
 	Enabled                bool   `json:"enabled"`
 	Mode                   string `json:"mode"` // disabled | local_poll | cross_device | local_poll+cross_device
+	LanHTTPCompat          bool   `json:"lan_http_compat"`
 	ProtocolMin            int    `json:"protocol_min"`
 	ProtocolMax            int    `json:"protocol_max"`
 	Listen                 string `json:"listen,omitempty"`
@@ -58,7 +59,8 @@ func (s *Server) cacheFeedbackStatus() CacheFeedbackStatus {
 	}
 	st := CacheFeedbackStatus{
 		Enabled: enabled, Mode: mode,
-		ProtocolMin: CacheFeedbackProtocolMin, ProtocolMax: CacheFeedbackProtocolMax,
+		LanHTTPCompat: enabled && s != nil && s.cfg != nil && s.cfg.CacheFeedbackLanHTTPCompat,
+		ProtocolMin:   CacheFeedbackProtocolMin, ProtocolMax: CacheFeedbackProtocolMax,
 		LocalPollURLConfigured: localPoll,
 		TLS:                    enabled,
 		TTLMS:                  int64(cacheFeedbackTTL / time.Millisecond),
@@ -142,11 +144,14 @@ func (s *Server) StartCacheFeedbackListener() error {
 func (s *Server) serveCacheFeedbackOnly(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	if r.URL.Path != CacheFeedbackPath {
-		writeFeedbackError(w, http.StatusNotFound, "not_found", "only the cache feedback endpoint is served here")
-		return
+	switch r.URL.Path {
+	case CacheFeedbackPath:
+		s.handleCacheFeedbackV1(w, r)
+	case CachePairPath:
+		s.handleCachePairV1(w, r)
+	default:
+		writeFeedbackError(w, http.StatusNotFound, "not_found", "only the cache feedback and pairing endpoints are served here")
 	}
-	s.handleCacheFeedbackV1(w, r)
 }
 
 func (s *Server) FeedbackListenAddress() string {

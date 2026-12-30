@@ -22,6 +22,7 @@ import (
 // managed independently; supported protocol range is exposed in /status.
 const (
 	CacheFeedbackPath         = "/__embybond/cache-feedback/v1"
+	CachePairPath             = "/__embybond/cache-pair/v1"
 	CacheFeedbackProtocolMin  = 1
 	CacheFeedbackProtocolMax  = 1
 	cacheFeedbackTTL          = 3 * time.Second
@@ -165,6 +166,24 @@ func validateCacheFeedbackV1(p *CacheFeedbackV1) *feedbackRequestError {
 	return nil
 }
 
+// CachePairV1Request is the pairing handshake implemented by EBCache
+// v0.4.x. The pairing code is the router's configured pairing key; a
+// successful handshake returns that key as the Bearer token used for
+// subsequent feedback requests.
+type CachePairV1Request struct {
+	ProtocolVersion int    `json:"protocol_version"`
+	DeviceID        string `json:"device_id"`
+	DeviceName      string `json:"device_name,omitempty"`
+	PairingCode     string `json:"pairing_code,omitempty"`
+}
+
+type CachePairV1Response struct {
+	OK              bool   `json:"ok"`
+	ProtocolVersion int    `json:"protocol_version"`
+	Token           string `json:"token"`
+	Endpoint        string `json:"endpoint"`
+}
+
 type cacheFeedbackKey struct {
 	DeviceID       string
 	SessionID      string
@@ -189,6 +208,7 @@ type cacheFeedbackV1Store struct {
 	ttl         time.Duration
 	now         func() time.Time
 	limiter     *feedbackRateLimiter
+	pairLimiter *feedbackRateLimiter
 
 	accepted      int64
 	rejected      int64
@@ -215,6 +235,7 @@ func newCacheFeedbackV1Store(cfg *config.Config) *cacheFeedbackV1Store {
 		ttl:         cacheFeedbackTTL,
 		now:         time.Now,
 		limiter:     newFeedbackRateLimiter(rate),
+		pairLimiter: newFeedbackRateLimiter(5),
 	}
 }
 
@@ -489,9 +510,22 @@ func (s *Server) cacheFeedbackSourceAllowed(addr string) bool {
 	return false
 }
 
-func (s *Server) authorizeCacheFeedback(r *http.Request) bool {
+func (s *Server) cachePairingKeyMatches(got string) bool {
+	if s == nil || s.cfg == nil {
+		return false
+	}
 	key := strings.TrimSpace(s.cfg.CacheFeedbackPairingKey)
-	if key == "" {
+	got = strings.TrimSpace(got)
+	if key == "" || got == "" {
+		return false
+	}
+	wantHash := sha256.Sum256([]byte(key))
+	gotHash := sha256.Sum256([]byte(got))
+	return subtle.ConstantTimeCompare(wantHash[:], gotHash[:]) == 1
+}
+
+func (s *Server) authorizeCacheFeedback(r *http.Request) bool {
+	if r == nil {
 		return false
 	}
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
@@ -499,10 +533,7 @@ func (s *Server) authorizeCacheFeedback(r *http.Request) bool {
 	if len(auth) <= len(prefix) || !strings.EqualFold(auth[:len(prefix)], prefix) {
 		return false
 	}
-	got := strings.TrimSpace(auth[len(prefix):])
-	wantHash := sha256.Sum256([]byte(key))
-	gotHash := sha256.Sum256([]byte(got))
-	return subtle.ConstantTimeCompare(wantHash[:], gotHash[:]) == 1
+	return s.cachePairingKeyMatches(auth[len(prefix):])
 }
 
 // activeFeedbackSessionByID validates map membership under sessMu. Session
@@ -578,13 +609,6 @@ func (s *Server) handleCacheFeedbackV1(w http.ResponseWriter, r *http.Request) {
 		writeFeedbackError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST")
 		return
 	}
-	// Authenticated secure transport is mandatory for cross-device clients.
-	// Loopback is allowed for local diagnostics/tests; LAN cleartext is refused.
-	if r.TLS == nil && !isLoopbackRemote(r.RemoteAddr) {
-		writeFeedbackError(w, http.StatusUpgradeRequired, "tls_required", "cache feedback requires HTTPS on the dedicated listener")
-		return
-	}
-	clientIP := remoteIP(r.RemoteAddr)
 	store := s.crossFeedback
 	if store == nil {
 		writeFeedbackError(w, http.StatusServiceUnavailable, "feedback_unavailable", "feedback store unavailable")
@@ -596,6 +620,15 @@ func (s *Server) handleCacheFeedbackV1(w http.ResponseWriter, r *http.Request) {
 		writeFeedbackError(w, http.StatusForbidden, "source_not_allowed", "source address is not allowed")
 		return
 	}
+	// Authenticated secure transport is mandatory for cross-device clients.
+	// Loopback is allowed for local diagnostics/tests; LAN cleartext is refused
+	// unless the operator explicitly enables the EBCache Android compatibility
+	// mode, which still requires source allowlisting and the Bearer key.
+	if r.TLS == nil && !isLoopbackRemote(r.RemoteAddr) && !s.cfg.CacheFeedbackLanHTTPCompat {
+		writeFeedbackError(w, http.StatusUpgradeRequired, "tls_required", "cache feedback requires HTTPS on the dedicated listener")
+		return
+	}
+	clientIP := remoteIP(r.RemoteAddr)
 	if !store.limiter.allow("ip:"+clientIP, now) {
 		store.noteReject("rate_limited", now)
 		writeFeedbackError(w, http.StatusTooManyRequests, "rate_limited", "too many feedback requests")
@@ -678,4 +711,102 @@ func (s *Server) activeFeedbackSessionByIDByKey(store *cacheFeedbackV1Store, key
 		return s.activeFeedbackSessionByID(sid, mediaID)
 	}
 	return nil
+}
+
+// handleCachePairV1 implements the optional pairing handshake expected by
+// EBCache v0.4.x. It returns the configured pairing key as the Bearer token
+// only after the client proves knowledge of the pairing code. The endpoint is
+// subject to the same CIDR allowlist and rate limiting as feedback, and never
+// logs the pairing code or returned token.
+func (s *Server) handleCachePairV1(w http.ResponseWriter, r *http.Request) {
+	if s == nil || s.cfg == nil || !s.cfg.CacheFeedbackServerEnabled {
+		writeFeedbackError(w, http.StatusNotFound, "cache_feedback_disabled", "cross-device cache feedback is disabled")
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeFeedbackError(w, http.StatusMethodNotAllowed, "method_not_allowed", "use POST")
+		return
+	}
+	store := s.crossFeedback
+	if store == nil {
+		writeFeedbackError(w, http.StatusServiceUnavailable, "feedback_unavailable", "feedback store unavailable")
+		return
+	}
+	now := store.nowTime()
+	if !s.cacheFeedbackSourceAllowed(r.RemoteAddr) {
+		store.noteReject("pair_source_not_allowed", now)
+		writeFeedbackError(w, http.StatusForbidden, "source_not_allowed", "source address is not allowed")
+		return
+	}
+	if r.TLS == nil && !isLoopbackRemote(r.RemoteAddr) && !s.cfg.CacheFeedbackLanHTTPCompat {
+		writeFeedbackError(w, http.StatusUpgradeRequired, "tls_required", "cache pairing requires HTTPS on the dedicated listener")
+		return
+	}
+	clientIP := remoteIP(r.RemoteAddr)
+	if store.pairLimiter != nil && !store.pairLimiter.allow("pair-ip:"+clientIP, now) {
+		store.noteReject("pair_rate_limited", now)
+		writeFeedbackError(w, http.StatusTooManyRequests, "rate_limited", "too many pairing attempts")
+		return
+	}
+	limit := s.cfg.CacheFeedbackMaxBodyBytes
+	if limit <= 0 || limit > cacheFeedbackBodyHardMax {
+		limit = 4 << 10
+	}
+	if limit > 4<<10 {
+		limit = 4 << 10
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		store.noteReject("pair_read_failed", now)
+		writeFeedbackError(w, http.StatusBadRequest, "read_failed", "could not read request body")
+		return
+	}
+	if int64(len(body)) > limit {
+		store.noteReject("pair_body_too_large", now)
+		writeFeedbackError(w, http.StatusRequestEntityTooLarge, "body_too_large", "pairing body exceeds limit")
+		return
+	}
+	var payload CachePairV1Request
+	if err := json.Unmarshal(body, &payload); err != nil {
+		store.noteReject("pair_invalid_json", now)
+		writeFeedbackError(w, http.StatusBadRequest, "invalid_json", "request body is not valid JSON")
+		return
+	}
+	if payload.ProtocolVersion != CacheFeedbackProtocolMin {
+		store.noteReject("pair_unsupported_protocol", now)
+		writeFeedbackError(w, http.StatusBadRequest, "unsupported_protocol", "protocol_version is not supported")
+		return
+	}
+	if !validFeedbackToken(payload.DeviceID, 128) {
+		store.noteReject("pair_invalid_device_id", now)
+		writeFeedbackError(w, http.StatusBadRequest, "invalid_device_id", "device_id is missing or invalid")
+		return
+	}
+	if len(payload.DeviceName) > 128 {
+		store.noteReject("pair_invalid_device_name", now)
+		writeFeedbackError(w, http.StatusBadRequest, "invalid_device_name", "device_name is too long")
+		return
+	}
+	for _, rn := range payload.DeviceName {
+		if unicode.IsControl(rn) {
+			store.noteReject("pair_invalid_device_name", now)
+			writeFeedbackError(w, http.StatusBadRequest, "invalid_device_name", "device_name contains control characters")
+			return
+		}
+	}
+	if strings.TrimSpace(payload.PairingCode) == "" || !s.cachePairingKeyMatches(payload.PairingCode) {
+		store.noteReject("pair_unauthorized", now)
+		writeFeedbackError(w, http.StatusUnauthorized, "unauthorized", "invalid pairing code")
+		return
+	}
+	if s.events != nil {
+		s.events.add(Event{Kind: "cache-pair", Method: http.MethodPost, Status: http.StatusOK, Msg: fmt.Sprintf("paired EBCache device protocol=v%d", payload.ProtocolVersion)})
+	}
+	writeFeedbackJSON(w, http.StatusOK, CachePairV1Response{
+		OK:              true,
+		ProtocolVersion: CacheFeedbackProtocolMin,
+		Token:           strings.TrimSpace(s.cfg.CacheFeedbackPairingKey),
+		Endpoint:        CacheFeedbackPath,
+	})
 }

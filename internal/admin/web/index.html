@@ -275,6 +275,11 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
         <span class="hint">最多 4 条；未启用的线路不会启动专用进程，也不消耗内存。</span>
       </div>
       <p class="hint" id="nodeHint" style="margin-top:10px">正在读取 PassWall 节点…</p>
+      <div class="btns" style="margin-top:12px">
+        <button id="confirmExitsBtn" type="button">确认线路并应用</button>
+        <span class="hint" id="confirmExitsHint">选好线路和顺序后点击确认；只会重启 EmbyBond 自己的服务，不会改动 PassWall 节点或规则。</span>
+      </div>
+      <div id="confirmExitsResult"></div>
     </div>
   </section>
 
@@ -431,6 +436,49 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
         </div>
         <span class="hint">起播阶段可短时并行抢速；达到动态目标后按 P4 → P3 顺序做受控退线观察。P1 和 P2 作为基础聚合始终保持共同取流。</span>
       </details>
+    </div>
+
+    <div class="card" id="coscheduleCard">
+      <h2><span class="num">◎</span> EBCache 协同调度（电视缓存反馈）</h2>
+      <p class="hint">开启后，电视端 EBCache 会通过 Cache Feedback Protocol v1 每秒上报缓存水位；路由器只读这些状态来调整目标码流，不直接控制电视缓存，也不会启动或切换线路。关闭时保持独立调度。</p>
+      <label style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:12px;font-weight:600"><input type="checkbox" id="cacheFeedbackEnabled" style="width:auto"> 启用 EBCache 协同调度</label>
+      <div class="row" style="margin-top:14px">
+        <div class="field">
+          <label for="cacheFeedbackAddress">电视端配对地址</label>
+          <div style="display:flex;gap:8px">
+            <input id="cacheFeedbackAddress" type="text" readonly autocomplete="off">
+            <button class="ghost small" id="copyPairAddrBtn" type="button">复制</button>
+          </div>
+          <span class="hint">在电视 EBCache 设置页的“EmbyBond 配对地址”填写此地址，然后点击“配对并保存凭据”。</span>
+        </div>
+        <div class="field">
+          <label for="cacheFeedbackPairingKey">配对码（电视端输入同一内容）</label>
+          <div style="display:flex;gap:8px">
+            <input id="cacheFeedbackPairingKey" type="text" autocomplete="off" spellcheck="false" placeholder="留空将自动生成至少 32 位随机配对码">
+            <button class="ghost small" id="genPairKeyBtn" type="button">生成</button>
+            <button class="ghost small" id="copyPairKeyBtn" type="button">复制</button>
+          </div>
+          <span class="hint">配对码同时作为反馈 Bearer 凭据，只在登录后的管理面板显示，不写入日志或 /__embybond/status。</span>
+        </div>
+      </div>
+      <label class="hint" style="display:flex;align-items:center;gap:8px;cursor:pointer;margin-top:10px"><input type="checkbox" id="cacheFeedbackLanCompat" checked style="width:auto"> 兼容 EBCache Android（允许家庭局域网通过主端口 HTTP 配对与反馈）</label>
+      <p class="hint">EBCache Android v0.4.x 通过主端口 HTTP 配对与发送反馈；仅建议在家庭可信局域网开启，不要把主端口或 8443 映射到公网。关闭此项时只接受专用 HTTPS 监听器。</p>
+      <details>
+        <summary>高级设置</summary>
+        <div class="field">
+          <label for="cacheFeedbackAllowedCIDRs">允许的来源 CIDR（每行一个，留空=回环/私有网段/链路本地）</label>
+          <textarea id="cacheFeedbackAllowedCIDRs" placeholder="192.168.3.0/24"></textarea>
+        </div>
+        <div class="field">
+          <label for="cacheFeedbackListen">专用 HTTPS 监听地址（开启且留空时默认 0.0.0.0:8443）</label>
+          <input id="cacheFeedbackListen" type="text" placeholder="0.0.0.0:8443" autocomplete="off">
+        </div>
+      </details>
+      <div class="btns" style="margin-top:12px">
+        <button id="applyCacheFeedbackBtn" type="button">保存并应用协同调度配置</button>
+        <span class="hint" id="cacheFeedbackHint">未启用：路由器按独立调度运行。</span>
+      </div>
+      <div id="cacheFeedbackResult"></div>
     </div>
   </section>
 
@@ -1035,7 +1083,26 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     updateAdaptiveFields();
     $('nodeHint').textContent = `已读取 ${nodes.length} 个可用节点` + (state.unsupported_nodes ? `，另有 ${state.unsupported_nodes} 个暂不支持协议的节点已隐藏` : '') + '。节点凭据不会显示在页面中。';
     if(state.suggested_port) $('suggestBtn').textContent = `使用推荐空闲端口 ${state.suggested_port}`;
+    const cf = (state && state.cache_feedback) || {};
+    $('cacheFeedbackEnabled').checked = !!cf.enabled;
+    $('cacheFeedbackLanCompat').checked = !!cf.lan_http_compat;
+    $('cacheFeedbackPairingKey').value = cf.pairing_key || '';
+    $('cacheFeedbackAllowedCIDRs').value = (cf.allowed_cidrs || []).join('\n');
+    $('cacheFeedbackListen').value = cf.listen || '';
+    $('cacheFeedbackAddress').value = cf.pairing_address || (state.proxy && state.proxy.emby_url) || '';
+    updateCacheFeedbackFields();
     formInitialized = true;
+  }
+
+  function updateCacheFeedbackFields(){
+    const on = $('cacheFeedbackEnabled').checked;
+    $('cacheFeedbackLanCompat').disabled = !on;
+    $('cacheFeedbackHint').textContent = on
+      ? '已启用：电视端 EBCache 配对成功后，会按缓存水位动态调整目标码流。'
+      : '未启用：路由器按独立调度运行。';
+    if(!$('cacheFeedbackAddress').value){
+      $('cacheFeedbackAddress').value = (state && state.cache_feedback && state.cache_feedback.pairing_address) || (state && state.proxy && state.proxy.emby_url) || '';
+    }
   }
 
   async function api(path, opts){
@@ -1396,12 +1463,19 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     if(!port){ out.innerHTML = '<div class="alert bad">请填写本地聚合端口。</div>'; return null; }
     const hosts = $('mediaHosts').value.split(/[\n,，]+/).map(x=>x.trim()).filter(Boolean);
     if(!hosts.length){ out.innerHTML = '<div class="alert bad">请先点击“测试”自动检测媒体域名，或手动填写媒体域名白名单。</div>'; return null; }
+    const cfEnabled = $('cacheFeedbackEnabled').checked;
+    const cfCIDRs = $('cacheFeedbackAllowedCIDRs').value.split(/[\n,，]+/).map(x=>x.trim()).filter(Boolean);
     return Object.assign({
       listen_port: port,
       exits: collectExits(),
       media_hosts: hosts,
       aggregate: $('aggregate').checked,
-      entity_validation: $('entityValidation').value
+      entity_validation: $('entityValidation').value,
+      cache_feedback_server_enabled: cfEnabled,
+      cache_feedback_lan_http_compat: cfEnabled && $('cacheFeedbackLanCompat').checked,
+      cache_feedback_pairing_key: $('cacheFeedbackPairingKey').value.trim(),
+      cache_feedback_listen: $('cacheFeedbackListen').value.trim(),
+      cache_feedback_allowed_cidrs: cfCIDRs
     }, adaptivePayload(), originPayload());
   }
 
@@ -1478,12 +1552,13 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
     }
   });
 
-  $('applyBtn').addEventListener('click', async ()=>{
-    const btn = $('applyBtn');
-    const out = $('applyResult');
+  async function submitConfigApply(btn, out, opts){
+    opts = opts || {};
     const payload = buildApplyPayload(out);
-    if(!payload) return;
-    btn.disabled = true; btn.innerHTML = '<span class="spinner"></span>正在保存并重启服务…';
+    if(!payload) return false;
+    const orig = btn.textContent;
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span>' + (opts.busyText || '正在保存并重启服务…');
     out.innerHTML = '<div class="alert">正在写入配置并重启 EmbyBond 与专用线路服务，请稍候…</div>';
     try{
       const r = await api('/api/apply', {method:'POST', body:JSON.stringify(payload)});
@@ -1491,19 +1566,85 @@ code{background:rgba(255,255,255,.06);padding:1px 5px;border-radius:5px;font-siz
         state = r.state || state;
         populateForm(); updateStatus();
         const newUrl = state.proxy && state.proxy.emby_url || '';
-        out.innerHTML = `<div class="alert ok"><b>已保存并生效。</b><br>现在把本地 Emby 客户端的服务器地址改成：<b>${esc(newUrl)}</b>，继续使用原来的账号和密码登录。` +
-          `<br><span class="hint">建议播放一个高码率视频，然后到“播放详情”和“流量统计”确认调度与贡献。</span></div>`;
+        out.innerHTML = opts.success ? opts.success(newUrl) : `<div class="alert ok"><b>已保存并生效。</b></div>`;
         $('testPass').value = '';
-      } else {
-        let html = `<div class="alert bad"><b>应用失败：</b>${esc(r.error || '未知错误')}</div>`;
-        if(r.steps && r.steps.length) html += '<div class="steps">' + r.steps.map(s=>`<div class="step ok"><div class="mark">✓</div><div><div class="d">${esc(s)}</div></div></div>`).join('') + '</div>';
-        out.innerHTML = html;
+        return true;
       }
+      let html = `<div class="alert bad"><b>应用失败：</b>${esc(r.error || '未知错误')}</div>`;
+      if(r.steps && r.steps.length) html += '<div class="steps">' + r.steps.map(s=>`<div class="step ok"><div class="mark">✓</div><div><div class="d">${esc(s)}</div></div></div>`).join('') + '</div>';
+      out.innerHTML = html;
+      return false;
     }catch(e){
       out.innerHTML = '<div class="alert bad">应用请求失败：' + esc(e.message) + '</div>';
+      return false;
     }finally{
-      btn.disabled = false; btn.textContent = '保存并应用配置';
+      btn.disabled = false; btn.textContent = orig;
     }
+  }
+
+  async function copyValueResult(el, btn){
+    const text = (el.value != null ? el.value : el.textContent) || '';
+    if(!text) return;
+    let ok = false;
+    try{ await navigator.clipboard.writeText(text); ok = true; }
+    catch(e){
+      try{ el.focus(); if(el.select) el.select(); ok = document.execCommand('copy'); }catch(_){}
+    }
+    const orig = btn.textContent;
+    btn.textContent = ok ? '已复制' : '请手动复制';
+    setTimeout(()=>{ btn.textContent = orig; }, 1500);
+  }
+
+  $('applyBtn').addEventListener('click', async ()=>{
+    const btn = $('applyBtn');
+    const out = $('applyResult');
+    await submitConfigApply(btn, out, {
+      busyText: '正在保存并重启服务…',
+      success: (newUrl) => `<div class="alert ok"><b>已保存并生效。</b><br>现在把本地 Emby 客户端的服务器地址改成：<b>${esc(newUrl)}</b>，继续使用原来的账号和密码登录。` +
+        `<br><span class="hint">建议播放一个高码率视频，然后到“播放详情”和“流量统计”确认调度与贡献。</span></div>`
+    });
+  });
+
+  $('confirmExitsBtn').addEventListener('click', async ()=>{
+    const out = $('confirmExitsResult');
+    const enabledBefore = exitRows.filter(r=>r.enabled).length;
+    await submitConfigApply($('confirmExitsBtn'), out, {
+      busyText: '正在确认并应用线路…',
+      success: (newUrl) => `<div class="alert ok"><b>线路已确认并应用。</b> 当前启用 ${enabledBefore} 条线路，服务已重启生效。<br><span class="hint">本地 Emby 客户端继续使用：<b>${esc(newUrl)}</b></span></div>`
+    });
+  });
+
+  $('cacheFeedbackEnabled').addEventListener('change', ()=>{
+    if($('cacheFeedbackEnabled').checked) $('cacheFeedbackLanCompat').checked = true;
+    updateCacheFeedbackFields();
+  });
+  $('copyPairAddrBtn').addEventListener('click', ()=>copyValueResult($('cacheFeedbackAddress'), $('copyPairAddrBtn')));
+  $('copyPairKeyBtn').addEventListener('click', ()=>copyValueResult($('cacheFeedbackPairingKey'), $('copyPairKeyBtn')));
+  $('genPairKeyBtn').addEventListener('click', ()=>{
+    if(!window.crypto || !window.crypto.getRandomValues){
+      $('cacheFeedbackPairingKey').value = '';
+      $('cacheFeedbackPairingKey').placeholder = '当前浏览器无法生成安全随机数，留空并保存将由路由器自动生成';
+      return;
+    }
+    const raw = new Uint8Array(32);
+    window.crypto.getRandomValues(raw);
+    let s = '';
+    raw.forEach(b=>{ s += String.fromCharCode(b); });
+    $('cacheFeedbackPairingKey').value = btoa(s).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
+  });
+
+  $('applyCacheFeedbackBtn').addEventListener('click', async ()=>{
+    const out = $('cacheFeedbackResult');
+    await submitConfigApply($('applyCacheFeedbackBtn'), out, {
+      busyText: '正在保存协同调度配置…',
+      success: () => {
+        const cf = (state && state.cache_feedback) || {};
+        if(!cf.enabled) return '<div class="alert ok"><b>EBCache 协同调度已关闭。</b> 路由器保持独立调度。</div>';
+        return `<div class="alert ok"><b>EBCache 协同调度已启用并生效。</b><br>电视端配对地址：<code>${esc(cf.pairing_address || '')}</code>` +
+          `<br>配对码：<code>${esc(cf.pairing_key || '')}</code>` +
+          `<br><span class="hint">请在电视 EBCache 设置页填写以上两项并点击“配对并保存凭据”，再重启 EBCache 服务使协同生效。</span></div>`;
+      }
+    });
   });
 
   // initial load + periodic status refresh (does not overwrite form fields)

@@ -53,11 +53,13 @@ Supported node combinations include VLESS Reality, VMess, Hysteria2 and TUIC, su
 
 ## Cache coordination and version status
 
-The current main-branch core is **0.6.0**. It adds the optional [Cache Feedback Protocol v1](docs/cache-feedback-v1.md) receiver: a separate HTTPS listener, pairing key, session binding and a three-second freshness limit. The receiver is off by default and falls back to independent scheduling when feedback is unavailable or invalid, without interrupting playback.
+The current main-branch core is **0.6.1**. It adds the optional [Cache Feedback Protocol v1](docs/cache-feedback-v1.md) receiver and pairing endpoint `POST /__embybond/cache-pair/v1`: a separate HTTPS listener, pairing key, session binding and a three-second freshness limit. The receiver is off by default and falls back to independent scheduling when feedback is unavailable or invalid, without interrupting playback. The admin panel's Scheduling tab can enable co-scheduling and generate/copy the pairing code, and the Nodes & Paths tab now has a "Confirm paths and apply" button.
+
+For EBCache Android TV v0.4.x, which pairs and sends feedback to the main EmbyBond HTTP port (for example `http://192.168.3.1:8098`), explicitly enable `cache_feedback_lan_http_compat`; only use this on a trusted LAN and never expose the port to the WAN.
 
 The local polling interface remains supported. The adaptive presets include cache-protection multipliers of 3.0×, 2.0×, 1.5× and 1.2× as protection increases. Only EmbyBond makes path scheduling decisions.
 
-EmbyCache can already use EmbyBond as its upstream without this protocol. Cross-device v1 sending is not yet implemented in the current standalone EmbyCache source/Android package; do not assume end-to-end feedback is available. Desktop currently uses older pinned cores and local feedback. Check release assets separately from main-branch source versions.
+EmbyCache can also use EmbyBond as its upstream without this protocol. The current EmbyCache Android v0.4.x pairing/feedback client targets the main HTTP address and expects the router-side pairing endpoint and LAN HTTP compatibility mode described above. Desktop currently uses older pinned cores and local feedback. Check release assets separately from main-branch source versions.
 
 ## Choose the right tool
 
@@ -76,7 +78,7 @@ Each can be used without the others. For a home network, combine EmbyBond on the
 - Aggregation requires stable, verifiable HTTP byte-range media. Unsupported ranges, HLS, live/dynamic transcoding and unverifiable entities fall back to ordinary forwarding where possible.
 - HTTPS media destinations must be explicitly trusted. The default strict entity checks require consistent strong ETags and content samples; sampled mode for controlled ETag-less origins has weaker replacement detection.
 - Existing Emby authentication and server limits remain in effect. This is not a downloader, general VPN, or a tool for bypassing provider restrictions.
-- Two-path tests on earlier ARM64 router builds measured approximately 1.7–2.2× the faster single path in specific conditions, not a guaranteed speedup. Version 0.6.0 has targeted checks and ARM64 build verification recorded, but no new production router or real-playback validation.
+- Two-path tests on earlier ARM64 router builds measured approximately 1.7–2.2× the faster single path in specific conditions, not a guaranteed speedup. Version 0.6.1 has targeted checks, ARM64 build verification and router deployment/pairing-endpoint smoke checks recorded, but no new real-playback validation.
 
 ## Documentation
 

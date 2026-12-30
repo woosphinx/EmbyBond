@@ -669,6 +669,8 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.handleControl(w, r)
 	case r.URL.Path == CacheFeedbackPath:
 		s.handleCacheFeedbackV1(w, r)
+	case r.URL.Path == CachePairPath:
+		s.handleCachePairV1(w, r)
 	case strings.HasPrefix(r.URL.Path, "/__embybond/media/"):
 		s.handleMedia(w, r)
 	default:

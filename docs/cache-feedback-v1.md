@@ -2,9 +2,9 @@
 
 本文档是 EmbyBond **Cache Feedback Protocol v1** 的权威规范，适用于 OpenWrt 版 EmbyBond 与 Android TV EBCache / EmbyBond Desktop 之间的跨设备缓存反馈，也定义本机轮询模式与新协议共存时的兼容边界。
 
-- 当前核心版本：`0.6.0`（核心版本与协议版本独立演进）。
+- 当前核心版本：`0.6.1`（核心版本与协议版本独立演进）。
 - 协议版本：`1`（`cache_feedback_protocol_min = 1`，`cache_feedback_protocol_max = 1`）。
-- 新增接口：`POST /__embybond/cache-feedback/v1`，**默认关闭**。
+- 接口：`POST /__embybond/cache-feedback/v1` 与配对接口 `POST /__embybond/cache-pair/v1`，**默认关闭**。
 - 反馈只描述电视端 EBCache 的真实缓存状态，不直接启动、停止或切换任何线路；线路调度仍由 OpenWrt EmbyBond 的唯一共享聚合核心决定。
 
 ## 1. 兼容性与模式
@@ -14,6 +14,7 @@
 | 独立调度（默认） | 无反馈配置 | 保持原有固定倍率/自适应调度，不依赖任何反馈 |
 | 本机轮询（保留） | `cache_feedback_url` | EmbyBond 主动拉取本机 EBCache 状态，旧行为不变 |
 | 跨设备主动反馈（新增） | `cache_feedback_server_enabled: true` | 电视端每秒一次 `POST` HTTPS 反馈到路由器专用端口 |
+| 局域网 HTTP 兼容（v0.6.1） | 上述基础上再设置 `cache_feedback_lan_http_compat: true` | 允许 EBCache Android TV v0.4.x 直接通过 EmbyBond 主 HTTP 端口（如 `http://192.168.3.1:8098`）配对与发送反馈，仅限可信家庭局域网使用 |
 | 两种模式并存 | 同时配置 | 优先使用绑定到当前播放会话的跨设备反馈；不可用时回退本机轮询；都不可用时回退独立调度 |
 
 跨设备反馈是**可选增强**，不是播放依赖。任何认证失败、协议不支持、会话不匹配、序号重复、超时未更新、监听器停止或网络中断，都必须让调度器立即恢复原独立调度，**禁止因此中断或重连媒体流**。
@@ -38,9 +39,9 @@ X-EmbyBond-Media-Id: <opaque-media-session-id>
 
 开启 `cache_feedback_server_enabled` 后，EmbyBond 启动独立的 HTTPS 监听器（默认 `0.0.0.0:8443`，可用 `cache_feedback_listen` 修改）。
 
-- 该监听器**只暴露** `POST /__embybond/cache-feedback/v1`；其他路径一律 `404`。
+- 该监听器**只暴露** `POST /__embybond/cache-feedback/v1` 与 `POST /__embybond/cache-pair/v1`；其他路径一律 `404`。
 - `/__embybond/status`、`/__embybond/control`、管理面板和媒体代理路径不会挂载到这个监听器。
-- 主监听器上的同一路径只接受 TLS 请求或回环请求；局域网明文 HTTP 会得到 `426 tls_required`。因此跨设备反馈应直接发给专用 HTTPS 端口。
+- 主监听器上的反馈/配对路径只接受 TLS 请求或回环请求；局域网明文 HTTP 默认得到 `426 tls_required`。显式开启 `cache_feedback_lan_http_compat` 后，来自允许 CIDR 的局域网明文 HTTP 才会被接受，用于兼容通过主端口配对的 EBCache Android TV v0.4.x。
 - 最低 TLS 版本为 1.2。
 
 ### 3.2 证书与指纹配对
@@ -83,6 +84,39 @@ Authorization: Bearer <pairing-key>
 | `cache_feedback_max_active_sessions` | `8` | 同时有效的反馈会话上限，范围 1–64；超过返回 `429 too_many_active_sessions` |
 
 建议只允许电视机所在网段，例如 `192.168.3.0/24`，不要直接开放到公网。路由器防火墙不应把 8443 端口映射到 WAN。
+
+### 3.5 配对接口（v0.6.1）
+
+`POST /__embybond/cache-pair/v1`（专用 HTTPS 监听器与主监听器在允许条件下都可访问）：
+
+```http
+POST /__embybond/cache-pair/v1 HTTP/1.1
+Content-Type: application/json
+
+{
+  "protocol_version": 1,
+  "device_id": "tv-livingroom-01",
+  "device_name": "EBCache Android TV",
+  "pairing_code": "<管理员在面板生成或复制的配对码>"
+}
+```
+
+成功返回 `200`：
+
+```json
+{
+  "ok": true,
+  "protocol_version": 1,
+  "token": "<与 cache_feedback_pairing_key 相同的反馈 Bearer token>",
+  "endpoint": "/__embybond/cache-feedback/v1"
+}
+```
+
+- 仅支持 `POST`，协议版本必须为 `1`；`device_id`/`device_name` 最长 128 字符且不得包含控制字符。
+- 配对码即 `cache_feedback_pairing_key`，采用常量时间摘要比较；错误返回 `401 unauthorized`，不泄露配置值。
+- 每个来源 IP 每秒最多 5 次配对尝试，超过返回 `429 rate_limited`；请求体上限 4 KiB。
+- 来源仍受 `cache_feedback_allowed_cidrs` 限制，不在允许范围返回 `403 source_not_allowed`；未开启跨设备反馈时返回 `404 cache_feedback_disabled`。
+- 配对成功只写诊断事件，不记录配对码或完整设备信息。当前版本不签发独立 per-device token，所有已配对设备共用同一个配对密钥；更改配对码后需在电视端重新配对。
 
 ## 4. 请求
 
@@ -274,13 +308,14 @@ targetMbps = min(consumptionMbps × dynamicMultiplier, MaxTargetMbps)
 
 ```json
 {
-  "version": "0.6.0",
-  "core_version": "0.6.0",
+  "version": "0.6.1",
+  "core_version": "0.6.1",
   "git_commit": "<build commit or unknown>",
   "cache_feedback_protocol_min": 1,
   "cache_feedback_protocol_max": 1,
   "cache_feedback": {
     "enabled": true,
+    "lan_http_compat": false,
     "mode": "cross_device",
     "protocol_min": 1,
     "protocol_max": 1,
@@ -318,6 +353,7 @@ targetMbps = min(consumptionMbps × dynamicMultiplier, MaxTargetMbps)
 ```json
 {
   "cache_feedback_server_enabled": true,
+  "cache_feedback_lan_http_compat": false,
   "cache_feedback_listen": "0.0.0.0:8443",
   "cache_feedback_pairing_key": "REPLACE_WITH_AT_LEAST_32_RANDOM_CHARACTERS",
   "cache_feedback_allowed_cidrs": ["192.168.3.0/24"],
@@ -343,6 +379,7 @@ targetMbps = min(consumptionMbps × dynamicMultiplier, MaxTargetMbps)
 - 媒体请求响应中读取 `X-EmbyBond-Media-Id` 并开始每秒一次反馈。
 - 只发送本规范定义字段；不要附加完整 URL、Token、Cookie 或本地路径。
 - 使用独立配对密钥与固定证书指纹；缺少任一配置时不要启用跨设备反馈，保留本机轮询或独立调度。
+- EBCache Android TV v0.4.x 的配对地址填写 EmbyBond 主 HTTP 端口（如 `http://192.168.3.1:8098`）。此时路由器端必须启用 `cache_feedback_lan_http_compat`，并在管理面板“调度策略 → EBCache 协同调度”中生成/复制配对码；配对码与反馈 token 当前共用 `cache_feedback_pairing_key`。该模式会在家庭局域网明文传输配对码与 Bearer token，只应在可信局域网使用，禁止把 EmbyBond 端口映射到公网。
 - `contiguous_forward_bytes` 只统计从当前播放位置连续可读的前向字节；发生 seek 后立刻重新计算，不要沿用 seek 前统计。
 - `playback_active` 反映主播放读取器是否消费；暂停、缓冲完成且无读取需求时设为 `false` 或 `paused=true`，避免路由器误判线路能力不足。
 - `playback_rate` 变化时下一次反馈立即上报；路由器端只乘一次倍速。
@@ -352,7 +389,8 @@ targetMbps = min(consumptionMbps × dynamicMultiplier, MaxTargetMbps)
 ## 10. 安全与资源检查清单
 
 - [ ] 跨设备反馈默认关闭，开启前未暴露专用监听端口。
-- [ ] 专用 HTTPS 监听器只服务 `/__embybond/cache-feedback/v1`；`/status`、`/control`、管理端仅限路由器本机/管理端访问。
+- [ ] 专用 HTTPS 监听器只服务 `/__embybond/cache-feedback/v1` 与 `/__embybond/cache-pair/v1`；`/status`、`/control`、管理端仅限路由器本机/管理端访问。
+- [ ] 仅当电视端 EBCache 版本确实需要主端口明文配对时才开启 `cache_feedback_lan_http_compat`，并确认端口不会暴露到 WAN。
 - [ ] 配对密钥 ≥ 32 字符，来自随机源，不在日志/状态/配置示例/提交中泄露。
 - [ ] 客户端固定证书 SHA-256 指纹（或使用受信任证书），最低 TLS 1.2。
 - [ ] `cache_feedback_allowed_cidrs` 仅包含电视所在私有网段；路由器 WAN 不映射 8443。

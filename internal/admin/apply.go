@@ -1,6 +1,8 @@
 package admin
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -49,6 +51,14 @@ type ApplyRequest struct {
 	GlobalBufferMB      int          `json:"global_buffer_mb,omitempty"`
 	MaxActiveSessions   int          `json:"max_active_sessions,omitempty"`
 	HedgeDelayMS        *int         `json:"hedge_delay_ms,omitempty"`
+
+	// EBCache co-scheduling (Cache Feedback Protocol v1). Pointer fields keep
+	// older API callers from accidentally changing existing feedback settings.
+	CacheFeedbackEnabled       *bool    `json:"cache_feedback_server_enabled,omitempty"`
+	CacheFeedbackLanHTTPCompat *bool    `json:"cache_feedback_lan_http_compat,omitempty"`
+	CacheFeedbackPairingKey    *string  `json:"cache_feedback_pairing_key,omitempty"`
+	CacheFeedbackListen        string   `json:"cache_feedback_listen,omitempty"`
+	CacheFeedbackAllowedCIDRs  []string `json:"cache_feedback_allowed_cidrs,omitempty"`
 }
 
 type ApplyResult struct {
@@ -401,6 +411,33 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 	if req.HedgeDelayMS != nil {
 		newCfg.HedgeDelayMS = *req.HedgeDelayMS
 	}
+	if req.CacheFeedbackEnabled != nil {
+		newCfg.CacheFeedbackServerEnabled = *req.CacheFeedbackEnabled
+	}
+	if req.CacheFeedbackLanHTTPCompat != nil {
+		newCfg.CacheFeedbackLanHTTPCompat = *req.CacheFeedbackLanHTTPCompat
+	}
+	if !newCfg.CacheFeedbackServerEnabled {
+		newCfg.CacheFeedbackLanHTTPCompat = false
+	}
+	if req.CacheFeedbackPairingKey != nil {
+		if k := strings.TrimSpace(*req.CacheFeedbackPairingKey); k != "" {
+			newCfg.CacheFeedbackPairingKey = k
+		}
+	}
+	if s := strings.TrimSpace(req.CacheFeedbackListen); s != "" {
+		newCfg.CacheFeedbackListen = s
+	}
+	if req.CacheFeedbackAllowedCIDRs != nil {
+		newCfg.CacheFeedbackAllowedCIDRs = append([]string{}, req.CacheFeedbackAllowedCIDRs...)
+	}
+	if newCfg.CacheFeedbackServerEnabled && len(newCfg.CacheFeedbackPairingKey) < 32 {
+		key, gerr := generateCachePairingKey()
+		if gerr != nil {
+			return fail(fmt.Errorf("生成 EBCache 配对码失败：%v", gerr))
+		}
+		newCfg.CacheFeedbackPairingKey = key
+	}
 	newCfg.Exits = cfgExits
 	newCfg.APIExit = firstEnabledSocks
 	if serverStats := "/var/lib/embybond/traffic-stats.json"; newCfg.StatsFile == "" {
@@ -489,6 +526,14 @@ func (a *Admin) applyLocked(req ApplyRequest) ApplyResult {
 	st := a.State()
 	res.State = &st
 	return res
+}
+
+func generateCachePairingKey() (string, error) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw[:]), nil
 }
 
 func poolNodeFamily(nodes []passwall.Node, id string) string {
